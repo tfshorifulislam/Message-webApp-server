@@ -1,0 +1,423 @@
+import config from "../../config";
+import { query } from "../../config/database";
+import { isUserOnline } from "../../sockets/presence";
+import { AppError } from "../../utils/app-error";
+import { assertConversationParticipant } from "../conversations/conversations.service";
+import {
+  ActiveCallSession,
+  CallParticipantProfile,
+  CallRecord,
+  CallStatus,
+  CallType,
+  IceServerConfig,
+  PaginatedCalls,
+} from "./calls.types";
+
+const activeCallsById = new Map<string, ActiveCallSession>();
+const activeCallByUser = new Map<string, string>();
+
+interface CallRow {
+  id: string;
+  conversation_id: string;
+  caller_id: string;
+  receiver_id: string;
+  call_type: CallType;
+  status: CallStatus;
+  started_at: Date | null;
+  ended_at: Date | null;
+  duration_seconds: number;
+  created_at: Date;
+  caller_name?: string;
+  caller_username?: string;
+  caller_avatar_url?: string | null;
+  receiver_name?: string;
+  receiver_username?: string;
+  receiver_avatar_url?: string | null;
+}
+
+function mapCallRow(row: CallRow): CallRecord {
+  return {
+    id: row.id,
+    conversationId: row.conversation_id,
+    callerId: row.caller_id,
+    receiverId: row.receiver_id,
+    callType: row.call_type,
+    status: row.status,
+    startedAt: row.started_at ? row.started_at.toISOString() : null,
+    endedAt: row.ended_at ? row.ended_at.toISOString() : null,
+    durationSeconds: Number(row.duration_seconds || 0),
+    createdAt: row.created_at.toISOString(),
+    caller: row.caller_name
+      ? {
+          id: row.caller_id,
+          name: row.caller_name,
+          username: row.caller_username || "",
+          avatarUrl: row.caller_avatar_url ?? null,
+        }
+      : undefined,
+    receiver: row.receiver_name
+      ? {
+          id: row.receiver_id,
+          name: row.receiver_name,
+          username: row.receiver_username || "",
+          avatarUrl: row.receiver_avatar_url ?? null,
+        }
+      : undefined,
+  };
+}
+
+export function getIceServers(): IceServerConfig[] {
+  const servers: IceServerConfig[] = [];
+
+  if (config.webrtc.stunServerUrl) {
+    servers.push({ urls: config.webrtc.stunServerUrl });
+  }
+
+  if (config.webrtc.turnServerUrl) {
+    const turnConfig: IceServerConfig = {
+      urls: config.webrtc.turnServerUrl,
+    };
+    if (config.webrtc.turnUsername) {
+      turnConfig.username = config.webrtc.turnUsername;
+    }
+    if (config.webrtc.turnCredential) {
+      turnConfig.credential = config.webrtc.turnCredential;
+    }
+    servers.push(turnConfig);
+  }
+
+  return servers;
+}
+
+export function getActiveCallById(callId: string): ActiveCallSession | undefined {
+  return activeCallsById.get(callId);
+}
+
+export function getActiveCallForUser(userId: string): ActiveCallSession | undefined {
+  const callId = activeCallByUser.get(userId);
+  if (!callId) return undefined;
+  return activeCallsById.get(callId);
+}
+
+export function clearActiveCallSession(callId: string): void {
+  const session = activeCallsById.get(callId);
+  if (!session) return;
+  if (session.disconnectTimer) {
+    clearTimeout(session.disconnectTimer);
+    session.disconnectTimer = null;
+  }
+  activeCallsById.delete(callId);
+  if (activeCallByUser.get(session.callerId) === callId) {
+    activeCallByUser.delete(session.callerId);
+  }
+  if (activeCallByUser.get(session.receiverId) === callId) {
+    activeCallByUser.delete(session.receiverId);
+  }
+}
+
+export async function assertDirectCallAccess(
+  conversationId: string,
+  callerId: string
+): Promise<{
+  receiverId: string;
+  caller: CallParticipantProfile;
+  receiver: CallParticipantProfile;
+}> {
+  const membership = await assertConversationParticipant(conversationId, callerId);
+
+  if (membership.type !== "private") {
+    throw new AppError(
+      "Calling is only supported in 1-to-1 direct conversations",
+      400,
+      "DIRECT_CONVERSATION_REQUIRED"
+    );
+  }
+
+  const participantsRes = await query<{
+    id: string;
+    name: string;
+    username: string;
+    avatar_url: string | null;
+  }>(
+    `SELECT u.id, u.name, u.username, u.avatar_url
+     FROM conversation_participants cp
+     JOIN users u ON u.id = cp.user_id
+     WHERE cp.conversation_id = $1 AND u.is_active = TRUE`,
+    [conversationId]
+  );
+
+  const caller = participantsRes.rows.find((p) => p.id === callerId);
+  const receiver = participantsRes.rows.find((p) => p.id !== callerId);
+
+  if (!caller || !receiver) {
+    throw new AppError(
+      "Call recipient not found in this conversation",
+      404,
+      "PARTICIPANT_NOT_FOUND"
+    );
+  }
+
+  return {
+    receiverId: receiver.id,
+    caller: {
+      id: caller.id,
+      name: caller.name,
+      username: caller.username,
+      avatarUrl: caller.avatar_url,
+    },
+    receiver: {
+      id: receiver.id,
+      name: receiver.name,
+      username: receiver.username,
+      avatarUrl: receiver.avatar_url,
+    },
+  };
+}
+
+export async function initiateCall(input: {
+  conversationId: string;
+  callerId: string;
+  callerSocketId: string;
+  callType: CallType;
+}): Promise<
+  | {
+      outcome: "ringing";
+      call: CallRecord;
+      session: ActiveCallSession;
+      caller: CallParticipantProfile;
+      receiver: CallParticipantProfile;
+    }
+  | {
+      outcome: "busy" | "offline";
+      call: CallRecord;
+      receiverId: string;
+    }
+> {
+  if (activeCallByUser.has(input.callerId)) {
+    throw new AppError(
+      "You are already in an active call",
+      409,
+      "CALLER_ALREADY_IN_CALL"
+    );
+  }
+
+  const { receiverId, caller, receiver } = await assertDirectCallAccess(
+    input.conversationId,
+    input.callerId
+  );
+
+  if (activeCallByUser.has(receiverId)) {
+    const busyRes = await query<CallRow>(
+      `INSERT INTO calls (conversation_id, caller_id, receiver_id, call_type, status, ended_at)
+       VALUES ($1, $2, $3, $4, 'busy', NOW())
+       RETURNING *`,
+      [input.conversationId, input.callerId, receiverId, input.callType]
+    );
+    return {
+      outcome: "busy",
+      call: mapCallRow(busyRes.rows[0]),
+      receiverId,
+    };
+  }
+
+  if (!isUserOnline(receiverId)) {
+    const missedRes = await query<CallRow>(
+      `INSERT INTO calls (conversation_id, caller_id, receiver_id, call_type, status, ended_at)
+       VALUES ($1, $2, $3, $4, 'missed', NOW())
+       RETURNING *`,
+      [input.conversationId, input.callerId, receiverId, input.callType]
+    );
+    return {
+      outcome: "offline",
+      call: mapCallRow(missedRes.rows[0]),
+      receiverId,
+    };
+  }
+
+  const inserted = await query<CallRow>(
+    `INSERT INTO calls (conversation_id, caller_id, receiver_id, call_type, status)
+     VALUES ($1, $2, $3, $4, 'ringing')
+     RETURNING *`,
+    [input.conversationId, input.callerId, receiverId, input.callType]
+  );
+
+  const row = inserted.rows[0];
+  const session: ActiveCallSession = {
+    id: row.id,
+    conversationId: input.conversationId,
+    callerId: input.callerId,
+    receiverId,
+    callType: input.callType,
+    status: "ringing",
+    callerSocketId: input.callerSocketId,
+    receiverSocketId: null,
+    startedAt: null,
+    disconnectTimer: null,
+  };
+
+  activeCallsById.set(row.id, session);
+  activeCallByUser.set(input.callerId, row.id);
+  activeCallByUser.set(receiverId, row.id);
+
+  const call = mapCallRow(row);
+  call.caller = caller;
+  call.receiver = receiver;
+
+  return {
+    outcome: "ringing",
+    call,
+    session,
+    caller,
+    receiver,
+  };
+}
+
+export async function acceptCall(
+  callId: string,
+  userId: string,
+  socketId: string
+): Promise<{ session: ActiveCallSession; call: CallRecord }> {
+  const session = activeCallsById.get(callId);
+  if (!session) {
+    throw new AppError("Call not found or already ended", 404, "CALL_NOT_FOUND");
+  }
+
+  if (session.receiverId !== userId) {
+    throw new AppError(
+      "Only the call recipient can accept this call",
+      403,
+      "FORBIDDEN_CALL_ACTION"
+    );
+  }
+
+  if (session.status !== "ringing") {
+    throw new AppError("Call is no longer ringing", 409, "INVALID_CALL_STATE");
+  }
+
+  const now = new Date();
+  session.status = "accepted";
+  session.receiverSocketId = socketId;
+  session.startedAt = now;
+
+  const updated = await query<CallRow>(
+    `UPDATE calls
+     SET status = 'accepted', started_at = $1, updated_at = NOW()
+     WHERE id = $2
+     RETURNING *`,
+    [now, callId]
+  );
+
+  return {
+    session,
+    call: mapCallRow(updated.rows[0]),
+  };
+}
+
+export async function finalizeCall(
+  callId: string,
+  actorUserId: string | null,
+  nextStatus: Exclude<CallStatus, "ringing" | "accepted">
+): Promise<{ session: ActiveCallSession; call: CallRecord } | null> {
+  const session = activeCallsById.get(callId);
+  if (!session) {
+    return null;
+  }
+
+  if (
+    actorUserId &&
+    session.callerId !== actorUserId &&
+    session.receiverId !== actorUserId
+  ) {
+    throw new AppError(
+      "You are not a participant of this call",
+      403,
+      "FORBIDDEN_CALL_ACTION"
+    );
+  }
+
+  const endedAt = new Date();
+  const durationSeconds = session.startedAt
+    ? Math.max(0, Math.floor((endedAt.getTime() - session.startedAt.getTime()) / 1000))
+    : 0;
+
+  clearActiveCallSession(callId);
+
+  const updated = await query<CallRow>(
+    `UPDATE calls
+     SET status = $1, ended_at = $2, duration_seconds = $3, updated_at = NOW()
+     WHERE id = $4
+     RETURNING *`,
+    [nextStatus, endedAt, durationSeconds, callId]
+  );
+
+  if (!updated.rows[0]) {
+    return null;
+  }
+
+  return {
+    session,
+    call: mapCallRow(updated.rows[0]),
+  };
+}
+
+export function assertCallParticipant(callId: string, userId: string): ActiveCallSession {
+  const session = activeCallsById.get(callId);
+  if (!session) {
+    throw new AppError("Active call not found", 404, "CALL_NOT_FOUND");
+  }
+
+  if (session.callerId !== userId && session.receiverId !== userId) {
+    throw new AppError(
+      "You are not authorized for this call",
+      403,
+      "FORBIDDEN_CALL_ACTION"
+    );
+  }
+
+  return session;
+}
+
+export async function getConversationCalls(
+  conversationId: string,
+  currentUserId: string,
+  page: number,
+  limit: number
+): Promise<PaginatedCalls> {
+  await assertConversationParticipant(conversationId, currentUserId);
+
+  const countResult = await query<{ total: string }>(
+    "SELECT COUNT(*) AS total FROM calls WHERE conversation_id = $1",
+    [conversationId]
+  );
+
+  const total = Number(countResult.rows[0]?.total || 0);
+  const offset = (page - 1) * limit;
+
+  const result = await query<CallRow>(
+    `SELECT
+       c.*,
+       uc.name AS caller_name,
+       uc.username AS caller_username,
+       uc.avatar_url AS caller_avatar_url,
+       ur.name AS receiver_name,
+       ur.username AS receiver_username,
+       ur.avatar_url AS receiver_avatar_url
+     FROM calls c
+     JOIN users uc ON uc.id = c.caller_id
+     JOIN users ur ON ur.id = c.receiver_id
+     WHERE c.conversation_id = $1
+     ORDER BY c.created_at DESC
+     LIMIT $2 OFFSET $3`,
+    [conversationId, limit, offset]
+  );
+
+  return {
+    items: result.rows.map(mapCallRow),
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    },
+  };
+}

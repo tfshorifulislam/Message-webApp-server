@@ -36,6 +36,12 @@ export const config = {
     oauthStateName: "callink_oauth_state",
     csrfName: "callink_csrf",
   },
+  webrtc: {
+    stunServerUrl: process.env.STUN_SERVER_URL || "stun:stun.l.google.com:19302",
+    turnServerUrl: process.env.TURN_SERVER_URL || "",
+    turnUsername: process.env.TURN_USERNAME || "",
+    turnCredential: process.env.TURN_CREDENTIAL || "",
+  },
 } as const;
 
 export default config;
