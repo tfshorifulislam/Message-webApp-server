@@ -1,11 +1,35 @@
+import http from "http";
 import app from "./app";
 import config from "./config";
+import { closeDatabasePool, testDatabaseConnection } from "./config/database";
+import { initializeSocketServer } from "./sockets";
 
-const main = async () => {
- 
-  app.listen(config.port, () => {
-    console.log(`Example app listening on port ${config.port}`);
+async function startServer(): Promise<void> {
+  await testDatabaseConnection();
+  console.log("Connected to PostgreSQL database.");
+
+  const httpServer = http.createServer(app);
+  const io = initializeSocketServer(httpServer);
+
+  httpServer.listen(config.port, () => {
+    console.log(`Callink server listening on ${config.backendUrl} (port ${config.port})`);
   });
-};
 
-main();
+  const shutdown = async (signal: string) => {
+    console.log(`Received ${signal}. Shutting down gracefully...`);
+    io.close();
+    httpServer.close(async () => {
+      await closeDatabasePool();
+      process.exit(0);
+    });
+  };
+
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+}
+
+startServer().catch(async (error) => {
+  console.error("Failed to start server:", error);
+  await closeDatabasePool();
+  process.exit(1);
+});

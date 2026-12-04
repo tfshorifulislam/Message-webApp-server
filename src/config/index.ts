@@ -5,9 +5,37 @@ dotenv.config({
   path: path.join(process.cwd(), ".env"),
 });
 
-const config = {
-  port: process.env.PORT,
-//   connection_string: process.env.DATABASE_URL as string,
-};
+function getRequiredEnv(name: string, fallbackName?: string): string {
+  const value = process.env[name] || (fallbackName ? process.env[fallbackName] : undefined);
+  if (!value) {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
+}
+
+const nodeEnv = process.env.NODE_ENV || "development";
+
+export const config = {
+  nodeEnv,
+  isProduction: nodeEnv === "production",
+  port: Number(process.env.PORT) || 8000,
+  databaseUrl: getRequiredEnv("DATABASE_URL", "DATABASE_URL_POOLED"),
+  google: {
+    clientId: getRequiredEnv("GOOGLE_CLIENT_ID"),
+    clientSecret: getRequiredEnv("GOOGLE_CLIENT_SECRET"),
+    callbackPath: "/api/auth/google/callback",
+  },
+  backendUrl: (process.env.BACKEND_URL || "http://localhost:8000").replace(/\/+$/, ""),
+  frontendUrl: (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, ""),
+  jwt: {
+    secret: getRequiredEnv("JWT_SECRET"),
+    expiresIn: process.env.JWT_EXPIRES_IN || "7d",
+  },
+  cookie: {
+    authName: "callink_token",
+    oauthStateName: "callink_oauth_state",
+    csrfName: "callink_csrf",
+  },
+} as const;
 
 export default config;

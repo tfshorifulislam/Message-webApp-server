@@ -1,0 +1,184 @@
+import { query } from "../../config/database";
+import { isUserOnline } from "../../sockets/presence";
+import { AppError } from "../../utils/app-error";
+import { OwnUserProfile, PublicUser, UpdateProfileInput } from "./users.types";
+
+interface UserRow {
+  id: string;
+  name: string;
+  email: string;
+  username: string;
+  avatar_url: string | null;
+  bio: string;
+  last_seen: Date;
+  created_at: Date;
+}
+
+function mapPublicUser(row: UserRow): PublicUser {
+  return {
+    id: row.id,
+    name: row.name,
+    username: row.username,
+    avatarUrl: row.avatar_url,
+    bio: row.bio,
+    online: isUserOnline(row.id),
+    lastSeen: row.last_seen.toISOString(),
+  };
+}
+
+function mapOwnProfile(row: UserRow): OwnUserProfile {
+  return {
+    ...mapPublicUser(row),
+    email: row.email,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
+  const result = await query<UserRow>(
+    `SELECT id, name, email, username, avatar_url, bio, last_seen, created_at
+     FROM users
+     WHERE id = $1 AND is_active = TRUE`,
+    [userId]
+  );
+
+  const user = result.rows[0];
+  if (!user) {
+    throw new AppError("User not found", 404, "USER_NOT_FOUND");
+  }
+
+  return mapOwnProfile(user);
+}
+
+export async function updateOwnProfile(
+  userId: string,
+  input: UpdateProfileInput
+): Promise<OwnUserProfile> {
+  if (input.username) {
+    const existing = await query<{ id: string }>(
+      "SELECT id FROM users WHERE LOWER(username) = LOWER($1) AND id != $2",
+      [input.username, userId]
+    );
+    if (existing.rowCount && existing.rowCount > 0) {
+      throw new AppError("Username is already taken", 409, "USERNAME_TAKEN");
+    }
+  }
+
+  const updates: string[] = [];
+  const values: unknown[] = [];
+
+  if (input.name !== undefined) {
+    values.push(input.name);
+    updates.push(`name = $${values.length}`);
+  }
+  if (input.username !== undefined) {
+    values.push(input.username);
+    updates.push(`username = $${values.length}`);
+  }
+  if (input.bio !== undefined) {
+    values.push(input.bio);
+    updates.push(`bio = $${values.length}`);
+  }
+  if (input.avatarUrl !== undefined) {
+    values.push(input.avatarUrl);
+    updates.push(`avatar_url = $${values.length}`);
+  }
+
+  values.push(userId);
+  const result = await query<UserRow>(
+    `UPDATE users
+     SET ${updates.join(", ")}, updated_at = NOW()
+     WHERE id = $${values.length} AND is_active = TRUE
+     RETURNING id, name, email, username, avatar_url, bio, last_seen, created_at`,
+    values
+  );
+
+  const updated = result.rows[0];
+  if (!updated) {
+    throw new AppError("User not found", 404, "USER_NOT_FOUND");
+  }
+
+  return mapOwnProfile(updated);
+}
+
+export async function searchUsers(
+  currentUserId: string,
+  searchQuery: string,
+  limit: number
+): Promise<PublicUser[]> {
+  const cleaned = searchQuery.replace(/^@+/, "").trim();
+
+  if (!cleaned) {
+    const result = await query<UserRow>(
+      `SELECT id, name, email, username, avatar_url, bio, last_seen, created_at
+       FROM users
+       WHERE id != $1 AND is_active = TRUE
+       ORDER BY last_seen DESC
+       LIMIT $2`,
+      [currentUserId, limit]
+    );
+    return result.rows.map(mapPublicUser);
+  }
+
+  const pattern = `%${cleaned}%`;
+  const result = await query<UserRow>(
+    `SELECT id, name, email, username, avatar_url, bio, last_seen, created_at
+     FROM users
+     WHERE id != $1
+       AND is_active = TRUE
+       AND (LOWER(username) LIKE LOWER($2) OR LOWER(name) LIKE LOWER($2))
+     ORDER BY
+       CASE WHEN LOWER(username) = LOWER($3) THEN 0 ELSE 1 END,
+       name ASC
+     LIMIT $4`,
+    [currentUserId, pattern, cleaned, limit]
+  );
+
+  return result.rows.map(mapPublicUser);
+}
+
+export async function getUserByUsername(username: string): Promise<PublicUser> {
+  const result = await query<UserRow>(
+    `SELECT id, name, email, username, avatar_url, bio, last_seen, created_at
+     FROM users
+     WHERE LOWER(username) = LOWER($1) AND is_active = TRUE`,
+    [username]
+  );
+
+  const user = result.rows[0];
+  if (!user) {
+    throw new AppError("User not found", 404, "USER_NOT_FOUND");
+  }
+
+  return mapPublicUser(user);
+}
+
+export async function getRecentContacts(currentUserId: string): Promise<PublicUser[]> {
+  const result = await query<UserRow>(
+    `SELECT DISTINCT u.id, u.name, u.email, u.username, u.avatar_url, u.bio, u.last_seen, u.created_at,
+            c.updated_at AS conversation_updated_at
+     FROM conversation_participants cp_self
+     JOIN conversations c ON c.id = cp_self.conversation_id
+     JOIN conversation_participants cp_other
+       ON cp_other.conversation_id = c.id AND cp_other.user_id != $1
+     JOIN users u ON u.id = cp_other.user_id
+     WHERE cp_self.user_id = $1 AND u.is_active = TRUE
+     ORDER BY c.updated_at DESC
+     LIMIT 50`,
+    [currentUserId]
+  );
+
+  return result.rows.map(mapPublicUser);
+}
+
+export async function updateLastSeen(userId: string): Promise<Date> {
+  const result = await query<{ last_seen: Date }>(
+    `UPDATE users
+     SET last_seen = NOW(), updated_at = NOW()
+     WHERE id = $1
+     RETURNING last_seen`,
+    [userId]
+  );
+
+  return result.rows[0]?.last_seen ?? new Date();
+}

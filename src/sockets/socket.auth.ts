@@ -1,0 +1,73 @@
+import { Socket } from "socket.io";
+import config from "../config";
+import { query } from "../config/database";
+import { verifyAuthToken } from "../utils/jwt";
+
+function parseCookieHeader(cookieHeader?: string): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) {
+    return cookies;
+  }
+
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      cookies[key] = decodeURIComponent(val);
+    }
+  }
+
+  return cookies;
+}
+
+export async function authenticateSocket(
+  socket: Socket,
+  next: (err?: Error) => void
+): Promise<void> {
+  try {
+    const cookies = parseCookieHeader(socket.handshake.headers.cookie);
+    const cookieToken = cookies[config.cookie.authName];
+    const authToken =
+      typeof socket.handshake.auth?.token === "string"
+        ? socket.handshake.auth.token
+        : undefined;
+
+    const token = cookieToken || authToken;
+    if (!token) {
+      next(new Error("Authentication required"));
+      return;
+    }
+
+    const payload = verifyAuthToken(token);
+
+    const result = await query<{
+      id: string;
+      email: string;
+      name: string;
+      username: string;
+      is_active: boolean;
+    }>(
+      "SELECT id, email, name, username, is_active FROM users WHERE id = $1",
+      [payload.sub]
+    );
+
+    const user = result.rows[0];
+    if (!user || !user.is_active) {
+      next(new Error("Unauthorized socket user"));
+      return;
+    }
+
+    socket.data.user = {
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      username: user.username,
+    };
+
+    next();
+  } catch {
+    next(new Error("Invalid or expired authentication token"));
+  }
+}

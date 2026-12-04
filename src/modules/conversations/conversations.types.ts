@@ -1,0 +1,43 @@
+export interface ConversationParticipantInfo {
+  id: string;
+  name: string;
+  username: string;
+  avatarUrl: string | null;
+  online: boolean;
+  lastSeen: string;
+  joinedAt: string;
+  lastReadAt: string | null;
+}
+
+export interface ConversationSummary {
+  id: string;
+  type: "private" | "group";
+  name: string;
+  username: string;
+  avatar: string | null;
+  lastMessage: string;
+  lastMessageAt: string | null;
+  unreadCount: number;
+  online: boolean;
+  pinned: boolean;
+  participant: {
+    id: string;
+    name: string;
+    username: string;
+    avatarUrl: string | null;
+    online: boolean;
+    lastSeen: string;
+  } | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaginatedConversations {
+  items: ConversationSummary[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}

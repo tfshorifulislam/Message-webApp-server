@@ -1,0 +1,404 @@
+import http from "http";
+import request from "supertest";
+import { io as createSocketClient, Socket as ClientSocket } from "socket.io-client";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import app from "../src/app";
+import config from "../src/config";
+import { closeDatabasePool, pool } from "../src/config/database";
+import { googleOAuthClient } from "../src/config/google";
+import { findOrCreateGoogleUser } from "../src/modules/auth/auth.service";
+import { initializeSocketServer } from "../src/sockets";
+import { signAuthToken } from "../src/utils/jwt";
+
+function extractCookies(setCookieHeader: string[] | string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!setCookieHeader) return result;
+  const list = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
+  for (const cookieStr of list) {
+    const [pair] = cookieStr.split(";");
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx > 0) {
+      result[pair.slice(0, eqIdx).trim()] = decodeURIComponent(pair.slice(eqIdx + 1).trim());
+    }
+  }
+  return result;
+}
+
+describe("Callink Backend Integration Tests", () => {
+  const testRunId = Date.now().toString();
+  const createdUserIds: string[] = [];
+
+  let userA: { id: string; email: string; username: string; cookieHeader: string; csrf: string; token: string };
+  let userB: { id: string; email: string; username: string; cookieHeader: string; csrf: string; token: string };
+  let userC: { id: string; email: string; username: string; cookieHeader: string; csrf: string; token: string };
+
+  let httpServer: http.Server;
+  let ioServer: ReturnType<typeof initializeSocketServer>;
+  let serverUrl: string;
+  let conversationId: string;
+  let messageId: string;
+
+  beforeAll(async () => {
+    httpServer = http.createServer(app);
+    ioServer = initializeSocketServer(httpServer);
+
+    await new Promise<void>((resolve) => {
+      httpServer.listen(0, "127.0.0.1", () => {
+        const address = httpServer.address();
+        if (address && typeof address === "object") {
+          serverUrl = `http://127.0.0.1:${address.port}`;
+        }
+        resolve();
+      });
+    });
+
+    const createTestUser = async (suffix: string) => {
+      const res = await findOrCreateGoogleUser({
+        googleId: `test_google_${testRunId}_${suffix}`,
+        email: `test_${testRunId}_${suffix}@example.com`,
+        name: `Test User ${suffix}`,
+        avatarUrl: "https://example.com/avatar.png",
+      });
+      createdUserIds.push(res.user.id);
+
+      const meRes = await request(app)
+        .get("/api/auth/me")
+        .set("Cookie", `${config.cookie.authName}=${res.token}`);
+      const cookies = extractCookies(meRes.headers["set-cookie"]);
+      const csrf = cookies[config.cookie.csrfName] || meRes.body.csrfToken;
+
+      return {
+        id: res.user.id,
+        email: res.user.email,
+        username: res.user.username,
+        token: res.token,
+        csrf,
+        cookieHeader: `${config.cookie.authName}=${res.token}; ${config.cookie.csrfName}=${csrf}`,
+      };
+    };
+
+    userA = await createTestUser("alpha");
+    userB = await createTestUser("beta");
+    userC = await createTestUser("gamma");
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => ioServer.close(() => resolve()));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    if (createdUserIds.length > 0) {
+      await pool.query("DELETE FROM users WHERE id = ANY($1::uuid[])", [createdUserIds]);
+    }
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await closeDatabasePool();
+  });
+
+  describe("Health & Security", () => {
+    it("GET /health returns ok with connected database", async () => {
+      const res = await request(app).get("/health");
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.database).toBe("connected");
+    });
+
+    it("rejects unauthenticated access to protected routes", async () => {
+      const res = await request(app).get("/api/auth/me");
+      expect(res.status).toBe(401);
+      expect(res.body.success).toBe(false);
+    });
+
+    it("rejects invalid JWT token", async () => {
+      const res = await request(app)
+        .get("/api/auth/me")
+        .set("Cookie", `${config.cookie.authName}=invalid.jwt.token`);
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe("INVALID_TOKEN");
+    });
+  });
+
+  describe("Google OAuth Flow", () => {
+    it("GET /api/auth/google sets state cookie and redirects to Google", async () => {
+      const res = await request(app).get("/api/auth/google");
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toContain("https://accounts.google.com/o/oauth2/v2/auth");
+      const cookies = extractCookies(res.headers["set-cookie"]);
+      expect(cookies[config.cookie.oauthStateName]).toBeTruthy();
+    });
+
+    it("GET /api/auth/google/callback rejects mismatched state", async () => {
+      const res = await request(app)
+        .get("/api/auth/google/callback?code=fake&state=wrong")
+        .set("Cookie", `${config.cookie.oauthStateName}=expected`);
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("INVALID_OAUTH_STATE");
+    });
+
+    it("GET /api/auth/google/callback creates user on first login and sets HttpOnly cookie", async () => {
+      const getTokenSpy = vi
+        .spyOn(googleOAuthClient, "getToken")
+        .mockResolvedValueOnce({
+          tokens: { id_token: "mock-id-token" },
+          res: null,
+        } as never);
+
+      const verifySpy = vi
+        .spyOn(googleOAuthClient, "verifyIdToken")
+        .mockResolvedValueOnce({
+          getPayload: () => ({
+            sub: `oauth_sub_${testRunId}`,
+            email: `oauth_${testRunId}@example.com`,
+            email_verified: true,
+            name: "OAuth Test User",
+            picture: "https://example.com/pic.jpg",
+          }),
+        } as never);
+
+      const state = "valid-oauth-state-value";
+      const res = await request(app)
+        .get(`/api/auth/google/callback?code=auth-code&state=${state}`)
+        .set("Cookie", `${config.cookie.oauthStateName}=${state}`);
+
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toBe(config.frontendUrl);
+
+      const cookies = extractCookies(res.headers["set-cookie"]);
+      expect(cookies[config.cookie.authName]).toBeTruthy();
+      expect(cookies[config.cookie.csrfName]).toBeTruthy();
+
+      const dbUser = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE google_id = $1",
+        [`oauth_sub_${testRunId}`]
+      );
+      expect(dbUser.rowCount).toBe(1);
+      createdUserIds.push(dbUser.rows[0].id);
+
+      getTokenSpy.mockRestore();
+      verifySpy.mockRestore();
+    });
+
+    it("POST /api/auth/logout clears auth cookies", async () => {
+      const res = await request(app)
+        .post("/api/auth/logout")
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf);
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+    });
+  });
+
+  describe("Users & Discovery", () => {
+    it("searches users by name/username and excludes self", async () => {
+      const res = await request(app)
+        .get(`/api/users/search?q=${encodeURIComponent(userB.username)}`)
+        .set("Cookie", userA.cookieHeader);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.some((u: { id: string }) => u.id === userB.id)).toBe(true);
+      expect(res.body.data.some((u: { id: string }) => u.id === userA.id)).toBe(false);
+    });
+
+    it("updates own profile and fetches by username", async () => {
+      const updateRes = await request(app)
+        .patch("/api/users/me")
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf)
+        .send({ bio: "Hello from Callink!" });
+
+      expect(updateRes.status).toBe(200);
+      expect(updateRes.body.data.bio).toBe("Hello from Callink!");
+
+      const lookupRes = await request(app)
+        .get(`/api/users/${userA.username}`)
+        .set("Cookie", userA.cookieHeader);
+
+      expect(lookupRes.status).toBe(200);
+      expect(lookupRes.body.data.id).toBe(userA.id);
+    });
+  });
+
+  describe("Conversations & CSRF", () => {
+    it("blocks state-changing cookie request without CSRF token", async () => {
+      const res = await request(app)
+        .post("/api/conversations")
+        .set("Cookie", userA.cookieHeader)
+        .send({ participantId: userB.id });
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe("CSRF_INVALID");
+    });
+
+    it("rejects starting a conversation with yourself", async () => {
+      const res = await request(app)
+        .post("/api/conversations")
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf)
+        .send({ participantId: userA.id });
+
+      expect(res.status).toBe(400);
+    });
+
+    it("creates a private conversation and prevents duplicates", async () => {
+      const first = await request(app)
+        .post("/api/conversations")
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf)
+        .send({ participantId: userB.id });
+
+      expect(first.status).toBe(201);
+      expect(first.body.created).toBe(true);
+      conversationId = first.body.data.id;
+
+      const second = await request(app)
+        .post("/api/conversations")
+        .set("Cookie", userB.cookieHeader)
+        .set("x-csrf-token", userB.csrf)
+        .send({ participantId: userA.id });
+
+      expect(second.status).toBe(200);
+      expect(second.body.created).toBe(false);
+      expect(second.body.data.id).toBe(conversationId);
+    });
+
+    it("prevents non-participants from accessing the conversation", async () => {
+      const res = await request(app)
+        .get(`/api/conversations/${conversationId}`)
+        .set("Cookie", userC.cookieHeader);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe("FORBIDDEN_CONVERSATION");
+    });
+  });
+
+  describe("Messages & Authorization", () => {
+    it("sends, paginates, edits, marks read, and deletes messages", async () => {
+      const send1 = await request(app)
+        .post(`/api/conversations/${conversationId}/messages`)
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf)
+        .send({ content: "First message" });
+
+      expect(send1.status).toBe(201);
+      messageId = send1.body.data.id;
+
+      const send2 = await request(app)
+        .post(`/api/conversations/${conversationId}/messages`)
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf)
+        .send({ content: "Second message", replyToId: messageId });
+
+      expect(send2.status).toBe(201);
+      expect(send2.body.data.replyToId).toBe(messageId);
+
+      const pageRes = await request(app)
+        .get(`/api/conversations/${conversationId}/messages?page=1&limit=1`)
+        .set("Cookie", userB.cookieHeader);
+
+      expect(pageRes.status).toBe(200);
+      expect(pageRes.body.data).toHaveLength(1);
+      expect(pageRes.body.pagination.total).toBe(2);
+
+      const forbiddenEdit = await request(app)
+        .patch(`/api/messages/${messageId}`)
+        .set("Cookie", userB.cookieHeader)
+        .set("x-csrf-token", userB.csrf)
+        .send({ content: "Hacked" });
+
+      expect(forbiddenEdit.status).toBe(403);
+
+      const editRes = await request(app)
+        .patch(`/api/messages/${messageId}`)
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf)
+        .send({ content: "Edited first message" });
+
+      expect(editRes.status).toBe(200);
+      expect(editRes.body.data.content).toBe("Edited first message");
+
+      const readRes = await request(app)
+        .patch(`/api/messages/${messageId}/read`)
+        .set("Cookie", userB.cookieHeader)
+        .set("x-csrf-token", userB.csrf);
+
+      expect(readRes.status).toBe(200);
+      expect(readRes.body.data.status).toBe("read");
+
+      const deleteRes = await request(app)
+        .delete(`/api/messages/${messageId}`)
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf);
+
+      expect(deleteRes.status).toBe(200);
+      expect(deleteRes.body.data.deletedAt).toBeTruthy();
+    });
+  });
+
+  describe("Socket.IO Real-Time Messaging", () => {
+    it("rejects unauthenticated socket connections", async () => {
+      const client = createSocketClient(serverUrl, {
+        transports: ["websocket"],
+        reconnection: false,
+      });
+
+      await new Promise<void>((resolve) => {
+        client.on("connect_error", (err) => {
+          expect(err.message).toContain("Authentication required");
+          client.close();
+          resolve();
+        });
+      });
+    });
+
+    it("delivers real-time messages and read receipts between authenticated users", async () => {
+      const connectClient = (token: string): Promise<ClientSocket> =>
+        new Promise((resolve, reject) => {
+          const socket = createSocketClient(serverUrl, {
+            transports: ["websocket"],
+            extraHeaders: {
+              Cookie: `${config.cookie.authName}=${token}`,
+            },
+          });
+          socket.on("connect", () => resolve(socket));
+          socket.on("connect_error", reject);
+        });
+
+      const socketA = await connectClient(signAuthToken({ sub: userA.id, email: userA.email }));
+      const socketB = await connectClient(signAuthToken({ sub: userB.id, email: userB.email }));
+
+      try {
+        const receivedMessage = new Promise<{ id: string; content: string }>((resolve) => {
+          socketB.on("message:new", (msg) => {
+            if (msg.content === "Hello via Socket.IO") {
+              resolve(msg);
+            }
+          });
+        });
+
+        const sendAck = await new Promise<{ ok: boolean; data: { id: string } }>((resolve) => {
+          socketA.emit(
+            "message:send",
+            { conversationId, content: "Hello via Socket.IO" },
+            (ack: { ok: boolean; data: { id: string } }) => resolve(ack)
+          );
+        });
+
+        expect(sendAck.ok).toBe(true);
+        const msg = await receivedMessage;
+        expect(msg.id).toBe(sendAck.data.id);
+
+        const statusUpdate = new Promise<{ messageId: string; status: string }>((resolve) => {
+          socketA.on("message:status", (payload) => {
+            if (payload.messageId === msg.id && payload.status === "read") {
+              resolve(payload);
+            }
+          });
+        });
+
+        socketB.emit("message:read", { messageId: msg.id });
+        const statusPayload = await statusUpdate;
+        expect(statusPayload.status).toBe("read");
+      } finally {
+        socketA.close();
+        socketB.close();
+      }
+    });
+  });
+});
