@@ -2,11 +2,14 @@ import http from "http";
 import app from "./app";
 import config from "./config";
 import { closeDatabasePool, testDatabaseConnection } from "./config/database";
+import { ensureDatabaseInitialized } from "./database/init";
 import { initializeSocketServer } from "./sockets";
 
 async function startServer(): Promise<void> {
   await testDatabaseConnection();
   console.log("Connected to PostgreSQL database.");
+
+  await ensureDatabaseInitialized();
 
   const httpServer = http.createServer(app);
   const io = initializeSocketServer(httpServer);

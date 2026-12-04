@@ -1,0 +1,273 @@
+import { PoolClient } from "pg";
+import { closeDatabasePool, pool } from "../config/database";
+
+export const REQUIRED_TABLES = [
+  "users",
+  "conversations",
+  "conversation_participants",
+  "messages",
+  "message_statuses",
+  "calls",
+  "schema_migrations",
+] as const;
+
+export type RequiredTableName = (typeof REQUIRED_TABLES)[number];
+
+export interface DatabaseInitResult {
+  schema: string;
+  existingTables: RequiredTableName[];
+  createdTables: RequiredTableName[];
+  verifiedTables: RequiredTableName[];
+}
+
+const SCHEMA_STATEMENTS: ReadonlyArray<{
+  table?: RequiredTableName;
+  sql: string;
+}> = [
+  {
+    sql: `CREATE EXTENSION IF NOT EXISTS pgcrypto;`,
+  },
+  {
+    table: "users",
+    sql: `
+      CREATE TABLE IF NOT EXISTS users (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        google_id VARCHAR(255) UNIQUE NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        email VARCHAR(255) UNIQUE NOT NULL,
+        username VARCHAR(50) UNIQUE NOT NULL,
+        avatar_url TEXT,
+        bio VARCHAR(300) NOT NULL DEFAULT '',
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
+      CREATE INDEX IF NOT EXISTS idx_users_name_lower ON users (LOWER(name));
+    `,
+  },
+  {
+    table: "conversations",
+    sql: `
+      CREATE TABLE IF NOT EXISTS conversations (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        type VARCHAR(20) NOT NULL DEFAULT 'private' CHECK (type IN ('private', 'group')),
+        name VARCHAR(120),
+        description TEXT NOT NULL DEFAULT '',
+        avatar_url TEXT,
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        direct_key VARCHAR(100) UNIQUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE conversations
+        ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS avatar_url TEXT,
+        ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS idx_conversations_type ON conversations (type);
+    `,
+  },
+  {
+    table: "conversation_participants",
+    sql: `
+      CREATE TABLE IF NOT EXISTS conversation_participants (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role VARCHAR(20) NOT NULL DEFAULT 'member',
+        is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+        joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_read_at TIMESTAMPTZ,
+        UNIQUE (conversation_id, user_id)
+      );
+      ALTER TABLE conversation_participants
+        ADD COLUMN IF NOT EXISTS role VARCHAR(20) NOT NULL DEFAULT 'member';
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1
+          FROM pg_constraint c
+          JOIN pg_namespace n ON n.oid = c.connamespace
+          WHERE c.conname = 'conversation_participants_role_check'
+            AND n.nspname = current_schema()
+        ) THEN
+          ALTER TABLE conversation_participants
+            ADD CONSTRAINT conversation_participants_role_check
+            CHECK (role IN ('admin', 'member'));
+        END IF;
+      END $$;
+      CREATE INDEX IF NOT EXISTS idx_conversation_participants_user_id ON conversation_participants (user_id);
+      CREATE INDEX IF NOT EXISTS idx_conversation_participants_conversation_id ON conversation_participants (conversation_id);
+      CREATE INDEX IF NOT EXISTS idx_conversation_participants_role ON conversation_participants (conversation_id, role);
+    `,
+  },
+  {
+    table: "messages",
+    sql: `
+      CREATE TABLE IF NOT EXISTS messages (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        sender_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        reply_to_id UUID REFERENCES messages(id) ON DELETE SET NULL,
+        content TEXT NOT NULL,
+        message_type VARCHAR(20) NOT NULL DEFAULT 'text' CHECK (message_type IN ('text', 'image', 'file', 'system')),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        deleted_at TIMESTAMPTZ
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_conversation_created ON messages (conversation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages (sender_id);
+    `,
+  },
+  {
+    table: "message_statuses",
+    sql: `
+      CREATE TABLE IF NOT EXISTS message_statuses (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status VARCHAR(20) NOT NULL DEFAULT 'sent' CHECK (status IN ('sent', 'delivered', 'read')),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (message_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_message_statuses_user_status ON message_statuses (user_id, status);
+      CREATE INDEX IF NOT EXISTS idx_message_statuses_message_id ON message_statuses (message_id);
+    `,
+  },
+  {
+    table: "calls",
+    sql: `
+      CREATE TABLE IF NOT EXISTS calls (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        caller_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        receiver_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        call_type VARCHAR(20) NOT NULL CHECK (call_type IN ('audio', 'video')),
+        status VARCHAR(20) NOT NULL DEFAULT 'ringing' CHECK (
+          status IN ('ringing', 'accepted', 'completed', 'missed', 'rejected', 'cancelled', 'failed', 'busy')
+        ),
+        started_at TIMESTAMPTZ,
+        ended_at TIMESTAMPTZ,
+        duration_seconds INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_calls_conversation_created ON calls (conversation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_calls_caller_id ON calls (caller_id);
+      CREATE INDEX IF NOT EXISTS idx_calls_receiver_id ON calls (receiver_id);
+      CREATE INDEX IF NOT EXISTS idx_calls_status ON calls (status);
+    `,
+  },
+  {
+    table: "schema_migrations",
+    sql: `
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version VARCHAR(255) PRIMARY KEY,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `,
+  },
+];
+
+async function getExistingTablesInSchema(
+  client: PoolClient,
+  schema: string
+): Promise<Set<string>> {
+  const result = await client.query<{ tablename: string }>(
+    `SELECT tablename
+     FROM pg_tables
+     WHERE schemaname = $1`,
+    [schema]
+  );
+  return new Set(result.rows.map((row) => row.tablename));
+}
+
+export async function initializeDatabaseSchema(options?: {
+  schema?: string;
+}): Promise<DatabaseInitResult> {
+  const schema = options?.schema ?? "public";
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(schema)) {
+    throw new Error(`Invalid PostgreSQL schema name: ${schema}`);
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    if (schema !== "public") {
+      await client.query(`SET LOCAL search_path TO "${schema}", public`);
+    }
+
+    const beforeTables = await getExistingTablesInSchema(client, schema);
+    const existingTables: RequiredTableName[] = [];
+    const createdTables: RequiredTableName[] = [];
+
+    for (const step of SCHEMA_STATEMENTS) {
+      await client.query(step.sql);
+      if (step.table) {
+        if (beforeTables.has(step.table)) {
+          existingTables.push(step.table);
+        } else {
+          createdTables.push(step.table);
+        }
+      }
+    }
+
+    const afterTables = await getExistingTablesInSchema(client, schema);
+    const missingAfter = REQUIRED_TABLES.filter((t) => !afterTables.has(t));
+    if (missingAfter.length > 0) {
+      throw new Error(
+        `Database initialization failed: missing tables after setup: ${missingAfter.join(", ")}`
+      );
+    }
+
+    await client.query("COMMIT");
+
+    console.info("[DB Init] Schema verification complete", {
+      schema,
+      existingTables,
+      createdTables,
+    });
+
+    return {
+      schema,
+      existingTables,
+      createdTables,
+      verifiedTables: [...REQUIRED_TABLES],
+    };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error("[DB Init] Failed to initialize database schema:", error);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+let initPromise: Promise<DatabaseInitResult> | null = null;
+
+export function ensureDatabaseInitialized(): Promise<DatabaseInitResult> {
+  if (!initPromise) {
+    initPromise = initializeDatabaseSchema().catch((error) => {
+      initPromise = null;
+      throw error;
+    });
+  }
+  return initPromise;
+}
+
+if (require.main === module) {
+  initializeDatabaseSchema()
+    .then(async (result) => {
+      console.log("Database initialization completed:", result);
+      await closeDatabasePool();
+      process.exit(0);
+    })
+    .catch(async (error) => {
+      console.error("Database initialization failed:", error);
+      await closeDatabasePool();
+      process.exit(1);
+    });
+}
