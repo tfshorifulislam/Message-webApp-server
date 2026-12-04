@@ -20,9 +20,10 @@ interface CallRow {
   id: string;
   conversation_id: string;
   caller_id: string;
-  receiver_id: string;
+  receiver_id: string | null;
   call_type: CallType;
   status: CallStatus;
+  is_group?: boolean;
   started_at: Date | null;
   ended_at: Date | null;
   duration_seconds: number;
@@ -30,8 +31,8 @@ interface CallRow {
   caller_name?: string;
   caller_username?: string;
   caller_avatar_url?: string | null;
-  receiver_name?: string;
-  receiver_username?: string;
+  receiver_name?: string | null;
+  receiver_username?: string | null;
   receiver_avatar_url?: string | null;
 }
 
@@ -40,9 +41,10 @@ function mapCallRow(row: CallRow): CallRecord {
     id: row.id,
     conversationId: row.conversation_id,
     callerId: row.caller_id,
-    receiverId: row.receiver_id,
+    receiverId: row.receiver_id ?? null,
     callType: row.call_type,
     status: row.status,
+    isGroup: Boolean(row.is_group),
     startedAt: row.started_at ? row.started_at.toISOString() : null,
     endedAt: row.ended_at ? row.ended_at.toISOString() : null,
     durationSeconds: Number(row.duration_seconds || 0),
@@ -55,14 +57,15 @@ function mapCallRow(row: CallRow): CallRecord {
           avatarUrl: row.caller_avatar_url ?? null,
         }
       : undefined,
-    receiver: row.receiver_name
-      ? {
-          id: row.receiver_id,
-          name: row.receiver_name,
-          username: row.receiver_username || "",
-          avatarUrl: row.receiver_avatar_url ?? null,
-        }
-      : undefined,
+    receiver:
+      row.receiver_id && row.receiver_name
+        ? {
+            id: row.receiver_id,
+            name: row.receiver_name,
+            username: row.receiver_username || "",
+            avatarUrl: row.receiver_avatar_url ?? null,
+          }
+        : undefined,
   };
 }
 
@@ -404,7 +407,7 @@ export async function getConversationCalls(
        ur.avatar_url AS receiver_avatar_url
      FROM calls c
      JOIN users uc ON uc.id = c.caller_id
-     JOIN users ur ON ur.id = c.receiver_id
+     LEFT JOIN users ur ON ur.id = c.receiver_id
      WHERE c.conversation_id = $1
      ORDER BY c.created_at DESC
      LIMIT $2 OFFSET $3`,

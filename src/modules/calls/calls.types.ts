@@ -21,9 +21,10 @@ export interface CallRecord {
   id: string;
   conversationId: string;
   callerId: string;
-  receiverId: string;
+  receiverId: string | null;
   callType: CallType;
   status: CallStatus;
+  isGroup?: boolean;
   startedAt: string | null;
   endedAt: string | null;
   durationSeconds: number;
@@ -59,4 +60,48 @@ export interface ActiveCallSession {
   receiverSocketId: string | null;
   startedAt: Date | null;
   disconnectTimer?: NodeJS.Timeout | null;
+}
+
+export type GroupCallConnectionStatus =
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected";
+
+export interface GroupCallParticipantInfo {
+  userId: string;
+  name: string;
+  username: string;
+  avatarUrl: string | null;
+  isMuted: boolean;
+  isCameraOff: boolean;
+  isSpeaking?: boolean;
+  connectionStatus: GroupCallConnectionStatus;
+  joinedAt: string;
+}
+
+export interface GroupCallParticipantState extends GroupCallParticipantInfo {
+  socketId: string;
+  disconnectTimer?: NodeJS.Timeout | null;
+}
+
+export interface ActiveGroupCallSession {
+  id: string;
+  conversationId: string;
+  conversationName: string;
+  callerId: string;
+  callType: CallType;
+  startedAt: Date;
+  participants: Map<string, GroupCallParticipantState>;
+}
+
+export interface ActiveGroupCallSummary {
+  callId: string;
+  conversationId: string;
+  conversationName: string;
+  callerId: string;
+  callType: CallType;
+  startedAt: string;
+  participantCount: number;
+  participants: GroupCallParticipantInfo[];
 }

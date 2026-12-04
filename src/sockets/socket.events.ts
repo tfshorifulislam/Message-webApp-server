@@ -8,10 +8,29 @@ import {
   initiateCall,
 } from "../modules/calls/calls.service";
 import {
+  assertGroupCallRelayTargets,
+  finalizeGroupCall,
+  getActiveGroupCallForUser,
+  joinGroupCall,
+  leaveGroupCall,
+  startGroupCall,
+  toGroupCallSummary,
+  updateGroupCallCamera,
+  updateGroupCallMute,
+  updateGroupCallParticipantStatus,
+} from "../modules/calls/group-calls.service";
+import {
   callIceCandidatePayloadSchema,
   callIdPayloadSchema,
   callInitiateSchema,
   callSdpPayloadSchema,
+  groupCallCameraSchema,
+  groupCallJoinSchema,
+  groupCallMuteSchema,
+  groupCallParticipantUpdateSchema,
+  groupCallRelayIceSchema,
+  groupCallRelaySdpSchema,
+  groupCallStartSchema,
 } from "../modules/calls/calls.validation";
 import {
   assertConversationParticipant,
@@ -63,6 +82,19 @@ export const SOCKET_EVENTS = {
   CALL_ANSWER: "call:answer",
   CALL_ICE_CANDIDATE: "call:ice-candidate",
   CALL_PARTICIPANT_DISCONNECTED: "call:participant-disconnected",
+  GROUP_CALL_START: "group-call:start",
+  GROUP_CALL_INCOMING: "group-call:incoming",
+  GROUP_CALL_JOIN: "group-call:join",
+  GROUP_CALL_LEAVE: "group-call:leave",
+  GROUP_CALL_PARTICIPANT_JOINED: "group-call:participant-joined",
+  GROUP_CALL_PARTICIPANT_LEFT: "group-call:participant-left",
+  GROUP_CALL_OFFER: "group-call:offer",
+  GROUP_CALL_ANSWER: "group-call:answer",
+  GROUP_CALL_ICE_CANDIDATE: "group-call:ice-candidate",
+  GROUP_CALL_MUTE: "group-call:mute",
+  GROUP_CALL_CAMERA: "group-call:camera",
+  GROUP_CALL_END: "group-call:end",
+  GROUP_CALL_PARTICIPANT_UPDATE: "group-call:participant-update",
 } as const;
 
 const uuidSchema = z.string().uuid();
@@ -90,6 +122,17 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
   if (activeCallOnConnect?.disconnectTimer) {
     clearTimeout(activeCallOnConnect.disconnectTimer);
     activeCallOnConnect.disconnectTimer = null;
+  }
+
+  const activeGroupCallOnConnect = getActiveGroupCallForUser(user.id);
+  const groupSelfOnConnect = activeGroupCallOnConnect?.participants.get(user.id);
+  if (groupSelfOnConnect) {
+    if (groupSelfOnConnect.disconnectTimer) {
+      clearTimeout(groupSelfOnConnect.disconnectTimer);
+      groupSelfOnConnect.disconnectTimer = null;
+    }
+    groupSelfOnConnect.socketId = socket.id;
+    groupSelfOnConnect.connectionStatus = "connected";
   }
 
   const handleJoinRoom = async (payload: { conversationId?: string }, ack: unknown) => {
@@ -512,6 +555,430 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
     }
   );
 
+  // ==========================
+  // Group Call Signaling
+  // ==========================
+
+  socket.on(
+    SOCKET_EVENTS.GROUP_CALL_START,
+    async (
+      payload: { conversationId?: string; callType?: "audio" | "video" },
+      ack
+    ) => {
+      try {
+        const validated = groupCallStartSchema.parse(payload);
+        const result = await startGroupCall({
+          conversationId: validated.conversationId,
+          callerId: user.id,
+          callerSocketId: socket.id,
+          callType: validated.callType,
+        });
+
+        for (const memberId of result.memberIds) {
+          if (memberId === user.id) continue;
+          io.to(`user:${memberId}`).emit(SOCKET_EVENTS.GROUP_CALL_INCOMING, {
+            call: result.call,
+            summary: result.summary,
+            caller: result.caller,
+          });
+        }
+
+        io.to(`conversation:${validated.conversationId}`).emit(
+          SOCKET_EVENTS.GROUP_CALL_PARTICIPANT_UPDATE,
+          {
+            callId: result.session.id,
+            conversationId: validated.conversationId,
+            summary: result.summary,
+          }
+        );
+
+        replyAck(ack, {
+          ok: true,
+          data: {
+            call: result.call,
+            summary: result.summary,
+          },
+        });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to start group call",
+        });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.GROUP_CALL_JOIN,
+    async (
+      payload: { callId?: string; conversationId?: string },
+      ack
+    ) => {
+      try {
+        const validated = groupCallJoinSchema.parse(payload);
+        const result = await joinGroupCall({
+          callId: validated.callId,
+          conversationId: validated.conversationId,
+          userId: user.id,
+          socketId: socket.id,
+        });
+
+        if (!result.alreadyInCall) {
+          for (const participant of result.session.participants.values()) {
+            if (participant.userId === user.id) continue;
+            io.to(participant.socketId).emit(
+              SOCKET_EVENTS.GROUP_CALL_PARTICIPANT_JOINED,
+              {
+                callId: result.session.id,
+                conversationId: result.session.conversationId,
+                participant: result.joinedParticipant,
+                summary: result.summary,
+              }
+            );
+          }
+        }
+
+        io.to(`conversation:${result.session.conversationId}`).emit(
+          SOCKET_EVENTS.GROUP_CALL_PARTICIPANT_UPDATE,
+          {
+            callId: result.session.id,
+            conversationId: result.session.conversationId,
+            summary: result.summary,
+          }
+        );
+
+        replyAck(ack, {
+          ok: true,
+          data: {
+            summary: result.summary,
+            existingParticipants: result.existingParticipants,
+            self: result.joinedParticipant,
+          },
+        });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to join group call",
+        });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.GROUP_CALL_LEAVE,
+    async (payload: { callId?: string }, ack) => {
+      try {
+        const { callId } = callIdPayloadSchema.parse(payload);
+        const result = await leaveGroupCall(callId, user.id);
+        if (!result) {
+          replyAck(ack, { ok: false, error: "Group call not found" });
+          return;
+        }
+
+        io.to(`conversation:${result.conversationId}`).emit(
+          SOCKET_EVENTS.GROUP_CALL_PARTICIPANT_LEFT,
+          {
+            callId,
+            conversationId: result.conversationId,
+            userId: user.id,
+            participants: result.remainingParticipants,
+            summary: result.summary,
+          }
+        );
+
+        io.to(`conversation:${result.conversationId}`).emit(
+          SOCKET_EVENTS.GROUP_CALL_PARTICIPANT_UPDATE,
+          {
+            callId,
+            conversationId: result.conversationId,
+            summary: result.summary,
+          }
+        );
+
+        if (result.endedCall) {
+          io.to(`conversation:${result.conversationId}`).emit(
+            SOCKET_EVENTS.GROUP_CALL_END,
+            {
+              callId,
+              conversationId: result.conversationId,
+              call: result.endedCall,
+              endedBy: user.id,
+            }
+          );
+        }
+
+        replyAck(ack, { ok: true, data: result });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to leave group call",
+        });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.GROUP_CALL_OFFER,
+    (payload: { callId?: string; targetUserId?: string; sdp?: unknown }, ack) => {
+      try {
+        const validated = groupCallRelaySdpSchema.parse(payload);
+        const { targetParticipant } = assertGroupCallRelayTargets(
+          validated.callId,
+          user.id,
+          validated.targetUserId
+        );
+
+        io.to(targetParticipant.socketId).emit(SOCKET_EVENTS.GROUP_CALL_OFFER, {
+          callId: validated.callId,
+          fromUserId: user.id,
+          sdp: validated.sdp,
+        });
+        replyAck(ack, { ok: true });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to relay group call offer",
+        });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.GROUP_CALL_ANSWER,
+    (payload: { callId?: string; targetUserId?: string; sdp?: unknown }, ack) => {
+      try {
+        const validated = groupCallRelaySdpSchema.parse(payload);
+        const { targetParticipant } = assertGroupCallRelayTargets(
+          validated.callId,
+          user.id,
+          validated.targetUserId
+        );
+
+        io.to(targetParticipant.socketId).emit(SOCKET_EVENTS.GROUP_CALL_ANSWER, {
+          callId: validated.callId,
+          fromUserId: user.id,
+          sdp: validated.sdp,
+        });
+        replyAck(ack, { ok: true });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to relay group call answer",
+        });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.GROUP_CALL_ICE_CANDIDATE,
+    (
+      payload: {
+        callId?: string;
+        targetUserId?: string;
+        candidate?: unknown;
+      },
+      ack
+    ) => {
+      try {
+        const validated = groupCallRelayIceSchema.parse(payload);
+        const { targetParticipant } = assertGroupCallRelayTargets(
+          validated.callId,
+          user.id,
+          validated.targetUserId
+        );
+
+        io.to(targetParticipant.socketId).emit(
+          SOCKET_EVENTS.GROUP_CALL_ICE_CANDIDATE,
+          {
+            callId: validated.callId,
+            fromUserId: user.id,
+            candidate: validated.candidate,
+          }
+        );
+        replyAck(ack, { ok: true });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to relay group call ICE candidate",
+        });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.GROUP_CALL_MUTE,
+    (payload: { callId?: string; isMuted?: boolean }, ack) => {
+      try {
+        const validated = groupCallMuteSchema.parse(payload);
+        const { session, participant } = updateGroupCallMute(
+          validated.callId,
+          user.id,
+          validated.isMuted
+        );
+
+        for (const p of session.participants.values()) {
+          if (p.userId === user.id) continue;
+          io.to(p.socketId).emit(SOCKET_EVENTS.GROUP_CALL_MUTE, {
+            callId: session.id,
+            userId: user.id,
+            isMuted: validated.isMuted,
+            participant,
+          });
+        }
+        replyAck(ack, { ok: true, data: participant });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to update mute state",
+        });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.GROUP_CALL_CAMERA,
+    (payload: { callId?: string; isCameraOff?: boolean }, ack) => {
+      try {
+        const validated = groupCallCameraSchema.parse(payload);
+        const { session, participant } = updateGroupCallCamera(
+          validated.callId,
+          user.id,
+          validated.isCameraOff
+        );
+
+        for (const p of session.participants.values()) {
+          if (p.userId === user.id) continue;
+          io.to(p.socketId).emit(SOCKET_EVENTS.GROUP_CALL_CAMERA, {
+            callId: session.id,
+            userId: user.id,
+            isCameraOff: validated.isCameraOff,
+            participant,
+          });
+        }
+        replyAck(ack, { ok: true, data: participant });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to update camera state",
+        });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.GROUP_CALL_PARTICIPANT_UPDATE,
+    (
+      payload: {
+        callId?: string;
+        connectionStatus?:
+          | "connecting"
+          | "connected"
+          | "reconnecting"
+          | "disconnected";
+        isSpeaking?: boolean;
+      },
+      ack
+    ) => {
+      try {
+        const validated = groupCallParticipantUpdateSchema.parse(payload);
+        const { session, participant } = updateGroupCallParticipantStatus(
+          validated.callId,
+          user.id,
+          {
+            connectionStatus: validated.connectionStatus,
+            isSpeaking: validated.isSpeaking,
+          }
+        );
+
+        for (const p of session.participants.values()) {
+          if (p.userId === user.id) continue;
+          io.to(p.socketId).emit(SOCKET_EVENTS.GROUP_CALL_PARTICIPANT_UPDATE, {
+            callId: session.id,
+            conversationId: session.conversationId,
+            participant,
+            summary: toGroupCallSummary(session),
+          });
+        }
+        replyAck(ack, { ok: true, data: participant });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to update participant state",
+        });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.GROUP_CALL_END,
+    async (payload: { callId?: string }, ack) => {
+      try {
+        const { callId } = callIdPayloadSchema.parse(payload);
+        const result = await finalizeGroupCall(callId, user.id, "completed");
+        if (!result) {
+          replyAck(ack, { ok: false, error: "Group call not found" });
+          return;
+        }
+
+        io.to(`conversation:${result.conversationId}`).emit(
+          SOCKET_EVENTS.GROUP_CALL_END,
+          {
+            callId,
+            conversationId: result.conversationId,
+            call: result.call,
+            endedBy: user.id,
+          }
+        );
+
+        io.to(`conversation:${result.conversationId}`).emit(
+          SOCKET_EVENTS.GROUP_CALL_PARTICIPANT_UPDATE,
+          {
+            callId,
+            conversationId: result.conversationId,
+            summary: null,
+          }
+        );
+
+        replyAck(ack, { ok: true, data: result.call });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to end group call",
+        });
+      }
+    }
+  );
+
   socket.on("disconnect", async () => {
     const becameOffline = removeOnlineSocket(user.id, socket.id);
     if (!becameOffline) {
@@ -561,6 +1028,74 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
                     call: finalized.call,
                     endedBy: user.id,
                   });
+                }
+              })
+              .catch(() => {});
+          }, 15000);
+        }
+      }
+
+      const activeGroupCall = getActiveGroupCallForUser(user.id);
+      if (activeGroupCall) {
+        const selfParticipant = activeGroupCall.participants.get(user.id);
+        if (selfParticipant) {
+          selfParticipant.connectionStatus = "reconnecting";
+
+          for (const p of activeGroupCall.participants.values()) {
+            if (p.userId === user.id) continue;
+            io.to(p.socketId).emit(
+              SOCKET_EVENTS.GROUP_CALL_PARTICIPANT_UPDATE,
+              {
+                callId: activeGroupCall.id,
+                conversationId: activeGroupCall.conversationId,
+                participant: {
+                  userId: selfParticipant.userId,
+                  name: selfParticipant.name,
+                  username: selfParticipant.username,
+                  avatarUrl: selfParticipant.avatarUrl,
+                  isMuted: selfParticipant.isMuted,
+                  isCameraOff: selfParticipant.isCameraOff,
+                  isSpeaking: false,
+                  connectionStatus: "reconnecting",
+                  joinedAt: selfParticipant.joinedAt,
+                },
+                summary: toGroupCallSummary(activeGroupCall),
+              }
+            );
+          }
+
+          selfParticipant.disconnectTimer = setTimeout(() => {
+            void leaveGroupCall(activeGroupCall.id, user.id)
+              .then((left) => {
+                if (!left) return;
+                io.to(`conversation:${left.conversationId}`).emit(
+                  SOCKET_EVENTS.GROUP_CALL_PARTICIPANT_LEFT,
+                  {
+                    callId: activeGroupCall.id,
+                    conversationId: left.conversationId,
+                    userId: user.id,
+                    participants: left.remainingParticipants,
+                    summary: left.summary,
+                  }
+                );
+                io.to(`conversation:${left.conversationId}`).emit(
+                  SOCKET_EVENTS.GROUP_CALL_PARTICIPANT_UPDATE,
+                  {
+                    callId: activeGroupCall.id,
+                    conversationId: left.conversationId,
+                    summary: left.summary,
+                  }
+                );
+                if (left.endedCall) {
+                  io.to(`conversation:${left.conversationId}`).emit(
+                    SOCKET_EVENTS.GROUP_CALL_END,
+                    {
+                      callId: activeGroupCall.id,
+                      conversationId: left.conversationId,
+                      call: left.endedCall,
+                      endedBy: user.id,
+                    }
+                  );
                 }
               })
               .catch(() => {});

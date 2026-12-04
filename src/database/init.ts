@@ -8,6 +8,7 @@ export const REQUIRED_TABLES = [
   "messages",
   "message_statuses",
   "calls",
+  "call_participants",
   "schema_migrations",
 ] as const;
 
@@ -142,21 +143,40 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         caller_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        receiver_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        receiver_id UUID REFERENCES users(id) ON DELETE CASCADE,
         call_type VARCHAR(20) NOT NULL CHECK (call_type IN ('audio', 'video')),
         status VARCHAR(20) NOT NULL DEFAULT 'ringing' CHECK (
           status IN ('ringing', 'accepted', 'completed', 'missed', 'rejected', 'cancelled', 'failed', 'busy')
         ),
+        is_group BOOLEAN NOT NULL DEFAULT FALSE,
         started_at TIMESTAMPTZ,
         ended_at TIMESTAMPTZ,
         duration_seconds INTEGER NOT NULL DEFAULT 0,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE calls
+        ALTER COLUMN receiver_id DROP NOT NULL,
+        ADD COLUMN IF NOT EXISTS is_group BOOLEAN NOT NULL DEFAULT FALSE;
       CREATE INDEX IF NOT EXISTS idx_calls_conversation_created ON calls (conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_calls_caller_id ON calls (caller_id);
       CREATE INDEX IF NOT EXISTS idx_calls_receiver_id ON calls (receiver_id);
       CREATE INDEX IF NOT EXISTS idx_calls_status ON calls (status);
+    `,
+  },
+  {
+    table: "call_participants",
+    sql: `
+      CREATE TABLE IF NOT EXISTS call_participants (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        call_id UUID NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        left_at TIMESTAMPTZ,
+        UNIQUE (call_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_call_participants_call_id ON call_participants (call_id);
+      CREATE INDEX IF NOT EXISTS idx_call_participants_user_id ON call_participants (user_id);
     `,
   },
   {

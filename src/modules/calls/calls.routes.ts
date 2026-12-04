@@ -3,6 +3,7 @@ import { authenticate } from "../../middleware/auth.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   getActiveCallHandler,
+  getActiveGroupCallsHandler,
   getIceServersHandler,
   listConversationCallsHandler,
 } from "./calls.controller";
@@ -15,6 +16,7 @@ export const callsRouter = Router();
 callsRouter.use(authenticate);
 callsRouter.get("/ice-servers", getIceServersHandler);
 callsRouter.get("/active", getActiveCallHandler);
+callsRouter.get("/group/active", getActiveGroupCallsHandler);
 
 export const conversationCallsRouter = Router();
 conversationCallsRouter.use(authenticate);

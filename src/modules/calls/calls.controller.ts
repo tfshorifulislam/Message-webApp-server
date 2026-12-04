@@ -6,6 +6,7 @@ import {
   getConversationCalls,
   getIceServers,
 } from "./calls.service";
+import { getActiveGroupCallsForUser } from "./group-calls.service";
 
 export const getIceServersHandler = asyncHandler(
   async (_req: Request, res: Response) => {
@@ -38,6 +39,18 @@ export const getActiveCallHandler = asyncHandler(
             startedAt: session.startedAt ? session.startedAt.toISOString() : null,
           }
         : null,
+    });
+  }
+);
+
+export const getActiveGroupCallsHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const activeGroupCalls = await getActiveGroupCallsForUser(authUser.id);
+
+    res.status(200).json({
+      success: true,
+      data: activeGroupCalls,
     });
   }
 );
