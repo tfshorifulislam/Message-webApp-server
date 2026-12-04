@@ -15,7 +15,15 @@ export function assertLiveKitConfig(): {
   apiSecret: string;
   url: string;
 } {
-  if (!isLiveKitConfigured()) {
+  const missing: string[] = [];
+  if (!config.livekit.apiKey) missing.push("LIVEKIT_API_KEY");
+  if (!config.livekit.apiSecret) missing.push("LIVEKIT_API_SECRET");
+  if (!config.livekit.url) missing.push("LIVEKIT_URL");
+
+  if (missing.length > 0) {
+    console.error("[LiveKit] Missing required environment variables", {
+      missing,
+    });
     throw new AppError(
       "Group calling (LiveKit) is not configured on the server",
       503,
@@ -23,9 +31,9 @@ export function assertLiveKitConfig(): {
     );
   }
   return {
-    apiKey: config.livekit.apiKey,
-    apiSecret: config.livekit.apiSecret,
-    url: config.livekit.url,
+    apiKey: config.livekit.apiKey.trim(),
+    apiSecret: config.livekit.apiSecret.trim(),
+    url: config.livekit.url.trim().replace(/\/+$/, ""),
   };
 }
 
@@ -45,31 +53,49 @@ export async function createLiveKitRoomToken(input: {
 }): Promise<{ token: string; livekitUrl: string }> {
   const { apiKey, apiSecret, url } = assertLiveKitConfig();
 
-  const at = new AccessToken(apiKey, apiSecret, {
-    identity: input.userId,
-    name: input.name,
-    metadata: JSON.stringify({
-      userId: input.userId,
+  try {
+    const ttl = "4h";
+    const at = new AccessToken(apiKey, apiSecret, {
+      identity: input.userId,
       name: input.name,
-      username: input.username,
-      avatarUrl: input.avatarUrl,
-    }),
-    ttl: "4h",
-  });
+      metadata: JSON.stringify({
+        userId: input.userId,
+        name: input.name,
+        username: input.username,
+        avatarUrl: input.avatarUrl,
+      }),
+      ttl,
+    });
 
-  at.addGrant({
-    roomJoin: true,
-    room: input.roomName,
-    canPublish: true,
-    canSubscribe: true,
-    canPublishData: true,
-  });
+    at.addGrant({
+      roomJoin: true,
+      room: input.roomName,
+      canPublish: true,
+      canSubscribe: true,
+      canPublishData: true,
+    });
 
-  const token = await at.toJwt();
-  return {
-    token,
-    livekitUrl: url,
-  };
+    const token = await at.toJwt();
+    console.info("[LiveKit] Token generated", {
+      roomName: input.roomName,
+      identity: input.userId,
+      issPrefix: `${apiKey.slice(0, 6)}...`,
+      ttl,
+      livekitUrl: url,
+    });
+
+    return {
+      token,
+      livekitUrl: url,
+    };
+  } catch (error) {
+    console.error("[LiveKit] Token generation failed", {
+      roomName: input.roomName,
+      identity: input.userId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
+  }
 }
 
 function toHttpUrl(livekitUrl: string): string {
@@ -91,7 +117,10 @@ export async function deleteLiveKitRoom(roomName: string): Promise<void> {
       config.livekit.apiSecret
     );
     await client.deleteRoom(roomName);
-  } catch {
-    // Room may already be closed or empty on LiveKit Cloud
+  } catch (error) {
+    console.warn("[LiveKit] Room cleanup warning", {
+      roomName,
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 }
