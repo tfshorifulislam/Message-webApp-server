@@ -4,6 +4,7 @@ import { validate } from "../../middleware/validate.middleware";
 import {
   addParticipantsHandler,
   createConversationHandler,
+  deleteConversationForMeHandler,
   deleteGroupHandler,
   getConversationHandler,
   getParticipantsHandler,
@@ -90,6 +91,12 @@ router.post(
   "/:conversationId/leave",
   validate({ params: conversationIdParamSchema }),
   leaveGroupHandler
+);
+
+router.delete(
+  "/:conversationId/for-me",
+  validate({ params: conversationIdParamSchema }),
+  deleteConversationForMeHandler
 );
 
 router.patch(

@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS conversation_participants (
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   role VARCHAR(20) NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
   is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+  is_hidden BOOLEAN NOT NULL DEFAULT FALSE,
   joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_read_at TIMESTAMPTZ,
   UNIQUE (conversation_id, user_id)

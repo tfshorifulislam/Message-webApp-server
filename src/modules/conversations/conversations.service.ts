@@ -173,6 +173,14 @@ export async function getUserConversationIds(userId: string): Promise<string[]> 
   return result.rows.map((row) => row.conversation_id);
 }
 
+export async function getUserActiveConversationIds(userId: string): Promise<string[]> {
+  const result = await query<{ conversation_id: string }>(
+    "SELECT conversation_id FROM conversation_participants WHERE user_id = $1 AND is_hidden = FALSE",
+    [userId]
+  );
+  return result.rows.map((row) => row.conversation_id);
+}
+
 export async function getConversationParticipantIds(
   conversationId: string
 ): Promise<string[]> {
@@ -277,7 +285,7 @@ export async function listUserConversations(
      LEFT JOIN conversation_participants cp_other
        ON c.type = 'private' AND cp_other.conversation_id = c.id AND cp_other.user_id != $1
      LEFT JOIN users u ON u.id = cp_other.user_id
-     WHERE 1 = 1 ${whereSearch}`,
+     WHERE cp_self.is_hidden = FALSE ${whereSearch}`,
     countParams
   );
 
@@ -337,7 +345,7 @@ export async function listUserConversations(
        ORDER BY m.created_at DESC
        LIMIT 1
      ) lm ON TRUE
-     WHERE 1 = 1 ${whereSearch}
+     WHERE cp_self.is_hidden = FALSE ${whereSearch}
      ORDER BY cp_self.is_pinned DESC, COALESCE(lm.created_at, c.updated_at) DESC
      LIMIT ${limitParamIdx} OFFSET ${offsetParamIdx}`,
     listParams
@@ -427,6 +435,13 @@ export async function createOrGetPrivateConversation(
 
     return { conversationId: existing.rows[0].id, created: false };
   });
+
+  await query(
+    `UPDATE conversation_participants
+     SET is_hidden = FALSE
+     WHERE conversation_id = $1 AND user_id = $2 AND is_hidden = TRUE`,
+    [conversationId, currentUserId]
+  );
 
   const conversation = await getConversationById(conversationId, currentUserId);
 
@@ -906,6 +921,25 @@ export async function leaveGroupConversation(
   }
 
   return result;
+}
+
+export async function deleteConversationForUser(
+  conversationId: string,
+  userId: string
+): Promise<void> {
+  await assertConversationParticipant(conversationId, userId);
+
+  await query(
+    `UPDATE conversation_participants
+     SET is_hidden = TRUE
+     WHERE conversation_id = $1 AND user_id = $2`,
+    [conversationId, userId]
+  );
+
+  const io = getSocketIO();
+  if (io) {
+    io.in(`user:${userId}`).socketsLeave(`conversation:${conversationId}`);
+  }
 }
 
 export async function setConversationPinned(

@@ -34,6 +34,7 @@ import {
 } from "../modules/calls/calls.validation";
 import {
   assertConversationParticipant,
+  getUserActiveConversationIds,
   getUserConversationIds,
 } from "../modules/conversations/conversations.service";
 import {
@@ -1125,7 +1126,8 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
 
   try {
     const conversationIds = await getUserConversationIds(user.id);
-    for (const conversationId of conversationIds) {
+    const activeConversationIds = await getUserActiveConversationIds(user.id);
+    for (const conversationId of activeConversationIds) {
       socket.join(`conversation:${conversationId}`);
     }
 

@@ -5,6 +5,7 @@ import {
   addGroupParticipants,
   createGroupConversation,
   createOrGetPrivateConversation,
+  deleteConversationForUser,
   deleteGroupConversation,
   getConversationById,
   getConversationParticipants,
@@ -160,6 +161,17 @@ export const leaveGroupHandler = asyncHandler(async (req: Request, res: Response
     success: true,
     data: result,
     message: "Left group",
+  });
+});
+
+export const deleteConversationForMeHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  const conversationId = String(req.params.conversationId);
+  await deleteConversationForUser(conversationId, authUser.id);
+
+  res.status(200).json({
+    success: true,
+    message: "Conversation deleted",
   });
 });
 
