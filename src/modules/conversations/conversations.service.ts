@@ -429,6 +429,19 @@ export async function createOrGetPrivateConversation(
   });
 
   const conversation = await getConversationById(conversationId, currentUserId);
+
+  if (created) {
+    const io = getSocketIO();
+    if (io) {
+      io.in(`user:${currentUserId}`).socketsJoin(
+        `conversation:${conversationId}`
+      );
+      io.in(`user:${targetUserId}`).socketsJoin(
+        `conversation:${conversationId}`
+      );
+    }
+  }
+
   return { conversation, created };
 }
 

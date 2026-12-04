@@ -28,10 +28,13 @@ function isMatchingState(cookieState: string, queryState: string): boolean {
 }
 
 export const initiateGoogleAuth = asyncHandler(async (_req: Request, res: Response) => {
+  const requestId = crypto.randomBytes(4).toString("hex");
   const state = crypto.randomBytes(32).toString("hex");
   setOAuthStateCookie(res, state);
 
   console.info("[OAuth] Initiating Google auth", {
+    requestId,
+    stateCookieSet: Boolean(res.getHeader("set-cookie")),
     frontendUrl: config.frontendUrl,
     backendUrl: config.backendUrl,
     callbackUrl: config.google.callbackUrl,
@@ -43,10 +46,12 @@ export const initiateGoogleAuth = asyncHandler(async (_req: Request, res: Respon
 });
 
 export const handleGoogleCallback = asyncHandler(async (req: Request, res: Response) => {
+  const requestId = crypto.randomBytes(4).toString("hex");
   const { code, state, error } = req.query;
   const storedState = req.cookies?.[config.cookie.oauthStateName];
 
   console.info("[OAuth] Callback received", {
+    requestId,
     hasCode: typeof code === "string" && code.length > 0,
     hasStateQuery: typeof state === "string" && state.length > 0,
     hasStateCookie: typeof storedState === "string" && storedState.length > 0,
@@ -58,22 +63,26 @@ export const handleGoogleCallback = asyncHandler(async (req: Request, res: Respo
   clearOAuthStateCookie(res);
 
   if (typeof error === "string" && error.length > 0) {
-    console.warn("[OAuth] Callback denied by user/provider", { error });
+    console.warn("[OAuth] Callback denied by user/provider", { requestId, error });
     res.redirect(`${config.frontendUrl}/login?error=oauth_denied`);
     return;
   }
 
-  if (
-    typeof state !== "string" ||
-    typeof storedState !== "string" ||
-    !state ||
-    !storedState ||
-    !isMatchingState(storedState, state)
-  ) {
-    console.warn("[OAuth] State mismatch", {
-      hasStateQuery: typeof state === "string" && state.length > 0,
-      hasStateCookie: typeof storedState === "string" && storedState.length > 0,
-    });
+  const stateMatches =
+    typeof state === "string" &&
+    typeof storedState === "string" &&
+    Boolean(state) &&
+    Boolean(storedState) &&
+    isMatchingState(storedState, state);
+
+  console.info("[OAuth] State validation result", {
+    requestId,
+    hasStateQuery: typeof state === "string" && state.length > 0,
+    hasStateCookie: typeof storedState === "string" && storedState.length > 0,
+    stateMatches,
+  });
+
+  if (!stateMatches) {
     throw new AppError("Invalid OAuth state parameter", 400, "INVALID_OAUTH_STATE");
   }
 
