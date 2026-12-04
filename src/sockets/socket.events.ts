@@ -18,6 +18,12 @@ export const SOCKET_EVENTS = {
   CONVERSATION_JOIN: "conversation:join",
   CONVERSATION_LEAVE: "conversation:leave",
   CONVERSATION_READ: "conversation:read",
+  GROUP_JOIN: "group:join",
+  GROUP_LEAVE: "group:leave",
+  GROUP_UPDATED: "group:updated",
+  GROUP_MEMBER_ADDED: "group:member_added",
+  GROUP_MEMBER_REMOVED: "group:member_removed",
+  GROUP_MEMBER_ROLE_UPDATED: "group:member_role_updated",
   MESSAGE_SEND: "message:send",
   MESSAGE_NEW: "message:new",
   MESSAGE_UPDATED: "message:updated",
@@ -70,7 +76,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
     console.error("Error initializing socket rooms:", error);
   }
 
-  socket.on(SOCKET_EVENTS.CONVERSATION_JOIN, async (payload: { conversationId?: string }, ack) => {
+  const handleJoinRoom = async (payload: { conversationId?: string }, ack: unknown) => {
     try {
       const conversationId = uuidSchema.parse(payload?.conversationId);
       await assertConversationParticipant(conversationId, user.id);
@@ -82,9 +88,9 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
         error: error instanceof Error ? error.message : "Failed to join conversation",
       });
     }
-  });
+  };
 
-  socket.on(SOCKET_EVENTS.CONVERSATION_LEAVE, (payload: { conversationId?: string }, ack) => {
+  const handleLeaveRoom = (payload: { conversationId?: string }, ack: unknown) => {
     const parsed = uuidSchema.safeParse(payload?.conversationId);
     if (!parsed.success) {
       replyAck(ack, { ok: false, error: "Invalid conversationId" });
@@ -92,7 +98,12 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
     }
     socket.leave(`conversation:${parsed.data}`);
     replyAck(ack, { ok: true });
-  });
+  };
+
+  socket.on(SOCKET_EVENTS.CONVERSATION_JOIN, handleJoinRoom);
+  socket.on(SOCKET_EVENTS.CONVERSATION_LEAVE, handleLeaveRoom);
+  socket.on(SOCKET_EVENTS.GROUP_JOIN, handleJoinRoom);
+  socket.on(SOCKET_EVENTS.GROUP_LEAVE, handleLeaveRoom);
 
   socket.on(
     SOCKET_EVENTS.MESSAGE_SEND,
@@ -162,6 +173,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
       socket.to(`conversation:${parsed.data}`).emit(SOCKET_EVENTS.TYPING_START, {
         conversationId: parsed.data,
         userId: user.id,
+        userName: user.name,
       });
     } catch {
       // Ignore unauthorized typing events
@@ -177,6 +189,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
       socket.to(`conversation:${parsed.data}`).emit(SOCKET_EVENTS.TYPING_STOP, {
         conversationId: parsed.data,
         userId: user.id,
+        userName: user.name,
       });
     } catch {
       // Ignore unauthorized typing events

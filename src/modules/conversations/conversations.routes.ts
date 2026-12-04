@@ -2,17 +2,27 @@ import { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
+  addParticipantsHandler,
   createConversationHandler,
+  deleteGroupHandler,
   getConversationHandler,
   getParticipantsHandler,
+  leaveGroupHandler,
   listConversationsHandler,
   pinConversationHandler,
+  removeParticipantHandler,
+  updateGroupHandler,
+  updateParticipantRoleHandler,
 } from "./conversations.controller";
 import {
+  addParticipantsSchema,
   conversationIdParamSchema,
   createConversationSchema,
   listConversationsQuerySchema,
+  participantUserIdParamSchema,
   pinConversationSchema,
+  updateGroupSchema,
+  updateParticipantRoleSchema,
 } from "./conversations.validation";
 
 const router = Router();
@@ -37,10 +47,49 @@ router.get(
   getConversationHandler
 );
 
+router.patch(
+  "/:conversationId",
+  validate({ params: conversationIdParamSchema, body: updateGroupSchema }),
+  updateGroupHandler
+);
+
+router.delete(
+  "/:conversationId",
+  validate({ params: conversationIdParamSchema }),
+  deleteGroupHandler
+);
+
 router.get(
   "/:conversationId/participants",
   validate({ params: conversationIdParamSchema }),
   getParticipantsHandler
+);
+
+router.post(
+  "/:conversationId/participants",
+  validate({ params: conversationIdParamSchema, body: addParticipantsSchema }),
+  addParticipantsHandler
+);
+
+router.delete(
+  "/:conversationId/participants/:userId",
+  validate({ params: participantUserIdParamSchema }),
+  removeParticipantHandler
+);
+
+router.patch(
+  "/:conversationId/participants/:userId/role",
+  validate({
+    params: participantUserIdParamSchema,
+    body: updateParticipantRoleSchema,
+  }),
+  updateParticipantRoleHandler
+);
+
+router.post(
+  "/:conversationId/leave",
+  validate({ params: conversationIdParamSchema }),
+  leaveGroupHandler
 );
 
 router.patch(

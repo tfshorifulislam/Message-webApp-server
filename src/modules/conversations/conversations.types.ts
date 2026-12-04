@@ -1,8 +1,11 @@
+export type ConversationRole = "admin" | "member";
+
 export interface ConversationParticipantInfo {
   id: string;
   name: string;
   username: string;
   avatarUrl: string | null;
+  role: ConversationRole;
   online: boolean;
   lastSeen: string;
   joinedAt: string;
@@ -15,6 +18,10 @@ export interface ConversationSummary {
   name: string;
   username: string;
   avatar: string | null;
+  description: string;
+  createdBy: string | null;
+  memberCount: number;
+  currentUserRole: ConversationRole | null;
   lastMessage: string;
   lastMessageAt: string | null;
   unreadCount: number;

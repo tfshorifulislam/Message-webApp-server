@@ -317,7 +317,7 @@ export async function markMessageAsRead(
   await assertConversationParticipant(message.conversation_id, userId);
 
   if (message.sender_id !== userId) {
-    await withTransaction(async (client) => {
+    const aggregatedStatus = await withTransaction(async (client) => {
       await client.query(
         `UPDATE message_statuses
          SET status = 'read', updated_at = NOW()
@@ -331,6 +331,20 @@ export async function markMessageAsRead(
          WHERE conversation_id = $1 AND user_id = $2`,
         [message.conversation_id, userId]
       );
+
+      const aggRes = await client.query<{ aggregated_status: MessageStatusType }>(
+        `SELECT
+           CASE
+             WHEN BOOL_AND(status = 'read') THEN 'read'
+             WHEN BOOL_OR(status IN ('delivered', 'read')) THEN 'delivered'
+             ELSE 'sent'
+           END AS aggregated_status
+         FROM message_statuses
+         WHERE message_id = $1`,
+        [messageId]
+      );
+
+      return aggRes.rows[0]?.aggregated_status ?? "read";
     });
 
     const io = getSocketIO();
@@ -339,7 +353,7 @@ export async function markMessageAsRead(
         messageId,
         conversationId: message.conversation_id,
         userId,
-        status: "read",
+        status: aggregatedStatus,
       });
     }
   }
@@ -381,14 +395,51 @@ export async function markConversationAsRead(
   });
 
   if (updatedIds.length > 0) {
+    const aggRes = await query<{
+      message_id: string;
+      aggregated_status: MessageStatusType;
+    }>(
+      `SELECT
+         message_id,
+         CASE
+           WHEN BOOL_AND(status = 'read') THEN 'read'
+           WHEN BOOL_OR(status IN ('delivered', 'read')) THEN 'delivered'
+           ELSE 'sent'
+         END AS aggregated_status
+       FROM message_statuses
+       WHERE message_id = ANY($1::uuid[])
+       GROUP BY message_id`,
+      [updatedIds]
+    );
+
+    const fullyReadIds: string[] = [];
+    const deliveredIds: string[] = [];
+    for (const row of aggRes.rows) {
+      if (row.aggregated_status === "read") {
+        fullyReadIds.push(row.message_id);
+      } else if (row.aggregated_status === "delivered") {
+        deliveredIds.push(row.message_id);
+      }
+    }
+
     const io = getSocketIO();
     if (io) {
-      io.to(`conversation:${conversationId}`).emit("conversation:read", {
-        conversationId,
-        userId,
-        messageIds: updatedIds,
-        status: "read",
-      });
+      if (fullyReadIds.length > 0) {
+        io.to(`conversation:${conversationId}`).emit("conversation:read", {
+          conversationId,
+          userId,
+          messageIds: fullyReadIds,
+          status: "read",
+        });
+      }
+      for (const msgId of deliveredIds) {
+        io.to(`conversation:${conversationId}`).emit("message:status", {
+          messageId: msgId,
+          conversationId,
+          userId,
+          status: "delivered",
+        });
+      }
     }
   }
 

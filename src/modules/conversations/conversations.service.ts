@@ -1,8 +1,10 @@
 import { query, withTransaction } from "../../config/database";
+import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import {
   ConversationParticipantInfo,
+  ConversationRole,
   ConversationSummary,
   PaginatedConversations,
 } from "./conversations.types";
@@ -11,6 +13,11 @@ interface ConversationRow {
   id: string;
   type: "private" | "group";
   name: string | null;
+  description: string | null;
+  group_avatar_url: string | null;
+  created_by: string | null;
+  current_user_role: ConversationRole | null;
+  member_count: string;
   is_pinned: boolean;
   created_at: Date;
   updated_at: Date;
@@ -26,7 +33,8 @@ interface ConversationRow {
 }
 
 function mapConversationRow(row: ConversationRow): ConversationSummary {
-  const online = row.other_user_id ? isUserOnline(row.other_user_id) : false;
+  const isGroup = row.type === "group";
+  const online = !isGroup && row.other_user_id ? isUserOnline(row.other_user_id) : false;
 
   let lastMessage = "";
   if (row.last_message_created_at) {
@@ -38,9 +46,15 @@ function mapConversationRow(row: ConversationRow): ConversationSummary {
   return {
     id: row.id,
     type: row.type,
-    name: row.other_user_name || row.name || "Unknown",
-    username: row.other_user_username || "",
-    avatar: row.other_user_avatar,
+    name: isGroup
+      ? row.name || "Untitled Group"
+      : row.other_user_name || row.name || "Unknown",
+    username: isGroup ? "" : row.other_user_username || "",
+    avatar: isGroup ? row.group_avatar_url : row.other_user_avatar,
+    description: row.description ?? "",
+    createdBy: row.created_by ?? null,
+    memberCount: Number(row.member_count || 0),
+    currentUserRole: row.current_user_role ?? null,
     lastMessage,
     lastMessageAt: row.last_message_created_at
       ? row.last_message_created_at.toISOString()
@@ -48,18 +62,19 @@ function mapConversationRow(row: ConversationRow): ConversationSummary {
     unreadCount: Number(row.unread_count || 0),
     online,
     pinned: row.is_pinned,
-    participant: row.other_user_id
-      ? {
-          id: row.other_user_id,
-          name: row.other_user_name || "Unknown",
-          username: row.other_user_username || "",
-          avatarUrl: row.other_user_avatar,
-          online,
-          lastSeen: row.other_user_last_seen
-            ? row.other_user_last_seen.toISOString()
-            : new Date().toISOString(),
-        }
-      : null,
+    participant:
+      !isGroup && row.other_user_id
+        ? {
+            id: row.other_user_id,
+            name: row.other_user_name || "Unknown",
+            username: row.other_user_username || "",
+            avatarUrl: row.other_user_avatar,
+            online,
+            lastSeen: row.other_user_last_seen
+              ? row.other_user_last_seen.toISOString()
+              : new Date().toISOString(),
+          }
+        : null,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -68,21 +83,86 @@ function mapConversationRow(row: ConversationRow): ConversationSummary {
 export async function assertConversationParticipant(
   conversationId: string,
   userId: string
-): Promise<void> {
-  const result = await query<{ id: string }>(
-    `SELECT id
-     FROM conversation_participants
-     WHERE conversation_id = $1 AND user_id = $2`,
+): Promise<{ role: ConversationRole; type: "private" | "group" }> {
+  const result = await query<{
+    role: ConversationRole;
+    type: "private" | "group";
+  }>(
+    `SELECT cp.role, c.type
+     FROM conversation_participants cp
+     JOIN conversations c ON c.id = cp.conversation_id
+     WHERE cp.conversation_id = $1 AND cp.user_id = $2`,
     [conversationId, userId]
   );
 
-  if (!result.rowCount || result.rowCount === 0) {
+  const row = result.rows[0];
+  if (!row) {
     throw new AppError(
       "You do not have access to this conversation",
       403,
       "FORBIDDEN_CONVERSATION"
     );
   }
+
+  return row;
+}
+
+export async function assertGroupAdmin(
+  conversationId: string,
+  userId: string
+): Promise<void> {
+  const convResult = await query<{ type: "private" | "group" }>(
+    "SELECT type FROM conversations WHERE id = $1",
+    [conversationId]
+  );
+
+  const conv = convResult.rows[0];
+  if (!conv) {
+    throw new AppError("Conversation not found", 404, "CONVERSATION_NOT_FOUND");
+  }
+
+  if (conv.type !== "group") {
+    throw new AppError(
+      "This action is only supported for group conversations",
+      400,
+      "NOT_A_GROUP"
+    );
+  }
+
+  const membership = await assertConversationParticipant(conversationId, userId);
+  if (membership.role !== "admin") {
+    throw new AppError(
+      "Only group admins can perform this action",
+      403,
+      "ADMIN_REQUIRED"
+    );
+  }
+}
+
+export async function assertGroupConversation(
+  conversationId: string,
+  userId: string
+): Promise<{ role: ConversationRole }> {
+  const convResult = await query<{ type: "private" | "group" }>(
+    "SELECT type FROM conversations WHERE id = $1",
+    [conversationId]
+  );
+
+  const conv = convResult.rows[0];
+  if (!conv) {
+    throw new AppError("Conversation not found", 404, "CONVERSATION_NOT_FOUND");
+  }
+
+  if (conv.type !== "group") {
+    throw new AppError(
+      "This action is only supported for group conversations",
+      400,
+      "NOT_A_GROUP"
+    );
+  }
+
+  const membership = await assertConversationParticipant(conversationId, userId);
+  return { role: membership.role };
 }
 
 export async function getUserConversationIds(userId: string): Promise<string[]> {
@@ -114,6 +194,15 @@ export async function getConversationById(
        c.id,
        c.type,
        c.name,
+       c.description,
+       c.avatar_url AS group_avatar_url,
+       c.created_by,
+       cp_self.role AS current_user_role,
+       (
+         SELECT COUNT(*)
+         FROM conversation_participants cp_cnt
+         WHERE cp_cnt.conversation_id = c.id
+       ) AS member_count,
        cp_self.is_pinned,
        c.created_at,
        c.updated_at,
@@ -138,7 +227,7 @@ export async function getConversationById(
      JOIN conversation_participants cp_self
        ON cp_self.conversation_id = c.id AND cp_self.user_id = $2
      LEFT JOIN conversation_participants cp_other
-       ON cp_other.conversation_id = c.id AND cp_other.user_id != $2
+       ON c.type = 'private' AND cp_other.conversation_id = c.id AND cp_other.user_id != $2
      LEFT JOIN users u ON u.id = cp_other.user_id
      LEFT JOIN LATERAL (
        SELECT m.content, m.deleted_at, m.created_at
@@ -169,7 +258,11 @@ export async function listUserConversations(
   const offset = (page - 1) * limit;
 
   const whereSearch = cleanedSearch
-    ? `AND (LOWER(u.name) LIKE LOWER($2) OR LOWER(u.username) LIKE LOWER($2))`
+    ? `AND (
+         LOWER(COALESCE(u.name, '')) LIKE LOWER($2)
+         OR LOWER(COALESCE(u.username, '')) LIKE LOWER($2)
+         OR (c.type = 'group' AND LOWER(COALESCE(c.name, '')) LIKE LOWER($2))
+       )`
     : "";
 
   const countParams: unknown[] = cleanedSearch
@@ -182,7 +275,7 @@ export async function listUserConversations(
      JOIN conversation_participants cp_self
        ON cp_self.conversation_id = c.id AND cp_self.user_id = $1
      LEFT JOIN conversation_participants cp_other
-       ON cp_other.conversation_id = c.id AND cp_other.user_id != $1
+       ON c.type = 'private' AND cp_other.conversation_id = c.id AND cp_other.user_id != $1
      LEFT JOIN users u ON u.id = cp_other.user_id
      WHERE 1 = 1 ${whereSearch}`,
     countParams
@@ -202,6 +295,15 @@ export async function listUserConversations(
        c.id,
        c.type,
        c.name,
+       c.description,
+       c.avatar_url AS group_avatar_url,
+       c.created_by,
+       cp_self.role AS current_user_role,
+       (
+         SELECT COUNT(*)
+         FROM conversation_participants cp_cnt
+         WHERE cp_cnt.conversation_id = c.id
+       ) AS member_count,
        cp_self.is_pinned,
        c.created_at,
        c.updated_at,
@@ -226,7 +328,7 @@ export async function listUserConversations(
      JOIN conversation_participants cp_self
        ON cp_self.conversation_id = c.id AND cp_self.user_id = $1
      LEFT JOIN conversation_participants cp_other
-       ON cp_other.conversation_id = c.id AND cp_other.user_id != $1
+       ON c.type = 'private' AND cp_other.conversation_id = c.id AND cp_other.user_id != $1
      LEFT JOIN users u ON u.id = cp_other.user_id
      LEFT JOIN LATERAL (
        SELECT m.content, m.deleted_at, m.created_at
@@ -306,8 +408,8 @@ export async function createOrGetPrivateConversation(
     if (inserted.rows[0]) {
       const convId = inserted.rows[0].id;
       await client.query(
-        `INSERT INTO conversation_participants (conversation_id, user_id)
-         VALUES ($1, $2), ($1, $3)
+        `INSERT INTO conversation_participants (conversation_id, user_id, role)
+         VALUES ($1, $2, 'member'), ($1, $3, 'member')
          ON CONFLICT (conversation_id, user_id) DO NOTHING`,
         [convId, currentUserId, targetUserId]
       );
@@ -330,6 +432,166 @@ export async function createOrGetPrivateConversation(
   return { conversation, created };
 }
 
+export async function createGroupConversation(
+  currentUserId: string,
+  input: {
+    name: string;
+    description?: string;
+    avatarUrl?: string | null;
+    memberIds: string[];
+  }
+): Promise<ConversationSummary> {
+  const uniqueMemberIds = Array.from(
+    new Set(input.memberIds.filter((id) => id !== currentUserId))
+  );
+
+  if (uniqueMemberIds.length === 0) {
+    throw new AppError(
+      "At least one other member is required to create a group",
+      400,
+      "GROUP_MEMBERS_REQUIRED"
+    );
+  }
+
+  const usersCheck = await query<{ id: string }>(
+    "SELECT id FROM users WHERE id = ANY($1::uuid[]) AND is_active = TRUE",
+    [uniqueMemberIds]
+  );
+
+  if (usersCheck.rows.length !== uniqueMemberIds.length) {
+    throw new AppError(
+      "One or more selected users were not found",
+      404,
+      "USER_NOT_FOUND"
+    );
+  }
+
+  const conversationId = await withTransaction(async (client) => {
+    const convRes = await client.query<{ id: string }>(
+      `INSERT INTO conversations (type, name, description, avatar_url, created_by)
+       VALUES ('group', $1, $2, $3, $4)
+       RETURNING id`,
+      [
+        input.name.trim(),
+        (input.description ?? "").trim(),
+        input.avatarUrl ?? null,
+        currentUserId,
+      ]
+    );
+
+    const convId = convRes.rows[0].id;
+
+    await client.query(
+      `INSERT INTO conversation_participants (conversation_id, user_id, role)
+       VALUES ($1, $2, 'admin')`,
+      [convId, currentUserId]
+    );
+
+    for (const memberId of uniqueMemberIds) {
+      await client.query(
+        `INSERT INTO conversation_participants (conversation_id, user_id, role)
+         VALUES ($1, $2, 'member')
+         ON CONFLICT (conversation_id, user_id) DO NOTHING`,
+        [convId, memberId]
+      );
+    }
+
+    return convId;
+  });
+
+  const conversation = await getConversationById(conversationId, currentUserId);
+
+  const io = getSocketIO();
+  if (io) {
+    const allMemberIds = [currentUserId, ...uniqueMemberIds];
+    for (const uid of allMemberIds) {
+      io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
+    }
+    io.to(`conversation:${conversationId}`).emit("group:updated", {
+      conversationId,
+      conversation,
+    });
+  }
+
+  return conversation;
+}
+
+export async function updateGroupConversation(
+  conversationId: string,
+  currentUserId: string,
+  input: {
+    name?: string;
+    description?: string;
+    avatarUrl?: string | null;
+  }
+): Promise<ConversationSummary> {
+  await assertGroupAdmin(conversationId, currentUserId);
+
+  const updates: string[] = [];
+  const values: unknown[] = [];
+
+  if (input.name !== undefined) {
+    values.push(input.name.trim());
+    updates.push(`name = $${values.length}`);
+  }
+  if (input.description !== undefined) {
+    values.push(input.description.trim());
+    updates.push(`description = $${values.length}`);
+  }
+  if (input.avatarUrl !== undefined) {
+    values.push(input.avatarUrl);
+    updates.push(`avatar_url = $${values.length}`);
+  }
+
+  values.push(conversationId);
+  await query(
+    `UPDATE conversations
+     SET ${updates.join(", ")}, updated_at = NOW()
+     WHERE id = $${values.length} AND type = 'group'`,
+    values
+  );
+
+  const conversation = await getConversationById(conversationId, currentUserId);
+
+  const io = getSocketIO();
+  if (io) {
+    io.to(`conversation:${conversationId}`).emit("group:updated", {
+      conversationId,
+      conversation,
+    });
+  }
+
+  return conversation;
+}
+
+export async function deleteGroupConversation(
+  conversationId: string,
+  currentUserId: string
+): Promise<void> {
+  await assertGroupAdmin(conversationId, currentUserId);
+
+  const participantIds = await getConversationParticipantIds(conversationId);
+
+  await query(
+    "DELETE FROM conversations WHERE id = $1 AND type = 'group'",
+    [conversationId]
+  );
+
+  const io = getSocketIO();
+  if (io) {
+    for (const uid of participantIds) {
+      io.to(`user:${uid}`).emit("group:member_removed", {
+        conversationId,
+        userId: uid,
+        groupDeleted: true,
+      });
+    }
+    io.in(`conversation:${conversationId}`).socketsLeave(
+      `conversation:${conversationId}`
+    );
+  }
+}
+
 export async function getConversationParticipants(
   conversationId: string,
   currentUserId: string
@@ -341,15 +603,16 @@ export async function getConversationParticipants(
     name: string;
     username: string;
     avatar_url: string | null;
+    role: ConversationRole;
     last_seen: Date;
     joined_at: Date;
     last_read_at: Date | null;
   }>(
-    `SELECT u.id, u.name, u.username, u.avatar_url, u.last_seen, cp.joined_at, cp.last_read_at
+    `SELECT u.id, u.name, u.username, u.avatar_url, cp.role, u.last_seen, cp.joined_at, cp.last_read_at
      FROM conversation_participants cp
      JOIN users u ON u.id = cp.user_id
      WHERE cp.conversation_id = $1
-     ORDER BY cp.joined_at ASC`,
+     ORDER BY CASE WHEN cp.role = 'admin' THEN 0 ELSE 1 END, cp.joined_at ASC`,
     [conversationId]
   );
 
@@ -358,11 +621,278 @@ export async function getConversationParticipants(
     name: row.name,
     username: row.username,
     avatarUrl: row.avatar_url,
+    role: row.role,
     online: isUserOnline(row.id),
     lastSeen: row.last_seen.toISOString(),
     joinedAt: row.joined_at.toISOString(),
     lastReadAt: row.last_read_at ? row.last_read_at.toISOString() : null,
   }));
+}
+
+export async function addGroupParticipants(
+  conversationId: string,
+  currentUserId: string,
+  memberIds: string[]
+): Promise<ConversationParticipantInfo[]> {
+  await assertGroupAdmin(conversationId, currentUserId);
+
+  const uniqueIds = Array.from(new Set(memberIds));
+
+  const usersCheck = await query<{ id: string }>(
+    "SELECT id FROM users WHERE id = ANY($1::uuid[]) AND is_active = TRUE",
+    [uniqueIds]
+  );
+
+  if (usersCheck.rows.length !== uniqueIds.length) {
+    throw new AppError(
+      "One or more users were not found",
+      404,
+      "USER_NOT_FOUND"
+    );
+  }
+
+  const existingCheck = await query<{ user_id: string }>(
+    `SELECT user_id
+     FROM conversation_participants
+     WHERE conversation_id = $1 AND user_id = ANY($2::uuid[])`,
+    [conversationId, uniqueIds]
+  );
+
+  if (existingCheck.rowCount && existingCheck.rowCount > 0) {
+    throw new AppError(
+      "One or more users are already members of this group",
+      409,
+      "ALREADY_A_MEMBER"
+    );
+  }
+
+  await withTransaction(async (client) => {
+    for (const memberId of uniqueIds) {
+      await client.query(
+        `INSERT INTO conversation_participants (conversation_id, user_id, role)
+         VALUES ($1, $2, 'member')
+         ON CONFLICT (conversation_id, user_id) DO NOTHING`,
+        [conversationId, memberId]
+      );
+    }
+
+    await client.query(
+      "UPDATE conversations SET updated_at = NOW() WHERE id = $1",
+      [conversationId]
+    );
+  });
+
+  const participants = await getConversationParticipants(conversationId, currentUserId);
+
+  const io = getSocketIO();
+  if (io) {
+    for (const uid of uniqueIds) {
+      io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
+    }
+    io.to(`conversation:${conversationId}`).emit("group:member_added", {
+      conversationId,
+      addedUserIds: uniqueIds,
+      participants,
+    });
+  }
+
+  return participants;
+}
+
+export async function removeGroupParticipant(
+  conversationId: string,
+  currentUserId: string,
+  targetUserId: string
+): Promise<void> {
+  await assertGroupAdmin(conversationId, currentUserId);
+
+  if (targetUserId === currentUserId) {
+    await leaveGroupConversation(conversationId, currentUserId);
+    return;
+  }
+
+  const targetRes = await query<{ role: ConversationRole }>(
+    `SELECT role
+     FROM conversation_participants
+     WHERE conversation_id = $1 AND user_id = $2`,
+    [conversationId, targetUserId]
+  );
+
+  const target = targetRes.rows[0];
+  if (!target) {
+    throw new AppError(
+      "User is not a member of this group",
+      404,
+      "PARTICIPANT_NOT_FOUND"
+    );
+  }
+
+  if (target.role === "admin") {
+    const otherAdmins = await query<{ count: string }>(
+      `SELECT COUNT(*) AS count
+       FROM conversation_participants
+       WHERE conversation_id = $1 AND role = 'admin' AND user_id != $2`,
+      [conversationId, targetUserId]
+    );
+
+    if (Number(otherAdmins.rows[0]?.count || 0) === 0) {
+      throw new AppError(
+        "Cannot remove the last admin of the group",
+        400,
+        "LAST_ADMIN_REQUIRED"
+      );
+    }
+  }
+
+  await query(
+    `DELETE FROM conversation_participants
+     WHERE conversation_id = $1 AND user_id = $2`,
+    [conversationId, targetUserId]
+  );
+
+  const io = getSocketIO();
+  if (io) {
+    io.to(`conversation:${conversationId}`).emit("group:member_removed", {
+      conversationId,
+      userId: targetUserId,
+    });
+    io.to(`user:${targetUserId}`).emit("group:member_removed", {
+      conversationId,
+      userId: targetUserId,
+    });
+    io.in(`user:${targetUserId}`).socketsLeave(`conversation:${conversationId}`);
+  }
+}
+
+export async function updateGroupParticipantRole(
+  conversationId: string,
+  currentUserId: string,
+  targetUserId: string,
+  role: ConversationRole
+): Promise<ConversationParticipantInfo[]> {
+  await assertGroupAdmin(conversationId, currentUserId);
+
+  const targetRes = await query<{ role: ConversationRole }>(
+    `SELECT role
+     FROM conversation_participants
+     WHERE conversation_id = $1 AND user_id = $2`,
+    [conversationId, targetUserId]
+  );
+
+  const target = targetRes.rows[0];
+  if (!target) {
+    throw new AppError(
+      "User is not a member of this group",
+      404,
+      "PARTICIPANT_NOT_FOUND"
+    );
+  }
+
+  if (target.role === "admin" && role === "member") {
+    const otherAdmins = await query<{ count: string }>(
+      `SELECT COUNT(*) AS count
+       FROM conversation_participants
+       WHERE conversation_id = $1 AND role = 'admin' AND user_id != $2`,
+      [conversationId, targetUserId]
+    );
+
+    if (Number(otherAdmins.rows[0]?.count || 0) === 0) {
+      throw new AppError(
+        "Cannot demote the last admin of the group",
+        400,
+        "LAST_ADMIN_REQUIRED"
+      );
+    }
+  }
+
+  await query(
+    `UPDATE conversation_participants
+     SET role = $1
+     WHERE conversation_id = $2 AND user_id = $3`,
+    [role, conversationId, targetUserId]
+  );
+
+  const io = getSocketIO();
+  if (io) {
+    io.to(`conversation:${conversationId}`).emit("group:member_role_updated", {
+      conversationId,
+      userId: targetUserId,
+      role,
+    });
+  }
+
+  return getConversationParticipants(conversationId, currentUserId);
+}
+
+export async function leaveGroupConversation(
+  conversationId: string,
+  currentUserId: string
+): Promise<{ groupDeleted: boolean; promotedUserId: string | null }> {
+  const { role } = await assertGroupConversation(conversationId, currentUserId);
+
+  const result = await withTransaction(async (client) => {
+    await client.query(
+      `DELETE FROM conversation_participants
+       WHERE conversation_id = $1 AND user_id = $2`,
+      [conversationId, currentUserId]
+    );
+
+    let promotedUserId: string | null = null;
+    let groupDeleted = false;
+
+    const remainingRes = await client.query<{ user_id: string; role: ConversationRole }>(
+      `SELECT user_id, role
+       FROM conversation_participants
+       WHERE conversation_id = $1
+       ORDER BY joined_at ASC, id ASC`,
+      [conversationId]
+    );
+
+    if (remainingRes.rows.length === 0) {
+      await client.query("DELETE FROM conversations WHERE id = $1", [
+        conversationId,
+      ]);
+      groupDeleted = true;
+    } else if (role === "admin") {
+      const hasAdmin = remainingRes.rows.some((r) => r.role === "admin");
+      if (!hasAdmin) {
+        promotedUserId = remainingRes.rows[0].user_id;
+        await client.query(
+          `UPDATE conversation_participants
+           SET role = 'admin'
+           WHERE conversation_id = $1 AND user_id = $2`,
+          [conversationId, promotedUserId]
+        );
+      }
+    }
+
+    return { groupDeleted, promotedUserId };
+  });
+
+  const io = getSocketIO();
+  if (io) {
+    io.in(`user:${currentUserId}`).socketsLeave(`conversation:${conversationId}`);
+    io.to(`conversation:${conversationId}`).emit("group:member_removed", {
+      conversationId,
+      userId: currentUserId,
+      groupDeleted: result.groupDeleted,
+    });
+    io.to(`user:${currentUserId}`).emit("group:member_removed", {
+      conversationId,
+      userId: currentUserId,
+      groupDeleted: result.groupDeleted,
+    });
+
+    if (result.promotedUserId) {
+      io.to(`conversation:${conversationId}`).emit("group:member_role_updated", {
+        conversationId,
+        userId: result.promotedUserId,
+        role: "admin",
+      });
+    }
+  }
+
+  return result;
 }
 
 export async function setConversationPinned(
