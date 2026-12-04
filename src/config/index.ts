@@ -14,19 +14,28 @@ function getRequiredEnv(name: string, fallbackName?: string): string {
 }
 
 const nodeEnv = process.env.NODE_ENV || "development";
+const isProduction = nodeEnv === "production";
+const backendUrl = (process.env.BACKEND_URL || "http://localhost:8000").replace(/\/+$/, "");
+const frontendUrl = (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, "");
+const googleCallbackPath = "/api/auth/google/callback";
+const googleCallbackUrl = (
+  process.env.GOOGLE_CALLBACK_URL ||
+  `${isProduction ? frontendUrl : backendUrl}${googleCallbackPath}`
+).replace(/\/+$/, "");
 
 export const config = {
   nodeEnv,
-  isProduction: nodeEnv === "production",
+  isProduction,
   port: Number(process.env.PORT) || 8000,
   databaseUrl: getRequiredEnv("DATABASE_URL", "DATABASE_URL_POOLED"),
   google: {
     clientId: getRequiredEnv("GOOGLE_CLIENT_ID"),
     clientSecret: getRequiredEnv("GOOGLE_CLIENT_SECRET"),
-    callbackPath: "/api/auth/google/callback",
+    callbackPath: googleCallbackPath,
+    callbackUrl: googleCallbackUrl,
   },
-  backendUrl: (process.env.BACKEND_URL || "http://localhost:8000").replace(/\/+$/, ""),
-  frontendUrl: (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, ""),
+  backendUrl,
+  frontendUrl,
   jwt: {
     secret: getRequiredEnv("JWT_SECRET"),
     expiresIn: process.env.JWT_EXPIRES_IN || "7d",

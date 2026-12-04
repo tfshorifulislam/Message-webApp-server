@@ -1,6 +1,7 @@
 import { NextFunction, Request, Response } from "express";
 import config from "../config";
 import { query } from "../config/database";
+import type { AuthenticatedUser } from "../types/auth";
 import { AppError } from "../utils/app-error";
 import { verifyAuthToken } from "../utils/jwt";
 
@@ -35,6 +36,12 @@ export async function authenticate(
   try {
     const token = extractTokenFromRequest(req);
     if (!token) {
+      console.warn("[Auth] Missing token", {
+        path: req.originalUrl,
+        hasCookieHeader: Boolean(req.headers.cookie),
+        cookieNames: req.cookies ? Object.keys(req.cookies) : [],
+        origin: req.headers.origin ?? null,
+      });
       throw new AppError("Authentication required", 401, "UNAUTHORIZED");
     }
 
@@ -54,12 +61,20 @@ export async function authenticate(
       throw new AppError("User account is inactive", 403, "ACCOUNT_INACTIVE");
     }
 
-    req.user = {
+    const authenticatedUser: AuthenticatedUser = {
       id: user.id,
       email: user.email,
       name: user.name,
       username: user.username,
     };
+
+    req.user = authenticatedUser;
+
+    console.info("[Auth] Authenticated", {
+      path: req.originalUrl,
+      via: req.cookies?.[config.cookie.authName] ? "cookie" : "bearer",
+      origin: req.headers.origin ?? null,
+    });
 
     next();
   } catch (error) {

@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import {
   getActiveCallForUser,
@@ -21,7 +22,8 @@ export const getIceServersHandler = asyncHandler(
 
 export const getActiveCallHandler = asyncHandler(
   async (req: Request, res: Response) => {
-    const session = getActiveCallForUser(req.user!.id);
+    const authUser = getAuthenticatedUser(req);
+    const session = getActiveCallForUser(authUser.id);
 
     res.status(200).json({
       success: true,
@@ -42,13 +44,14 @@ export const getActiveCallHandler = asyncHandler(
 
 export const listConversationCallsHandler = asyncHandler(
   async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
     const conversationId = String(req.params.conversationId);
     const page = Number(req.query.page ?? 1);
     const limit = Number(req.query.limit ?? 20);
 
     const result = await getConversationCalls(
       conversationId,
-      req.user!.id,
+      authUser.id,
       page,
       limit
     );

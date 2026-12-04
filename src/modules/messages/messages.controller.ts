@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import {
   deleteMessage,
@@ -10,13 +11,14 @@ import {
 } from "./messages.service";
 
 export const getMessagesHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
   const page = Number(req.query.page ?? 1);
   const limit = Number(req.query.limit ?? 30);
 
   const result = await getConversationMessages(
     conversationId,
-    req.user!.id,
+    authUser.id,
     page,
     limit
   );
@@ -29,8 +31,9 @@ export const getMessagesHandler = asyncHandler(async (req: Request, res: Respons
 });
 
 export const sendMessageHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
-  const message = await sendMessage(conversationId, req.user!.id, req.body);
+  const message = await sendMessage(conversationId, authUser.id, req.body);
 
   res.status(201).json({
     success: true,
@@ -39,8 +42,9 @@ export const sendMessageHandler = asyncHandler(async (req: Request, res: Respons
 });
 
 export const editMessageHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const messageId = String(req.params.messageId);
-  const updated = await editMessage(messageId, req.user!.id, req.body.content);
+  const updated = await editMessage(messageId, authUser.id, req.body.content);
 
   res.status(200).json({
     success: true,
@@ -49,8 +53,9 @@ export const editMessageHandler = asyncHandler(async (req: Request, res: Respons
 });
 
 export const deleteMessageHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const messageId = String(req.params.messageId);
-  const deleted = await deleteMessage(messageId, req.user!.id);
+  const deleted = await deleteMessage(messageId, authUser.id);
 
   res.status(200).json({
     success: true,
@@ -59,8 +64,9 @@ export const deleteMessageHandler = asyncHandler(async (req: Request, res: Respo
 });
 
 export const markMessageReadHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const messageId = String(req.params.messageId);
-  const result = await markMessageAsRead(messageId, req.user!.id);
+  const result = await markMessageAsRead(messageId, authUser.id);
 
   res.status(200).json({
     success: true,
@@ -70,8 +76,9 @@ export const markMessageReadHandler = asyncHandler(async (req: Request, res: Res
 
 export const markConversationReadHandler = asyncHandler(
   async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
     const conversationId = String(req.params.conversationId);
-    const result = await markConversationAsRead(conversationId, req.user!.id);
+    const result = await markConversationAsRead(conversationId, authUser.id);
 
     res.status(200).json({
       success: true,

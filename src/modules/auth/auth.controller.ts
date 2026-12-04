@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { Request, Response } from "express";
 import config from "../../config";
+import { getAuthenticatedUser } from "../../types/auth";
 import { AppError } from "../../utils/app-error";
 import { asyncHandler } from "../../utils/async-handler";
 import {
@@ -9,6 +10,7 @@ import {
   setAuthCookies,
   setOAuthStateCookie,
 } from "../../utils/cookies";
+import { signSocketToken } from "../../utils/jwt";
 import {
   findOrCreateGoogleUser,
   getAuthenticatedUserProfile,
@@ -29,6 +31,13 @@ export const initiateGoogleAuth = asyncHandler(async (_req: Request, res: Respon
   const state = crypto.randomBytes(32).toString("hex");
   setOAuthStateCookie(res, state);
 
+  console.info("[OAuth] Initiating Google auth", {
+    frontendUrl: config.frontendUrl,
+    backendUrl: config.backendUrl,
+    callbackUrl: config.google.callbackUrl,
+    isProduction: config.isProduction,
+  });
+
   const authUrl = getGoogleAuthUrl(state);
   res.redirect(authUrl);
 });
@@ -37,9 +46,19 @@ export const handleGoogleCallback = asyncHandler(async (req: Request, res: Respo
   const { code, state, error } = req.query;
   const storedState = req.cookies?.[config.cookie.oauthStateName];
 
+  console.info("[OAuth] Callback received", {
+    hasCode: typeof code === "string" && code.length > 0,
+    hasStateQuery: typeof state === "string" && state.length > 0,
+    hasStateCookie: typeof storedState === "string" && storedState.length > 0,
+    hasErrorQuery: typeof error === "string" && error.length > 0,
+    cookieNames: req.cookies ? Object.keys(req.cookies) : [],
+    host: req.headers.host ?? null,
+  });
+
   clearOAuthStateCookie(res);
 
   if (typeof error === "string" && error.length > 0) {
+    console.warn("[OAuth] Callback denied by user/provider", { error });
     res.redirect(`${config.frontendUrl}/login?error=oauth_denied`);
     return;
   }
@@ -51,6 +70,10 @@ export const handleGoogleCallback = asyncHandler(async (req: Request, res: Respo
     !storedState ||
     !isMatchingState(storedState, state)
   ) {
+    console.warn("[OAuth] State mismatch", {
+      hasStateQuery: typeof state === "string" && state.length > 0,
+      hasStateCookie: typeof storedState === "string" && storedState.length > 0,
+    });
     throw new AppError("Invalid OAuth state parameter", 400, "INVALID_OAUTH_STATE");
   }
 
@@ -58,12 +81,39 @@ export const handleGoogleCallback = asyncHandler(async (req: Request, res: Respo
     throw new AppError("Missing Google authorization code", 400, "MISSING_OAUTH_CODE");
   }
 
-  const profile = await verifyGoogleCodeAndGetProfile(code);
-  const { token } = await findOrCreateGoogleUser(profile);
+  try {
+    const profile = await verifyGoogleCodeAndGetProfile(code);
+    const { token } = await findOrCreateGoogleUser(profile);
 
-  setAuthCookies(res, token);
+    setAuthCookies(res, token);
 
-  res.redirect(config.frontendUrl);
+    console.info("[OAuth] Callback succeeded, redirecting to frontend", {
+      redirectTarget: config.frontendUrl,
+      setCookieHeaderCount: Array.isArray(res.getHeader("set-cookie"))
+        ? (res.getHeader("set-cookie") as string[]).length
+        : res.getHeader("set-cookie")
+          ? 1
+          : 0,
+    });
+
+    res.redirect(config.frontendUrl);
+  } catch (err) {
+    const errorCode =
+      err instanceof AppError
+        ? err.code === "EMAIL_NOT_VERIFIED"
+          ? "email_not_verified"
+          : err.code === "ACCOUNT_INACTIVE"
+            ? "account_inactive"
+            : "oauth_failed"
+        : "oauth_failed";
+
+    console.error("[OAuth] Callback failed", {
+      errorCode,
+      message: err instanceof Error ? err.message : "Unknown error",
+    });
+
+    res.redirect(`${config.frontendUrl}/login?error=${errorCode}`);
+  }
 });
 
 export const logout = asyncHandler(async (_req: Request, res: Response) => {
@@ -75,11 +125,8 @@ export const logout = asyncHandler(async (_req: Request, res: Response) => {
 });
 
 export const getCurrentAuthUser = asyncHandler(async (req: Request, res: Response) => {
-  if (!req.user) {
-    throw new AppError("Authentication required", 401, "UNAUTHORIZED");
-  }
-
-  const user = await getAuthenticatedUserProfile(req.user.id);
+  const authUser = getAuthenticatedUser(req);
+  const user = await getAuthenticatedUserProfile(authUser.id);
 
   let csrfToken = req.cookies?.[config.cookie.csrfName];
   if (typeof csrfToken !== "string" || !csrfToken) {
@@ -96,5 +143,18 @@ export const getCurrentAuthUser = asyncHandler(async (req: Request, res: Respons
     success: true,
     data: user,
     csrfToken,
+  });
+});
+
+export const getSocketToken = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  const token = signSocketToken({
+    sub: authUser.id,
+    email: authUser.email,
+  });
+
+  res.status(200).json({
+    success: true,
+    data: { token },
   });
 });

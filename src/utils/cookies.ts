@@ -27,10 +27,21 @@ export function parseDurationToMs(duration: string): number {
   }
 }
 
+function isCrossSiteDeployment(): boolean {
+  try {
+    const frontendHost = new URL(config.frontendUrl).hostname;
+    const authCallbackHost = new URL(config.google.callbackUrl).hostname;
+    return frontendHost !== authCallbackHost;
+  } catch {
+    return config.isProduction;
+  }
+}
+
 function getBaseCookieOptions(): CookieOptions {
+  const useCrossSiteCookies = config.isProduction && isCrossSiteDeployment();
   return {
     secure: config.isProduction,
-    sameSite: "lax",
+    sameSite: useCrossSiteCookies ? "none" : "lax",
     path: "/",
   };
 }

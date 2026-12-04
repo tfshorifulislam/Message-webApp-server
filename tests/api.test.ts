@@ -175,6 +175,22 @@ describe("Callink Backend Integration Tests", () => {
       verifySpy.mockRestore();
     });
 
+    it("GET /api/auth/google/callback redirects to /login with error when Google token exchange fails", async () => {
+      const getTokenSpy = vi
+        .spyOn(googleOAuthClient, "getToken")
+        .mockRejectedValueOnce(new Error("invalid_grant") as never);
+
+      const state = "valid-oauth-state-fail";
+      const res = await request(app)
+        .get(`/api/auth/google/callback?code=bad-code&state=${state}`)
+        .set("Cookie", `${config.cookie.oauthStateName}=${state}`);
+
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toBe(`${config.frontendUrl}/login?error=oauth_failed`);
+
+      getTokenSpy.mockRestore();
+    });
+
     it("POST /api/auth/logout clears auth cookies", async () => {
       const res = await request(app)
         .post("/api/auth/logout")
@@ -182,6 +198,42 @@ describe("Callink Backend Integration Tests", () => {
         .set("x-csrf-token", userA.csrf);
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
+    });
+
+    it("GET /api/auth/socket-token returns a short-lived socket-only token", async () => {
+      const unauthRes = await request(app).get("/api/auth/socket-token");
+      expect(unauthRes.status).toBe(401);
+
+      const tokenRes = await request(app)
+        .get("/api/auth/socket-token")
+        .set("Cookie", userA.cookieHeader);
+      expect(tokenRes.status).toBe(200);
+      const socketToken = tokenRes.body.data.token as string;
+      expect(typeof socketToken).toBe("string");
+      expect(socketToken.length).toBeGreaterThan(20);
+
+      // Socket-only token must be rejected by HTTP auth endpoints
+      const bearerMeRes = await request(app)
+        .get("/api/auth/me")
+        .set("Authorization", `Bearer ${socketToken}`);
+      expect(bearerMeRes.status).toBe(401);
+
+      // Socket-only token must authenticate Socket.IO handshake
+      const socket = createSocketClient(serverUrl, {
+        transports: ["websocket"],
+        auth: { token: socketToken },
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        socket.on("connect", () => {
+          socket.close();
+          resolve();
+        });
+        socket.on("connect_error", (err) => {
+          socket.close();
+          reject(err);
+        });
+      });
     });
   });
 

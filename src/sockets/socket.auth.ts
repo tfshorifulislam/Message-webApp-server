@@ -1,7 +1,7 @@
 import { Socket } from "socket.io";
 import config from "../config";
 import { query } from "../config/database";
-import { verifyAuthToken } from "../utils/jwt";
+import { verifySocketToken } from "../utils/jwt";
 
 function parseCookieHeader(cookieHeader?: string): Record<string, string> {
   const cookies: Record<string, string> = {};
@@ -40,7 +40,7 @@ export async function authenticateSocket(
       return;
     }
 
-    const payload = verifyAuthToken(token);
+    const payload = verifySocketToken(token);
 
     const result = await query<{
       id: string;

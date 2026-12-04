@@ -1,4 +1,5 @@
 import { Request, Response } from "express";
+import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import {
   addGroupParticipants,
@@ -16,11 +17,12 @@ import {
 } from "./conversations.service";
 
 export const listConversationsHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const search = String(req.query.search ?? "");
   const page = Number(req.query.page ?? 1);
   const limit = Number(req.query.limit ?? 20);
 
-  const result = await listUserConversations(req.user!.id, search, page, limit);
+  const result = await listUserConversations(authUser.id, search, page, limit);
 
   res.status(200).json({
     success: true,
@@ -30,8 +32,10 @@ export const listConversationsHandler = asyncHandler(async (req: Request, res: R
 });
 
 export const createConversationHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+
   if (req.body.type === "group") {
-    const conversation = await createGroupConversation(req.user!.id, req.body);
+    const conversation = await createGroupConversation(authUser.id, req.body);
 
     res.status(201).json({
       success: true,
@@ -42,7 +46,7 @@ export const createConversationHandler = asyncHandler(async (req: Request, res: 
   }
 
   const { conversation, created } = await createOrGetPrivateConversation(
-    req.user!.id,
+    authUser.id,
     req.body
   );
 
@@ -54,8 +58,9 @@ export const createConversationHandler = asyncHandler(async (req: Request, res: 
 });
 
 export const getConversationHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
-  const conversation = await getConversationById(conversationId, req.user!.id);
+  const conversation = await getConversationById(conversationId, authUser.id);
 
   res.status(200).json({
     success: true,
@@ -64,10 +69,11 @@ export const getConversationHandler = asyncHandler(async (req: Request, res: Res
 });
 
 export const updateGroupHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
   const conversation = await updateGroupConversation(
     conversationId,
-    req.user!.id,
+    authUser.id,
     req.body
   );
 
@@ -78,8 +84,9 @@ export const updateGroupHandler = asyncHandler(async (req: Request, res: Respons
 });
 
 export const deleteGroupHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
-  await deleteGroupConversation(conversationId, req.user!.id);
+  await deleteGroupConversation(conversationId, authUser.id);
 
   res.status(200).json({
     success: true,
@@ -88,8 +95,9 @@ export const deleteGroupHandler = asyncHandler(async (req: Request, res: Respons
 });
 
 export const getParticipantsHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
-  const participants = await getConversationParticipants(conversationId, req.user!.id);
+  const participants = await getConversationParticipants(conversationId, authUser.id);
 
   res.status(200).json({
     success: true,
@@ -98,10 +106,11 @@ export const getParticipantsHandler = asyncHandler(async (req: Request, res: Res
 });
 
 export const addParticipantsHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
   const participants = await addGroupParticipants(
     conversationId,
-    req.user!.id,
+    authUser.id,
     req.body.memberIds
   );
 
@@ -112,9 +121,10 @@ export const addParticipantsHandler = asyncHandler(async (req: Request, res: Res
 });
 
 export const removeParticipantHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
   const userId = String(req.params.userId);
-  await removeGroupParticipant(conversationId, req.user!.id, userId);
+  await removeGroupParticipant(conversationId, authUser.id, userId);
 
   res.status(200).json({
     success: true,
@@ -124,11 +134,12 @@ export const removeParticipantHandler = asyncHandler(async (req: Request, res: R
 
 export const updateParticipantRoleHandler = asyncHandler(
   async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
     const conversationId = String(req.params.conversationId);
     const userId = String(req.params.userId);
     const participants = await updateGroupParticipantRole(
       conversationId,
-      req.user!.id,
+      authUser.id,
       userId,
       req.body.role
     );
@@ -141,8 +152,9 @@ export const updateParticipantRoleHandler = asyncHandler(
 );
 
 export const leaveGroupHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
-  const result = await leaveGroupConversation(conversationId, req.user!.id);
+  const result = await leaveGroupConversation(conversationId, authUser.id);
 
   res.status(200).json({
     success: true,
@@ -152,8 +164,9 @@ export const leaveGroupHandler = asyncHandler(async (req: Request, res: Response
 });
 
 export const pinConversationHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
-  await setConversationPinned(conversationId, req.user!.id, req.body.pinned);
+  await setConversationPinned(conversationId, authUser.id, req.body.pinned);
 
   res.status(200).json({
     success: true,
