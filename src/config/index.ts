@@ -51,6 +51,11 @@ export const config = {
     turnUsername: process.env.TURN_USERNAME || "",
     turnCredential: process.env.TURN_CREDENTIAL || "",
   },
+  livekit: {
+    apiKey: process.env.LIVEKIT_API_KEY || "",
+    apiSecret: process.env.LIVEKIT_API_SECRET || "",
+    url: (process.env.LIVEKIT_URL || "").replace(/\/+$/, ""),
+  },
 } as const;
 
 export default config;

@@ -89,6 +89,7 @@ export interface ActiveGroupCallSession {
   id: string;
   conversationId: string;
   conversationName: string;
+  roomName: string;
   callerId: string;
   callType: CallType;
   startedAt: Date;
@@ -99,6 +100,7 @@ export interface ActiveGroupCallSummary {
   callId: string;
   conversationId: string;
   conversationName: string;
+  roomName: string;
   callerId: string;
   callType: CallType;
   startedAt: string;

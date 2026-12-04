@@ -6,6 +6,12 @@ import {
 } from "../conversations/conversations.service";
 import { getActiveCallForUser } from "./calls.service";
 import {
+  assertLiveKitConfig,
+  buildGroupCallRoomName,
+  createLiveKitRoomToken,
+  deleteLiveKitRoom,
+} from "./livekit.service";
+import {
   ActiveGroupCallSession,
   ActiveGroupCallSummary,
   CallRecord,
@@ -80,6 +86,7 @@ export function toGroupCallSummary(
     callId: session.id,
     conversationId: session.conversationId,
     conversationName: session.conversationName,
+    roomName: session.roomName,
     callerId: session.callerId,
     callType: session.callType,
     startedAt: session.startedAt.toISOString(),
@@ -199,7 +206,12 @@ export async function startGroupCall(input: {
   summary: ActiveGroupCallSummary;
   memberIds: string[];
   caller: GroupCallParticipantInfo;
+  token: string;
+  livekitUrl: string;
+  roomName: string;
 }> {
+  assertLiveKitConfig();
+
   if (getActiveCallForUser(input.callerId) || activeGroupCallByUser.has(input.callerId)) {
     throw new AppError(
       "You are already in an active call",
@@ -245,6 +257,15 @@ export async function startGroupCall(input: {
     [row.id, input.callerId, now]
   );
 
+  const roomName = buildGroupCallRoomName(input.conversationId, row.id);
+  const { token, livekitUrl } = await createLiveKitRoomToken({
+    roomName,
+    userId: actorProfile.id,
+    name: actorProfile.name,
+    username: actorProfile.username,
+    avatarUrl: actorProfile.avatarUrl,
+  });
+
   const callerState: GroupCallParticipantState = {
     userId: actorProfile.id,
     name: actorProfile.name,
@@ -263,6 +284,7 @@ export async function startGroupCall(input: {
     id: row.id,
     conversationId: input.conversationId,
     conversationName,
+    roomName,
     callerId: input.callerId,
     callType: input.callType,
     startedAt: now,
@@ -279,6 +301,9 @@ export async function startGroupCall(input: {
     summary: toGroupCallSummary(session),
     memberIds,
     caller: toParticipantInfo(callerState),
+    token,
+    livekitUrl,
+    roomName,
   };
 }
 
@@ -293,6 +318,9 @@ export async function joinGroupCall(input: {
   existingParticipants: GroupCallParticipantInfo[];
   summary: ActiveGroupCallSummary;
   alreadyInCall: boolean;
+  token: string;
+  livekitUrl: string;
+  roomName: string;
 }> {
   const existingUserCallId = activeGroupCallByUser.get(input.userId);
   if (getActiveCallForUser(input.userId)) {
@@ -331,6 +359,14 @@ export async function joinGroupCall(input: {
     (p) => p.userId !== input.userId
   );
 
+  const { token, livekitUrl } = await createLiveKitRoomToken({
+    roomName: session.roomName,
+    userId: actorProfile.id,
+    name: actorProfile.name,
+    username: actorProfile.username,
+    avatarUrl: actorProfile.avatarUrl,
+  });
+
   const existingSelf = session.participants.get(input.userId);
   if (existingSelf) {
     if (existingSelf.disconnectTimer) {
@@ -346,6 +382,9 @@ export async function joinGroupCall(input: {
       existingParticipants,
       summary: toGroupCallSummary(session),
       alreadyInCall: true,
+      token,
+      livekitUrl,
+      roomName: session.roomName,
     };
   }
 
@@ -380,6 +419,9 @@ export async function joinGroupCall(input: {
     existingParticipants,
     summary: toGroupCallSummary(session),
     alreadyInCall: false,
+    token,
+    livekitUrl,
+    roomName: session.roomName,
   };
 }
 
@@ -568,8 +610,10 @@ export async function finalizeGroupCall(
   );
   const participantUserIds = Array.from(session.participants.keys());
   const conversationId = session.conversationId;
+  const roomName = session.roomName;
 
   clearGroupCallSession(callId);
+  void deleteLiveKitRoom(roomName);
 
   await query(
     `UPDATE call_participants

@@ -38,13 +38,16 @@ describe("Database Schema Initialization", () => {
        VALUES ($1, $2, $3, $4)`,
       ["g-init-1", "Init User", "init@example.com", "inituser"]
     );
+    await pool.query(`DROP TABLE "${tempSchema}".call_participants`);
     await pool.query(`DROP TABLE "${tempSchema}".calls`);
 
-    // 3. Re-run initializer: only `calls` should be created; existing user must remain intact
+    // 3. Re-run initializer: `calls` and `call_participants` should be created; existing user must remain intact
     const recovered = await initializeDatabaseSchema({ schema: tempSchema });
-    expect(recovered.createdTables).toEqual(["calls"]);
+    expect(recovered.createdTables).toEqual(["calls", "call_participants"]);
     expect(recovered.existingTables).toEqual(
-      REQUIRED_TABLES.filter((t) => t !== "calls")
+      REQUIRED_TABLES.filter(
+        (t) => t !== "calls" && t !== "call_participants"
+      )
     );
 
     const userRes = await pool.query<{ email: string }>(

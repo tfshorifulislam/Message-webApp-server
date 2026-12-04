@@ -597,6 +597,9 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
           data: {
             call: result.call,
             summary: result.summary,
+            token: result.token,
+            livekitUrl: result.livekitUrl,
+            roomName: result.roomName,
           },
         });
       } catch (error) {
@@ -656,6 +659,9 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
             summary: result.summary,
             existingParticipants: result.existingParticipants,
             self: result.joinedParticipant,
+            token: result.token,
+            livekitUrl: result.livekitUrl,
+            roomName: result.roomName,
           },
         });
       } catch (error) {
