@@ -159,6 +159,72 @@ vi.mock("../src/config/database", () => ({
       return { rows: members };
     }
 
+    if (normalized.startsWith("SELECT c.request_status, COALESCE(ur_conv.status, ur_pair.status) AS relationship_status")) {
+      const [convId, pairKey] = params as [string, string];
+      const conv = conversations.get(convId);
+      const rel =
+        (conv?.relationship_id ? relationships.get(conv.relationship_id) : undefined) ??
+        findRelByPairKey(pairKey);
+      return {
+        rows: conv
+          ? [
+              {
+                request_status: conv.request_status,
+                relationship_status: rel?.status ?? null,
+              },
+            ]
+          : [],
+      };
+    }
+
+    if (normalized.startsWith("INSERT INTO calls")) {
+      const [conversationId, callerId, receiverId, callType] = params as [
+        string,
+        string,
+        string,
+        "audio" | "video",
+      ];
+      const now = new Date();
+      return {
+        rows: [
+          {
+            id: `call-${Date.now()}`,
+            conversation_id: conversationId,
+            caller_id: callerId,
+            receiver_id: receiverId,
+            call_type: callType,
+            status: "ringing",
+            started_at: null,
+            ended_at: null,
+            duration_seconds: 0,
+            created_at: now,
+            updated_at: now,
+          },
+        ],
+      };
+    }
+
+    if (normalized.startsWith("UPDATE calls SET status = 'accepted'")) {
+      const [startedAt, callId] = params as [Date, string];
+      return {
+        rows: [
+          {
+            id: callId,
+            conversation_id: "conv-ab",
+            caller_id: USER_A,
+            receiver_id: USER_B,
+            call_type: "audio",
+            status: "accepted",
+            started_at: startedAt,
+            ended_at: null,
+            duration_seconds: 0,
+            created_at: startedAt,
+            updated_at: startedAt,
+          },
+        ],
+      };
+    }
+
     if (normalized.includes("FROM conversations c") && normalized.includes("ur.status AS relationship_status")) {
       const conv = conversations.get(String(params[0]));
       if (!conv) return { rows: [] };
@@ -280,7 +346,12 @@ vi.mock("../src/sockets/presence", () => ({
   isUserOnline: (userId: string) => onlineUserIds.has(userId),
 }));
 
-import { assertDirectCallAccess } from "../src/modules/calls/calls.service";
+import {
+  acceptCall,
+  assertDirectCallAccess,
+  clearActiveCallSession,
+  initiateCall,
+} from "../src/modules/calls/calls.service";
 import {
   getPresenceAudienceUserIds,
   isPrivateConversationBlocked,
@@ -461,5 +532,56 @@ describe("Bidirectional User Blocking System (unit)", () => {
 
     const audienceForA = await getPresenceAudienceUserIds(USER_A);
     expect(audienceForA.sort()).toEqual([USER_B, USER_C].sort());
+  });
+
+  it("blocks audio and video calling from either side while a message request is pending and allows calls after acceptance", async () => {
+    const rel = relationships.get("rel-ab")!;
+    rel.status = "pending";
+    rel.accepted_at = null;
+    conversations.get("conv-ab")!.request_status = "pending";
+
+    for (const callType of ["audio", "video"] as const) {
+      await expect(
+        initiateCall({
+          conversationId: "conv-ab",
+          callerId: USER_A,
+          callerSocketId: "sock-a",
+          callType,
+        })
+      ).rejects.toMatchObject({
+        statusCode: 403,
+        code: "MESSAGE_REQUEST_NOT_ACCEPTED",
+      });
+
+      await expect(
+        initiateCall({
+          conversationId: "conv-ab",
+          callerId: USER_B,
+          callerSocketId: "sock-b",
+          callType,
+        })
+      ).rejects.toMatchObject({
+        statusCode: 403,
+        code: "MESSAGE_REQUEST_NOT_ACCEPTED",
+      });
+    }
+
+    rel.status = "accepted";
+    rel.accepted_at = new Date();
+    conversations.get("conv-ab")!.request_status = "accepted";
+
+    const initiated = await initiateCall({
+      conversationId: "conv-ab",
+      callerId: USER_A,
+      callerSocketId: "sock-a",
+      callType: "video",
+    });
+    expect(initiated.outcome).toBe("ringing");
+    expect(initiated.call.callType).toBe("video");
+
+    const accepted = await acceptCall(initiated.call.id, USER_B, "sock-b");
+    expect(accepted.call.status).toBe("accepted");
+
+    clearActiveCallSession(initiated.call.id);
   });
 });

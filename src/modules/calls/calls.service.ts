@@ -131,6 +131,50 @@ export function clearActiveCallsForConversation(conversationId: string): void {
 
 registerConversationCleanupHook(clearActiveCallsForConversation);
 
+async function assertCallRelationshipAccepted(
+  conversationId: string,
+  userA: string,
+  userB: string
+): Promise<void> {
+  const pairKey = [userA, userB].sort().join(":");
+  const res = await query<{
+    request_status: string | null;
+    relationship_status: string | null;
+  }>(
+    `SELECT
+       c.request_status,
+       COALESCE(ur_conv.status, ur_pair.status) AS relationship_status
+     FROM conversations c
+     LEFT JOIN user_relationships ur_conv ON ur_conv.id = c.relationship_id
+     LEFT JOIN user_relationships ur_pair ON ur_pair.pair_key = $2
+     WHERE c.id = $1`,
+    [conversationId, pairKey]
+  );
+
+  const row = res.rows[0];
+  const effectiveStatus =
+    row?.relationship_status ??
+    (row?.request_status === "rejected"
+      ? "blocked"
+      : (row?.request_status ?? "accepted"));
+
+  if (effectiveStatus === "blocked") {
+    throw new AppError(
+      "Calls are disabled because this conversation is blocked",
+      403,
+      "RELATIONSHIP_BLOCKED"
+    );
+  }
+
+  if (effectiveStatus === "pending") {
+    throw new AppError(
+      "Accept the message request before starting a call",
+      403,
+      "MESSAGE_REQUEST_NOT_ACCEPTED"
+    );
+  }
+}
+
 export async function assertDirectCallAccess(
   conversationId: string,
   callerId: string
@@ -173,18 +217,7 @@ export async function assertDirectCallAccess(
     );
   }
 
-  const pairKey = [caller.id, receiver.id].sort().join(":");
-  const relRes = await query<{ status: string }>(
-    `SELECT status FROM user_relationships WHERE pair_key = $1`,
-    [pairKey]
-  );
-  if (relRes.rows[0]?.status === "blocked") {
-    throw new AppError(
-      "Calls are disabled because this conversation is blocked",
-      403,
-      "RELATIONSHIP_BLOCKED"
-    );
-  }
+  await assertCallRelationshipAccepted(conversationId, caller.id, receiver.id);
 
   return {
     receiverId: receiver.id,
@@ -323,18 +356,11 @@ export async function acceptCall(
     throw new AppError("Call is no longer ringing", 409, "INVALID_CALL_STATE");
   }
 
-  const pairKey = [session.callerId, session.receiverId].sort().join(":");
-  const relRes = await query<{ status: string }>(
-    `SELECT status FROM user_relationships WHERE pair_key = $1`,
-    [pairKey]
+  await assertCallRelationshipAccepted(
+    session.conversationId,
+    session.callerId,
+    session.receiverId
   );
-  if (relRes.rows[0]?.status === "blocked") {
-    throw new AppError(
-      "Calls are disabled because this conversation is blocked",
-      403,
-      "RELATIONSHIP_BLOCKED"
-    );
-  }
 
   const now = new Date();
   session.status = "accepted";
