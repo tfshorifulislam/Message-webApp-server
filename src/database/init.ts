@@ -59,14 +59,33 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         avatar_url TEXT,
         created_by UUID REFERENCES users(id) ON DELETE SET NULL,
         direct_key VARCHAR(100) UNIQUE,
+        request_status VARCHAR(20) NOT NULL DEFAULT 'accepted',
+        request_initiator_id UUID REFERENCES users(id) ON DELETE SET NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE conversations
         ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '',
         ADD COLUMN IF NOT EXISTS avatar_url TEXT,
-        ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL;
+        ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        ADD COLUMN IF NOT EXISTS request_status VARCHAR(20) NOT NULL DEFAULT 'accepted',
+        ADD COLUMN IF NOT EXISTS request_initiator_id UUID REFERENCES users(id) ON DELETE SET NULL;
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1
+          FROM pg_constraint c
+          JOIN pg_namespace n ON n.oid = c.connamespace
+          WHERE c.conname = 'conversations_request_status_check'
+            AND n.nspname = current_schema()
+        ) THEN
+          ALTER TABLE conversations
+            ADD CONSTRAINT conversations_request_status_check
+            CHECK (request_status IN ('pending', 'accepted', 'rejected'));
+        END IF;
+      END $$;
       CREATE INDEX IF NOT EXISTS idx_conversations_type ON conversations (type);
+      CREATE INDEX IF NOT EXISTS idx_conversations_request_status ON conversations (request_status);
     `,
   },
   {

@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS conversations (
   avatar_url TEXT,
   created_by UUID REFERENCES users(id) ON DELETE SET NULL,
   direct_key VARCHAR(100) UNIQUE,
+  request_status VARCHAR(20) NOT NULL DEFAULT 'accepted' CHECK (request_status IN ('pending', 'accepted', 'rejected')),
+  request_initiator_id UUID REFERENCES users(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -70,6 +72,7 @@ CREATE TABLE IF NOT EXISTS message_statuses (
 CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
 CREATE INDEX IF NOT EXISTS idx_users_name_lower ON users (LOWER(name));
 CREATE INDEX IF NOT EXISTS idx_conversations_type ON conversations (type);
+CREATE INDEX IF NOT EXISTS idx_conversations_request_status ON conversations (request_status);
 CREATE INDEX IF NOT EXISTS idx_conversation_participants_user_id ON conversation_participants (user_id);
 CREATE INDEX IF NOT EXISTS idx_conversation_participants_conversation_id ON conversation_participants (conversation_id);
 CREATE INDEX IF NOT EXISTS idx_conversation_participants_role ON conversation_participants (conversation_id, role);

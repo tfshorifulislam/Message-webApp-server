@@ -400,6 +400,13 @@ describe("Callink Backend Integration Tests", () => {
     });
 
     it("delivers real-time messages and read receipts between authenticated users", async () => {
+      const acceptRes = await request(app)
+        .post(`/api/conversations/${conversationId}/request/accept`)
+        .set("Cookie", userB.cookieHeader)
+        .set("x-csrf-token", userB.csrf);
+      expect(acceptRes.status).toBe(200);
+      expect(acceptRes.body.data.requestStatus).toBe("accepted");
+
       const connectClient = (token: string): Promise<ClientSocket> =>
         new Promise((resolve, reject) => {
           const socket = createSocketClient(serverUrl, {

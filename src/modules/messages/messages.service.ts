@@ -1,14 +1,108 @@
+import type { PoolClient } from "pg";
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import { assertConversationParticipant } from "../conversations/conversations.service";
+import type { MessageRequestStatus } from "../conversations/conversations.types";
 import {
   MessageContentType,
   MessageResponse,
   MessageStatusType,
   PaginatedMessages,
 } from "./messages.types";
+
+export const MESSAGE_REQUEST_MAX_MESSAGES = 3;
+export const MESSAGE_REQUEST_MAX_CHARS = 50;
+
+function countChars(value: string): number {
+  return [...value].length;
+}
+
+async function assertMessageRequestAllowed(
+  client: PoolClient,
+  input: {
+    conversationId: string;
+    userId: string;
+    additionalMessages: number;
+    charDelta: number;
+  }
+): Promise<void> {
+  const convRes = await client.query<{
+    id: string;
+    type: "private" | "group";
+    request_status: MessageRequestStatus;
+    request_initiator_id: string | null;
+  }>(
+    `SELECT id, type, request_status, request_initiator_id
+     FROM conversations
+     WHERE id = $1
+     FOR UPDATE`,
+    [input.conversationId]
+  );
+
+  const conv = convRes.rows[0];
+  if (!conv) {
+    throw new AppError("Conversation not found", 404, "CONVERSATION_NOT_FOUND");
+  }
+
+  if (conv.type !== "private" || conv.request_status === "accepted") {
+    return;
+  }
+
+  if (conv.request_status === "rejected") {
+    throw new AppError(
+      "This message request was declined",
+      403,
+      "MESSAGE_REQUEST_REJECTED"
+    );
+  }
+
+  if (conv.request_initiator_id && conv.request_initiator_id !== input.userId) {
+    throw new AppError(
+      "Accept this message request before replying",
+      403,
+      "MESSAGE_REQUEST_PENDING_ACCEPTANCE"
+    );
+  }
+
+  const statsRes = await client.query<{
+    message_count: number;
+    total_chars: number;
+  }>(
+    `SELECT
+       COUNT(*)::int AS message_count,
+       COALESCE(SUM(CHAR_LENGTH(content)), 0)::int AS total_chars
+     FROM messages
+     WHERE conversation_id = $1 AND sender_id = $2`,
+    [input.conversationId, input.userId]
+  );
+
+  const messageCount = Number(statsRes.rows[0]?.message_count || 0);
+  const totalChars = Number(statsRes.rows[0]?.total_chars || 0);
+
+  if (
+    input.additionalMessages > 0 &&
+    messageCount + input.additionalMessages > MESSAGE_REQUEST_MAX_MESSAGES
+  ) {
+    throw new AppError(
+      `Message request limit reached: maximum ${MESSAGE_REQUEST_MAX_MESSAGES} messages allowed before acceptance`,
+      403,
+      "MESSAGE_REQUEST_LIMIT_REACHED"
+    );
+  }
+
+  if (
+    input.charDelta > 0 &&
+    totalChars + input.charDelta > MESSAGE_REQUEST_MAX_CHARS
+  ) {
+    throw new AppError(
+      `Message request limit reached: combined messages cannot exceed ${MESSAGE_REQUEST_MAX_CHARS} characters before acceptance`,
+      403,
+      "MESSAGE_REQUEST_CHAR_LIMIT_REACHED"
+    );
+  }
+}
 
 interface MessageRow {
   id: string;
@@ -116,7 +210,16 @@ export async function sendMessage(
 ): Promise<MessageResponse> {
   await assertConversationParticipant(conversationId, senderId);
 
+  const trimmedContent = input.content.trim();
+
   const message = await withTransaction(async (client) => {
+    await assertMessageRequestAllowed(client, {
+      conversationId,
+      userId: senderId,
+      additionalMessages: 1,
+      charDelta: countChars(trimmedContent),
+    });
+
     if (input.replyToId) {
       const replyCheck = await client.query<{ id: string }>(
         "SELECT id FROM messages WHERE id = $1 AND conversation_id = $2",
@@ -139,7 +242,7 @@ export async function sendMessage(
         conversationId,
         senderId,
         input.replyToId || null,
-        input.content.trim(),
+        trimmedContent,
         input.messageType || "text",
       ]
     );
@@ -196,9 +299,10 @@ export async function editMessage(
     id: string;
     conversation_id: string;
     sender_id: string;
+    content: string;
     deleted_at: Date | null;
   }>(
-    "SELECT id, conversation_id, sender_id, deleted_at FROM messages WHERE id = $1",
+    "SELECT id, conversation_id, sender_id, content, deleted_at FROM messages WHERE id = $1",
     [messageId]
   );
 
@@ -221,25 +325,37 @@ export async function editMessage(
     throw new AppError("Cannot edit a deleted message", 400, "MESSAGE_DELETED");
   }
 
-  const updated = await query<MessageRow>(
-    `UPDATE messages
-     SET content = $1, updated_at = NOW()
-     WHERE id = $2
-     RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, created_at, updated_at, deleted_at,
-       (
-         SELECT
-           CASE
-             WHEN BOOL_AND(ms.status = 'read') THEN 'read'
-             WHEN BOOL_OR(ms.status IN ('delivered', 'read')) THEN 'delivered'
-             ELSE 'sent'
-           END
-         FROM message_statuses ms
-         WHERE ms.message_id = messages.id
-       ) AS aggregated_status`,
-    [content.trim(), messageId]
-  );
+  const trimmedContent = content.trim();
+  const charDelta = countChars(trimmedContent) - countChars(message.content);
 
-  const mapped = mapMessageRow(updated.rows[0]);
+  const mapped = await withTransaction(async (client) => {
+    await assertMessageRequestAllowed(client, {
+      conversationId: message.conversation_id,
+      userId,
+      additionalMessages: 0,
+      charDelta,
+    });
+
+    const updated = await client.query<MessageRow>(
+      `UPDATE messages
+       SET content = $1, updated_at = NOW()
+       WHERE id = $2
+       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, created_at, updated_at, deleted_at,
+         (
+           SELECT
+             CASE
+               WHEN BOOL_AND(ms.status = 'read') THEN 'read'
+               WHEN BOOL_OR(ms.status IN ('delivered', 'read')) THEN 'delivered'
+               ELSE 'sent'
+             END
+           FROM message_statuses ms
+           WHERE ms.message_id = messages.id
+         ) AS aggregated_status`,
+      [trimmedContent, messageId]
+    );
+
+    return mapMessageRow(updated.rows[0]);
+  });
 
   const io = getSocketIO();
   if (io) {

@@ -2,6 +2,7 @@ import { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
+  acceptMessageRequestHandler,
   addParticipantsHandler,
   createConversationHandler,
   deleteConversationForMeHandler,
@@ -11,6 +12,7 @@ import {
   leaveGroupHandler,
   listConversationsHandler,
   pinConversationHandler,
+  rejectMessageRequestHandler,
   removeParticipantHandler,
   updateGroupHandler,
   updateParticipantRoleHandler,
@@ -103,6 +105,18 @@ router.patch(
   "/:conversationId/pin",
   validate({ params: conversationIdParamSchema, body: pinConversationSchema }),
   pinConversationHandler
+);
+
+router.post(
+  "/:conversationId/request/accept",
+  validate({ params: conversationIdParamSchema }),
+  acceptMessageRequestHandler
+);
+
+router.post(
+  "/:conversationId/request/reject",
+  validate({ params: conversationIdParamSchema }),
+  rejectMessageRequestHandler
 );
 
 export default router;

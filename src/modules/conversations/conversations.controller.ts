@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import {
+  acceptMessageRequest,
   addGroupParticipants,
   createGroupConversation,
   createOrGetPrivateConversation,
@@ -11,6 +12,7 @@ import {
   getConversationParticipants,
   leaveGroupConversation,
   listUserConversations,
+  rejectMessageRequest,
   removeGroupParticipant,
   setConversationPinned,
   updateGroupConversation,
@@ -183,5 +185,27 @@ export const pinConversationHandler = asyncHandler(async (req: Request, res: Res
   res.status(200).json({
     success: true,
     message: req.body.pinned ? "Conversation pinned" : "Conversation unpinned",
+  });
+});
+
+export const acceptMessageRequestHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  const conversationId = String(req.params.conversationId);
+  const conversation = await acceptMessageRequest(conversationId, authUser.id);
+
+  res.status(200).json({
+    success: true,
+    data: conversation,
+  });
+});
+
+export const rejectMessageRequestHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  const conversationId = String(req.params.conversationId);
+  await rejectMessageRequest(conversationId, authUser.id);
+
+  res.status(200).json({
+    success: true,
+    message: "Message request declined",
   });
 });

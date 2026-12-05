@@ -7,6 +7,7 @@ import {
   ConversationParticipantInfo,
   ConversationRole,
   ConversationSummary,
+  MessageRequestStatus,
   PaginatedConversations,
 } from "./conversations.types";
 
@@ -93,6 +94,10 @@ interface ConversationRow {
   group_avatar_url: string | null;
   created_by: string | null;
   current_user_role: ConversationRole | null;
+  request_status: MessageRequestStatus | null;
+  request_initiator_id: string | null;
+  request_message_count: string | number | null;
+  request_char_count: string | number | null;
   member_count: string;
   is_pinned: boolean;
   created_at: Date;
@@ -131,6 +136,10 @@ function mapConversationRow(row: ConversationRow): ConversationSummary {
     createdBy: row.created_by ?? null,
     memberCount: Number(row.member_count || 0),
     currentUserRole: row.current_user_role ?? null,
+    requestStatus: row.type === "group" ? "accepted" : (row.request_status ?? "accepted"),
+    requestInitiatorId: row.type === "group" ? null : (row.request_initiator_id ?? null),
+    requestMessageCount: Number(row.request_message_count || 0),
+    requestCharCount: Number(row.request_char_count || 0),
     lastMessage,
     lastMessageAt: row.last_message_created_at
       ? row.last_message_created_at.toISOString()
@@ -282,6 +291,10 @@ export async function getConversationById(
        c.avatar_url AS group_avatar_url,
        c.created_by,
        cp_self.role AS current_user_role,
+       c.request_status,
+       c.request_initiator_id,
+       COALESCE(req_stats.message_count, 0) AS request_message_count,
+       COALESCE(req_stats.char_count, 0) AS request_char_count,
        (
          SELECT COUNT(*)
          FROM conversation_participants cp_cnt
@@ -320,6 +333,15 @@ export async function getConversationById(
        ORDER BY m.created_at DESC
        LIMIT 1
      ) lm ON TRUE
+     LEFT JOIN LATERAL (
+       SELECT
+         COUNT(*)::int AS message_count,
+         COALESCE(SUM(CHAR_LENGTH(m_req.content)), 0)::int AS char_count
+       FROM messages m_req
+       WHERE m_req.conversation_id = c.id
+         AND c.request_initiator_id IS NOT NULL
+         AND m_req.sender_id = c.request_initiator_id
+     ) req_stats ON c.type = 'private' AND c.request_status = 'pending'
      WHERE c.id = $1`,
     [conversationId, currentUserId]
   );
@@ -349,6 +371,24 @@ export async function listUserConversations(
        )`
     : "";
 
+  const visibilityClause = `
+    AND NOT (
+      c.type = 'private'
+      AND c.request_status = 'pending'
+      AND c.request_initiator_id IS NOT NULL
+      AND c.request_initiator_id != $1
+      AND NOT EXISTS (
+        SELECT 1 FROM messages m_vis WHERE m_vis.conversation_id = c.id
+      )
+    )
+    AND NOT (
+      c.type = 'private'
+      AND c.request_status = 'rejected'
+      AND c.request_initiator_id IS NOT NULL
+      AND c.request_initiator_id != $1
+    )
+  `;
+
   const countParams: unknown[] = cleanedSearch
     ? [currentUserId, `%${cleanedSearch}%`]
     : [currentUserId];
@@ -361,7 +401,7 @@ export async function listUserConversations(
      LEFT JOIN conversation_participants cp_other
        ON c.type = 'private' AND cp_other.conversation_id = c.id AND cp_other.user_id != $1
      LEFT JOIN users u ON u.id = cp_other.user_id
-     WHERE cp_self.is_hidden = FALSE ${whereSearch}`,
+     WHERE cp_self.is_hidden = FALSE ${visibilityClause} ${whereSearch}`,
     countParams
   );
 
@@ -383,6 +423,10 @@ export async function listUserConversations(
        c.avatar_url AS group_avatar_url,
        c.created_by,
        cp_self.role AS current_user_role,
+       c.request_status,
+       c.request_initiator_id,
+       COALESCE(req_stats.message_count, 0) AS request_message_count,
+       COALESCE(req_stats.char_count, 0) AS request_char_count,
        (
          SELECT COUNT(*)
          FROM conversation_participants cp_cnt
@@ -421,7 +465,16 @@ export async function listUserConversations(
        ORDER BY m.created_at DESC
        LIMIT 1
      ) lm ON TRUE
-     WHERE cp_self.is_hidden = FALSE ${whereSearch}
+     LEFT JOIN LATERAL (
+       SELECT
+         COUNT(*)::int AS message_count,
+         COALESCE(SUM(CHAR_LENGTH(m_req.content)), 0)::int AS char_count
+       FROM messages m_req
+       WHERE m_req.conversation_id = c.id
+         AND c.request_initiator_id IS NOT NULL
+         AND m_req.sender_id = c.request_initiator_id
+     ) req_stats ON c.type = 'private' AND c.request_status = 'pending'
+     WHERE cp_self.is_hidden = FALSE ${visibilityClause} ${whereSearch}
      ORDER BY cp_self.is_pinned DESC, COALESCE(lm.created_at, c.updated_at) DESC
      LIMIT ${limitParamIdx} OFFSET ${offsetParamIdx}`,
     listParams
@@ -482,11 +535,11 @@ export async function createOrGetPrivateConversation(
 
   const { conversationId, created } = await withTransaction(async (client) => {
     const inserted = await client.query<{ id: string }>(
-      `INSERT INTO conversations (type, direct_key)
-       VALUES ('private', $1)
+      `INSERT INTO conversations (type, direct_key, request_status, request_initiator_id)
+       VALUES ('private', $1, 'pending', $2)
        ON CONFLICT (direct_key) DO NOTHING
        RETURNING id`,
-      [directKey]
+      [directKey, currentUserId]
     );
 
     if (inserted.rows[0]) {
@@ -500,8 +553,15 @@ export async function createOrGetPrivateConversation(
       return { conversationId: convId, created: true };
     }
 
-    const existing = await client.query<{ id: string }>(
-      "SELECT id FROM conversations WHERE direct_key = $1",
+    const existing = await client.query<{
+      id: string;
+      request_status: MessageRequestStatus;
+      request_initiator_id: string | null;
+    }>(
+      `SELECT id, request_status, request_initiator_id
+       FROM conversations
+       WHERE direct_key = $1
+       FOR UPDATE`,
       [directKey]
     );
 
@@ -509,7 +569,22 @@ export async function createOrGetPrivateConversation(
       throw new AppError("Failed to resolve conversation", 500, "CONVERSATION_ERROR");
     }
 
-    return { conversationId: existing.rows[0].id, created: false };
+    const row = existing.rows[0];
+    // If the receiver who previously rejected now initiates a chat, accept it.
+    if (
+      row.request_status === "rejected" &&
+      row.request_initiator_id &&
+      row.request_initiator_id !== currentUserId
+    ) {
+      await client.query(
+        `UPDATE conversations
+         SET request_status = 'accepted', updated_at = NOW()
+         WHERE id = $1`,
+        [row.id]
+      );
+    }
+
+    return { conversationId: row.id, created: false };
   });
 
   await query(
@@ -1037,4 +1112,137 @@ export async function setConversationPinned(
      WHERE conversation_id = $2 AND user_id = $3`,
     [pinned, conversationId, userId]
   );
+}
+
+async function resolvePrivateRequestAction(
+  conversationId: string,
+  userId: string,
+  nextStatus: "accepted" | "rejected"
+): Promise<string[]> {
+  await assertConversationParticipant(conversationId, userId);
+
+  return withTransaction(async (client) => {
+    const convRes = await client.query<{
+      id: string;
+      type: "private" | "group";
+      request_status: MessageRequestStatus;
+      request_initiator_id: string | null;
+    }>(
+      `SELECT id, type, request_status, request_initiator_id
+       FROM conversations
+       WHERE id = $1
+       FOR UPDATE`,
+      [conversationId]
+    );
+
+    const conv = convRes.rows[0];
+    if (!conv) {
+      throw new AppError("Conversation not found", 404, "CONVERSATION_NOT_FOUND");
+    }
+
+    if (conv.type !== "private") {
+      throw new AppError(
+        "Message requests apply only to private conversations",
+        400,
+        "PRIVATE_CONVERSATION_REQUIRED"
+      );
+    }
+
+    if (conv.request_initiator_id === userId) {
+      throw new AppError(
+        "Only the recipient can respond to a message request",
+        403,
+        "FORBIDDEN_REQUEST_ACTION"
+      );
+    }
+
+    if (conv.request_status === nextStatus) {
+      return getConversationParticipantIds(conversationId);
+    }
+
+    if (conv.request_status === "accepted" && nextStatus === "rejected") {
+      throw new AppError(
+        "Cannot reject an already accepted conversation",
+        409,
+        "REQUEST_ALREADY_ACCEPTED"
+      );
+    }
+
+    await client.query(
+      `UPDATE conversations
+       SET request_status = $1, updated_at = NOW()
+       WHERE id = $2`,
+      [nextStatus, conversationId]
+    );
+
+    if (nextStatus === "accepted") {
+      await client.query(
+        `UPDATE conversation_participants
+         SET is_hidden = FALSE
+         WHERE conversation_id = $1`,
+        [conversationId]
+      );
+    } else {
+      await client.query(
+        `UPDATE conversation_participants
+         SET is_hidden = TRUE
+         WHERE conversation_id = $1 AND user_id = $2`,
+        [conversationId, userId]
+      );
+    }
+
+    const participantsRes = await client.query<{ user_id: string }>(
+      "SELECT user_id FROM conversation_participants WHERE conversation_id = $1",
+      [conversationId]
+    );
+    return participantsRes.rows.map((r) => r.user_id);
+  });
+}
+
+export async function acceptMessageRequest(
+  conversationId: string,
+  userId: string
+): Promise<ConversationSummary> {
+  const participantIds = await resolvePrivateRequestAction(
+    conversationId,
+    userId,
+    "accepted"
+  );
+
+  const io = getSocketIO();
+  if (io) {
+    for (const uid of participantIds) {
+      io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
+      io.to(`user:${uid}`).emit("conversation:request_updated", {
+        conversationId,
+        requestStatus: "accepted",
+        updatedBy: userId,
+      });
+    }
+  }
+
+  return getConversationById(conversationId, userId);
+}
+
+export async function rejectMessageRequest(
+  conversationId: string,
+  userId: string
+): Promise<void> {
+  const participantIds = await resolvePrivateRequestAction(
+    conversationId,
+    userId,
+    "rejected"
+  );
+
+  const io = getSocketIO();
+  if (io) {
+    for (const uid of participantIds) {
+      io.to(`user:${uid}`).emit("conversation:request_updated", {
+        conversationId,
+        requestStatus: "rejected",
+        updatedBy: userId,
+      });
+    }
+    io.in(`user:${userId}`).socketsLeave(`conversation:${conversationId}`);
+  }
 }

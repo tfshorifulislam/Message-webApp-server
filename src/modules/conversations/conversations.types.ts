@@ -1,4 +1,5 @@
 export type ConversationRole = "admin" | "member";
+export type MessageRequestStatus = "pending" | "accepted" | "rejected";
 
 export interface ConversationParticipantInfo {
   id: string;
@@ -22,6 +23,10 @@ export interface ConversationSummary {
   createdBy: string | null;
   memberCount: number;
   currentUserRole: ConversationRole | null;
+  requestStatus: MessageRequestStatus;
+  requestInitiatorId: string | null;
+  requestMessageCount: number;
+  requestCharCount: number;
   lastMessage: string;
   lastMessageAt: string | null;
   unreadCount: number;
