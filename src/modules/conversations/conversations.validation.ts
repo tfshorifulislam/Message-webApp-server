@@ -87,3 +87,7 @@ export const updateParticipantRoleSchema = z.object({
 export const pinConversationSchema = z.object({
   pinned: z.boolean(),
 });
+
+export const muteConversationSchema = z.object({
+  muted: z.boolean(),
+});

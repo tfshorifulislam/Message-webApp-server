@@ -56,6 +56,12 @@ async function permanentlyDeleteConversationRecords(
   );
 
   await client.query(
+    `DELETE FROM voice_messages
+     WHERE conversation_id = $1`,
+    [conversationId]
+  );
+
+  await client.query(
     `DELETE FROM message_statuses
      WHERE message_id IN (
        SELECT id FROM messages WHERE conversation_id = $1
@@ -104,6 +110,7 @@ interface ConversationRow {
   request_char_count: string | number | null;
   member_count: string;
   is_pinned: boolean;
+  is_muted: boolean;
   created_at: Date;
   updated_at: Date;
   other_user_id: string | null;
@@ -168,6 +175,7 @@ function mapConversationRow(row: ConversationRow): ConversationSummary {
     unreadCount: Number(row.unread_count || 0),
     online,
     pinned: row.is_pinned,
+    muted: Boolean(row.is_muted),
     participant:
       !isGroup && row.other_user_id
         ? {
@@ -400,6 +408,7 @@ export async function getConversationById(
          WHERE cp_cnt.conversation_id = c.id
        ) AS member_count,
        cp_self.is_pinned,
+       cp_self.is_muted,
        c.created_at,
        c.updated_at,
        u.id AS other_user_id,
@@ -547,6 +556,7 @@ export async function listUserConversations(
          WHERE cp_cnt.conversation_id = c.id
        ) AS member_count,
        cp_self.is_pinned,
+       cp_self.is_muted,
        c.created_at,
        c.updated_at,
        u.id AS other_user_id,
@@ -1319,6 +1329,29 @@ export async function setConversationPinned(
      WHERE conversation_id = $2 AND user_id = $3`,
     [pinned, conversationId, userId]
   );
+}
+
+export async function setConversationMuted(
+  conversationId: string,
+  userId: string,
+  muted: boolean
+): Promise<void> {
+  await assertConversationParticipant(conversationId, userId);
+
+  await query(
+    `UPDATE conversation_participants
+     SET is_muted = $1
+     WHERE conversation_id = $2 AND user_id = $3`,
+    [muted, conversationId, userId]
+  );
+
+  const io = getSocketIO();
+  if (io) {
+    io.to(`user:${userId}`).emit("conversation:mute_updated", {
+      conversationId,
+      muted,
+    });
+  }
 }
 
 async function resolvePrivateRequestAction(

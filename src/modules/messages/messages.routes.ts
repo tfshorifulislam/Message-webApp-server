@@ -1,4 +1,4 @@
-import { Router } from "express";
+import express, { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
@@ -8,6 +8,8 @@ import {
   markConversationReadHandler,
   markMessageReadHandler,
   sendMessageHandler,
+  sendVoiceMessageHandler,
+  streamVoiceMessageHandler,
 } from "./messages.controller";
 import {
   conversationMessagesParamSchema,
@@ -15,6 +17,8 @@ import {
   listMessagesQuerySchema,
   messageIdParamSchema,
   sendMessageSchema,
+  uploadVoiceQuerySchema,
+  voiceIdParamSchema,
 } from "./messages.validation";
 
 export const conversationMessagesRouter = Router();
@@ -32,6 +36,16 @@ conversationMessagesRouter.post(
   sendMessageHandler
 );
 
+conversationMessagesRouter.post(
+  "/:conversationId/voice",
+  express.raw({
+    type: ["audio/*", "video/webm", "application/octet-stream"],
+    limit: "6mb",
+  }),
+  validate({ params: conversationMessagesParamSchema, query: uploadVoiceQuerySchema }),
+  sendVoiceMessageHandler
+);
+
 conversationMessagesRouter.patch(
   "/:conversationId/read",
   validate({ params: conversationMessagesParamSchema }),
@@ -40,6 +54,12 @@ conversationMessagesRouter.patch(
 
 export const messagesRouter = Router();
 messagesRouter.use(authenticate);
+
+messagesRouter.get(
+  "/voice/:voiceId",
+  validate({ params: voiceIdParamSchema }),
+  streamVoiceMessageHandler
+);
 
 messagesRouter.patch(
   "/:messageId",

@@ -7,6 +7,7 @@ export const REQUIRED_TABLES = [
   "conversations",
   "conversation_participants",
   "messages",
+  "voice_messages",
   "message_statuses",
   "calls",
   "call_participants",
@@ -126,6 +127,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         role VARCHAR(20) NOT NULL DEFAULT 'member',
         is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+        is_muted BOOLEAN NOT NULL DEFAULT FALSE,
         is_hidden BOOLEAN NOT NULL DEFAULT FALSE,
         history_cleared_at TIMESTAMPTZ,
         joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -134,6 +136,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       );
       ALTER TABLE conversation_participants
         ADD COLUMN IF NOT EXISTS role VARCHAR(20) NOT NULL DEFAULT 'member',
+        ADD COLUMN IF NOT EXISTS is_muted BOOLEAN NOT NULL DEFAULT FALSE,
         ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN NOT NULL DEFAULT FALSE,
         ADD COLUMN IF NOT EXISTS history_cleared_at TIMESTAMPTZ;
       DO $$
@@ -164,13 +167,37 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         sender_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         reply_to_id UUID REFERENCES messages(id) ON DELETE SET NULL,
         content TEXT NOT NULL,
-        message_type VARCHAR(20) NOT NULL DEFAULT 'text' CHECK (message_type IN ('text', 'image', 'file', 'system')),
+        message_type VARCHAR(20) NOT NULL DEFAULT 'text' CHECK (message_type IN ('text', 'image', 'file', 'voice', 'system')),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         deleted_at TIMESTAMPTZ
       );
+      ALTER TABLE messages
+        DROP CONSTRAINT IF EXISTS messages_message_type_check;
+      ALTER TABLE messages
+        ADD CONSTRAINT messages_message_type_check
+        CHECK (message_type IN ('text', 'image', 'file', 'voice', 'system'));
       CREATE INDEX IF NOT EXISTS idx_messages_conversation_created ON messages (conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages (sender_id);
+    `,
+  },
+  {
+    table: "voice_messages",
+    sql: `
+      CREATE TABLE IF NOT EXISTS voice_messages (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        message_id UUID NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+        conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        sender_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        mime_type VARCHAR(100) NOT NULL,
+        byte_size INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        waveform JSONB NOT NULL DEFAULT '[]'::jsonb,
+        audio_data BYTEA NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_voice_messages_message_id ON voice_messages (message_id);
+      CREATE INDEX IF NOT EXISTS idx_voice_messages_conversation_id ON voice_messages (conversation_id);
     `,
   },
   {

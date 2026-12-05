@@ -11,6 +11,7 @@ import {
   getParticipantsHandler,
   leaveGroupHandler,
   listConversationsHandler,
+  muteConversationHandler,
   pinConversationHandler,
   rejectMessageRequestHandler,
   removeParticipantHandler,
@@ -22,6 +23,7 @@ import {
   conversationIdParamSchema,
   createConversationSchema,
   listConversationsQuerySchema,
+  muteConversationSchema,
   participantUserIdParamSchema,
   pinConversationSchema,
   updateGroupSchema,
@@ -105,6 +107,12 @@ router.patch(
   "/:conversationId/pin",
   validate({ params: conversationIdParamSchema, body: pinConversationSchema }),
   pinConversationHandler
+);
+
+router.patch(
+  "/:conversationId/mute",
+  validate({ params: conversationIdParamSchema, body: muteConversationSchema }),
+  muteConversationHandler
 );
 
 router.post(

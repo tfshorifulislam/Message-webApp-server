@@ -24,7 +24,8 @@ export function createApp(): Application {
       origin: config.frontendUrl,
       credentials: true,
       methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-      allowedHeaders: ["Content-Type", "Authorization", "x-csrf-token"],
+      allowedHeaders: ["Content-Type", "Authorization", "x-csrf-token", "Range", "If-Range"],
+      exposedHeaders: ["Content-Range", "Accept-Ranges", "Content-Length"],
     })
   );
 

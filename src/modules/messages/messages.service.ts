@@ -13,10 +13,60 @@ import {
   MessageResponse,
   MessageStatusType,
   PaginatedMessages,
+  VoiceMessageMetadata,
 } from "./messages.types";
 
 export const MESSAGE_REQUEST_MAX_MESSAGES = 3;
 export const MESSAGE_REQUEST_MAX_CHARS = 50;
+export const MAX_VOICE_MESSAGE_BYTES = 5 * 1024 * 1024;
+
+const ALLOWED_VOICE_BASE_MIMES = new Set([
+  "audio/webm",
+  "audio/ogg",
+  "audio/mp4",
+  "audio/aac",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/wav",
+  "audio/x-m4a",
+  "video/webm",
+]);
+
+export function normalizeVoiceMimeType(rawContentType: string | undefined): string {
+  const base = (rawContentType || "").split(";")[0]?.trim().toLowerCase() || "";
+  if (!ALLOWED_VOICE_BASE_MIMES.has(base)) {
+    throw new AppError(
+      "Unsupported voice audio format",
+      400,
+      "UNSUPPORTED_VOICE_FORMAT"
+    );
+  }
+  return base === "video/webm" ? "audio/webm" : base;
+}
+
+export function normalizeVoiceWaveform(raw: unknown): number[] {
+  let values: unknown[] = [];
+  if (Array.isArray(raw)) {
+    values = raw;
+  } else if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        values = parsed;
+      }
+    } catch {
+      values = [];
+    }
+  }
+
+  return values
+    .slice(0, 48)
+    .map((val) => {
+      const num = Number(val);
+      if (!Number.isFinite(num)) return 0.15;
+      return Math.min(1, Math.max(0.08, Math.round(num * 100) / 100));
+    });
+}
 
 function countChars(value: string): number {
   return [...value].length;
@@ -170,9 +220,29 @@ interface MessageRow {
   updated_at: Date;
   deleted_at: Date | null;
   aggregated_status: MessageStatusType | null;
+  voice_id?: string | null;
+  voice_mime_type?: string | null;
+  voice_duration_ms?: number | string | null;
+  voice_byte_size?: number | string | null;
+  voice_waveform?: unknown;
+}
+
+function buildVoiceMetadata(row: MessageRow): VoiceMessageMetadata | null {
+  if (row.deleted_at || !row.voice_id || !row.voice_mime_type) {
+    return null;
+  }
+  return {
+    id: row.voice_id,
+    mimeType: row.voice_mime_type,
+    durationMs: Math.max(0, Number(row.voice_duration_ms || 0)),
+    byteSize: Math.max(0, Number(row.voice_byte_size || 0)),
+    waveform: normalizeVoiceWaveform(row.voice_waveform),
+    url: `/messages/voice/${row.voice_id}`,
+  };
 }
 
 function mapMessageRow(row: MessageRow): MessageResponse {
+  const voice = buildVoiceMetadata(row);
   return {
     id: row.id,
     conversationId: row.conversation_id,
@@ -180,6 +250,7 @@ function mapMessageRow(row: MessageRow): MessageResponse {
     replyToId: row.reply_to_id,
     content: row.deleted_at ? "This message was deleted" : row.content,
     messageType: row.message_type,
+    ...(voice ? { voice } : {}),
     status: row.aggregated_status || "sent",
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -222,6 +293,11 @@ export async function getConversationMessages(
          m.created_at,
          m.updated_at,
          m.deleted_at,
+         vm.id AS voice_id,
+         vm.mime_type AS voice_mime_type,
+         vm.duration_ms AS voice_duration_ms,
+         vm.byte_size AS voice_byte_size,
+         vm.waveform AS voice_waveform,
          CASE
            WHEN m.sender_id = $2 THEN (
              SELECT
@@ -241,6 +317,7 @@ export async function getConversationMessages(
            )
          END AS aggregated_status
        FROM messages m
+       LEFT JOIN voice_messages vm ON vm.message_id = m.id
        JOIN conversation_participants cp_self
          ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
        WHERE m.conversation_id = $1
@@ -402,6 +479,18 @@ export async function editMessage(
 
   if (message.deleted_at) {
     throw new AppError("Cannot edit a deleted message", 400, "MESSAGE_DELETED");
+  }
+
+  const typeCheck = await query<{ message_type: MessageContentType }>(
+    "SELECT message_type FROM messages WHERE id = $1",
+    [messageId]
+  );
+  if (typeCheck.rows[0]?.message_type === "voice") {
+    throw new AppError(
+      "Voice messages cannot be edited",
+      400,
+      "VOICE_MESSAGE_NOT_EDITABLE"
+    );
   }
 
   const trimmedContent = content.trim();
@@ -667,4 +756,209 @@ export async function markPendingMessagesDelivered(userId: string): Promise<void
       });
     }
   }
+}
+
+export async function sendVoiceMessage(
+  conversationId: string,
+  senderId: string,
+  input: {
+    audioBuffer: Buffer;
+    mimeType: string;
+    durationMs: number;
+    waveform?: number[];
+    replyToId?: string;
+  }
+): Promise<MessageResponse> {
+  await assertConversationParticipant(conversationId, senderId);
+
+  if (!Buffer.isBuffer(input.audioBuffer) || input.audioBuffer.length === 0) {
+    throw new AppError("Voice recording cannot be empty", 400, "EMPTY_VOICE_AUDIO");
+  }
+
+  if (input.audioBuffer.length > MAX_VOICE_MESSAGE_BYTES) {
+    throw new AppError(
+      "Voice recording exceeds maximum size of 5 MB",
+      413,
+      "VOICE_TOO_LARGE"
+    );
+  }
+
+  const normalizedMime = normalizeVoiceMimeType(input.mimeType);
+  const waveform = normalizeVoiceWaveform(input.waveform ?? []);
+  const durationMs = Math.max(0, Math.min(600_000, Math.round(input.durationMs)));
+
+  const { message, unhiddenRecipientIds } = await withTransaction(async (client) => {
+    await assertMessageRequestAllowed(client, {
+      conversationId,
+      userId: senderId,
+      additionalMessages: 1,
+      charDelta: 0,
+    });
+
+    if (input.replyToId) {
+      const replyCheck = await client.query<{ id: string }>(
+        "SELECT id FROM messages WHERE id = $1 AND conversation_id = $2",
+        [input.replyToId, conversationId]
+      );
+      if (!replyCheck.rowCount || replyCheck.rowCount === 0) {
+        throw new AppError(
+          "Replied message not found in this conversation",
+          404,
+          "REPLY_MESSAGE_NOT_FOUND"
+        );
+      }
+    }
+
+    const inserted = await client.query<MessageRow>(
+      `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type)
+       VALUES ($1, $2, $3, $4, 'voice')
+       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
+      [conversationId, senderId, input.replyToId || null, "Voice message"]
+    );
+
+    const createdMessage = inserted.rows[0];
+
+    const voiceInserted = await client.query<{
+      id: string;
+      mime_type: string;
+      duration_ms: number;
+      byte_size: number;
+      waveform: unknown;
+    }>(
+      `INSERT INTO voice_messages (
+         message_id, conversation_id, sender_id, mime_type, byte_size, duration_ms, waveform, audio_data
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+       RETURNING id, mime_type, duration_ms, byte_size, waveform`,
+      [
+        createdMessage.id,
+        conversationId,
+        senderId,
+        normalizedMime,
+        input.audioBuffer.length,
+        durationMs,
+        JSON.stringify(waveform),
+        input.audioBuffer,
+      ]
+    );
+
+    const voiceRow = voiceInserted.rows[0];
+    createdMessage.voice_id = voiceRow.id;
+    createdMessage.voice_mime_type = voiceRow.mime_type;
+    createdMessage.voice_duration_ms = voiceRow.duration_ms;
+    createdMessage.voice_byte_size = voiceRow.byte_size;
+    createdMessage.voice_waveform = voiceRow.waveform;
+
+    const unhiddenRes = await client.query<{ user_id: string }>(
+      `UPDATE conversation_participants
+       SET is_hidden = FALSE
+       WHERE conversation_id = $1 AND user_id != $2 AND is_hidden = TRUE
+       RETURNING user_id`,
+      [conversationId, senderId]
+    );
+
+    const participants = await client.query<{ user_id: string }>(
+      "SELECT user_id FROM conversation_participants WHERE conversation_id = $1 AND user_id != $2",
+      [conversationId, senderId]
+    );
+
+    let overallStatus: MessageStatusType = "sent";
+    for (const participant of participants.rows) {
+      const recipientStatus: MessageStatusType = isUserOnline(participant.user_id)
+        ? "delivered"
+        : "sent";
+
+      if (recipientStatus === "delivered") {
+        overallStatus = "delivered";
+      }
+
+      await client.query(
+        `INSERT INTO message_statuses (message_id, user_id, status)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (message_id, user_id) DO NOTHING`,
+        [createdMessage.id, participant.user_id, recipientStatus]
+      );
+    }
+
+    await client.query(
+      "UPDATE conversations SET updated_at = NOW() WHERE id = $1",
+      [conversationId]
+    );
+
+    createdMessage.aggregated_status = overallStatus;
+    return {
+      message: mapMessageRow(createdMessage),
+      unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
+    };
+  });
+
+  const io = getSocketIO();
+  if (io) {
+    for (const uid of unhiddenRecipientIds) {
+      io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
+    }
+    io.to(`conversation:${conversationId}`).emit("message:new", message);
+  }
+
+  return message;
+}
+
+export async function getVoiceRecordingForUser(
+  voiceId: string,
+  userId: string
+): Promise<{
+  id: string;
+  mimeType: string;
+  byteSize: number;
+  durationMs: number;
+  audioData: Buffer;
+}> {
+  const result = await query<{
+    id: string;
+    mime_type: string;
+    byte_size: number;
+    duration_ms: number;
+    audio_data: Buffer;
+    deleted_at: Date | null;
+    is_hidden: boolean;
+    history_cleared_at: Date | null;
+    message_created_at: Date;
+  }>(
+    `SELECT
+       vm.id,
+       vm.mime_type,
+       vm.byte_size,
+       vm.duration_ms,
+       vm.audio_data,
+       m.deleted_at,
+       cp.is_hidden,
+       cp.history_cleared_at,
+       m.created_at AS message_created_at
+     FROM voice_messages vm
+     JOIN messages m ON m.id = vm.message_id
+     JOIN conversation_participants cp
+       ON cp.conversation_id = vm.conversation_id AND cp.user_id = $2
+     WHERE vm.id = $1`,
+    [voiceId, userId]
+  );
+
+  const row = result.rows[0];
+  if (
+    !row ||
+    row.deleted_at ||
+    row.is_hidden ||
+    (row.history_cleared_at && row.message_created_at <= row.history_cleared_at)
+  ) {
+    throw new AppError("Voice message not found", 404, "VOICE_NOT_FOUND");
+  }
+
+  return {
+    id: row.id,
+    mimeType: row.mime_type,
+    byteSize: Number(row.byte_size),
+    durationMs: Number(row.duration_ms),
+    audioData: Buffer.isBuffer(row.audio_data)
+      ? row.audio_data
+      : Buffer.from(row.audio_data),
+  };
 }

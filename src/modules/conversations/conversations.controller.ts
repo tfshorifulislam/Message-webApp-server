@@ -14,6 +14,7 @@ import {
   listUserConversations,
   rejectMessageRequest,
   removeGroupParticipant,
+  setConversationMuted,
   setConversationPinned,
   updateGroupConversation,
   updateGroupParticipantRole,
@@ -185,6 +186,17 @@ export const pinConversationHandler = asyncHandler(async (req: Request, res: Res
   res.status(200).json({
     success: true,
     message: req.body.pinned ? "Conversation pinned" : "Conversation unpinned",
+  });
+});
+
+export const muteConversationHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  const conversationId = String(req.params.conversationId);
+  await setConversationMuted(conversationId, authUser.id, req.body.muted);
+
+  res.status(200).json({
+    success: true,
+    message: req.body.muted ? "Conversation muted" : "Conversation unmuted",
   });
 });
 

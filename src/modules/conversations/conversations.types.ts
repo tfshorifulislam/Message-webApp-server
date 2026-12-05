@@ -35,6 +35,7 @@ export interface ConversationSummary {
   unreadCount: number;
   online: boolean;
   pinned: boolean;
+  muted: boolean;
   participant: {
     id: string;
     name: string;

@@ -8,6 +8,16 @@ export const messageIdParamSchema = z.object({
   messageId: z.string().uuid("Invalid message ID"),
 });
 
+export const voiceIdParamSchema = z.object({
+  voiceId: z.string().uuid("Invalid voice message ID"),
+});
+
+export const uploadVoiceQuerySchema = z.object({
+  durationMs: z.coerce.number().int().min(0).max(600_000).optional().default(0),
+  waveform: z.string().max(1000).optional(),
+  replyToId: z.string().uuid("Invalid reply message ID").optional(),
+});
+
 export const listMessagesQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: z.coerce.number().int().min(1).max(100).optional().default(30),

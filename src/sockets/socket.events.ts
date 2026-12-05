@@ -54,6 +54,7 @@ export const SOCKET_EVENTS = {
   CONVERSATION_READ: "conversation:read",
   CONVERSATION_DELETED: "conversation:deleted",
   CONVERSATION_REQUEST_UPDATED: "conversation:request_updated",
+  CONVERSATION_MUTE_UPDATED: "conversation:mute_updated",
   RELATIONSHIP_UPDATED: "relationship:updated",
   GROUP_JOIN: "group:join",
   GROUP_LEAVE: "group:leave",
