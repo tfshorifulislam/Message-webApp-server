@@ -3,6 +3,7 @@ import { closeDatabasePool, pool } from "../config/database";
 
 export const REQUIRED_TABLES = [
   "users",
+  "user_relationships",
   "conversations",
   "conversation_participants",
   "messages",
@@ -49,6 +50,28 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
     `,
   },
   {
+    table: "user_relationships",
+    sql: `
+      CREATE TABLE IF NOT EXISTS user_relationships (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        pair_key VARCHAR(100) UNIQUE NOT NULL,
+        user_one_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        user_two_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'blocked')),
+        initiator_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        blocked_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        pending_message_count INTEGER NOT NULL DEFAULT 0,
+        pending_char_count INTEGER NOT NULL DEFAULT 0,
+        accepted_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_relationships_status ON user_relationships (status);
+      CREATE INDEX IF NOT EXISTS idx_user_relationships_user_one ON user_relationships (user_one_id);
+      CREATE INDEX IF NOT EXISTS idx_user_relationships_user_two ON user_relationships (user_two_id);
+    `,
+  },
+  {
     table: "conversations",
     sql: `
       CREATE TABLE IF NOT EXISTS conversations (
@@ -58,16 +81,20 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         description TEXT NOT NULL DEFAULT '',
         avatar_url TEXT,
         created_by UUID REFERENCES users(id) ON DELETE SET NULL,
-        direct_key VARCHAR(100) UNIQUE,
+        direct_key VARCHAR(100),
+        relationship_id UUID REFERENCES user_relationships(id) ON DELETE SET NULL,
         request_status VARCHAR(20) NOT NULL DEFAULT 'accepted',
         request_initiator_id UUID REFERENCES users(id) ON DELETE SET NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE conversations
+        DROP CONSTRAINT IF EXISTS conversations_direct_key_key;
+      ALTER TABLE conversations
         ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '',
         ADD COLUMN IF NOT EXISTS avatar_url TEXT,
         ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        ADD COLUMN IF NOT EXISTS relationship_id UUID REFERENCES user_relationships(id) ON DELETE SET NULL,
         ADD COLUMN IF NOT EXISTS request_status VARCHAR(20) NOT NULL DEFAULT 'accepted',
         ADD COLUMN IF NOT EXISTS request_initiator_id UUID REFERENCES users(id) ON DELETE SET NULL;
       DO $$
@@ -85,6 +112,8 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         END IF;
       END $$;
       CREATE INDEX IF NOT EXISTS idx_conversations_type ON conversations (type);
+      CREATE INDEX IF NOT EXISTS idx_conversations_direct_key ON conversations (direct_key);
+      CREATE INDEX IF NOT EXISTS idx_conversations_relationship_id ON conversations (relationship_id);
       CREATE INDEX IF NOT EXISTS idx_conversations_request_status ON conversations (request_status);
     `,
   },
@@ -98,13 +127,15 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         role VARCHAR(20) NOT NULL DEFAULT 'member',
         is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
         is_hidden BOOLEAN NOT NULL DEFAULT FALSE,
+        history_cleared_at TIMESTAMPTZ,
         joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         last_read_at TIMESTAMPTZ,
         UNIQUE (conversation_id, user_id)
       );
       ALTER TABLE conversation_participants
         ADD COLUMN IF NOT EXISTS role VARCHAR(20) NOT NULL DEFAULT 'member',
-        ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN NOT NULL DEFAULT FALSE;
+        ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS history_cleared_at TIMESTAMPTZ;
       DO $$
       BEGIN
         IF NOT EXISTS (

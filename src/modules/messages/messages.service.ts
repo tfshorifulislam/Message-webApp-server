@@ -4,7 +4,10 @@ import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import { assertConversationParticipant } from "../conversations/conversations.service";
-import type { MessageRequestStatus } from "../conversations/conversations.types";
+import type {
+  MessageRequestStatus,
+  RelationshipStatus,
+} from "../conversations/conversations.types";
 import {
   MessageContentType,
   MessageResponse,
@@ -31,10 +34,11 @@ async function assertMessageRequestAllowed(
   const convRes = await client.query<{
     id: string;
     type: "private" | "group";
+    relationship_id: string | null;
     request_status: MessageRequestStatus;
     request_initiator_id: string | null;
   }>(
-    `SELECT id, type, request_status, request_initiator_id
+    `SELECT id, type, relationship_id, request_status, request_initiator_id
      FROM conversations
      WHERE id = $1
      FOR UPDATE`,
@@ -46,19 +50,55 @@ async function assertMessageRequestAllowed(
     throw new AppError("Conversation not found", 404, "CONVERSATION_NOT_FOUND");
   }
 
-  if (conv.type !== "private" || conv.request_status === "accepted") {
+  if (conv.type !== "private") {
     return;
   }
 
-  if (conv.request_status === "rejected") {
+  let relationshipId = conv.relationship_id;
+  let status: RelationshipStatus =
+    conv.request_status === "rejected" ? "blocked" : conv.request_status;
+  let initiatorId = conv.request_initiator_id;
+  let relMessageCount: number | null = null;
+  let relCharCount: number | null = null;
+
+  if (relationshipId) {
+    const relRes = await client.query<{
+      id: string;
+      status: RelationshipStatus;
+      initiator_id: string;
+      pending_message_count: number;
+      pending_char_count: number;
+    }>(
+      `SELECT id, status, initiator_id, pending_message_count, pending_char_count
+       FROM user_relationships
+       WHERE id = $1
+       FOR UPDATE`,
+      [relationshipId]
+    );
+    const rel = relRes.rows[0];
+    if (rel) {
+      status = rel.status;
+      initiatorId = rel.initiator_id;
+      relMessageCount = Number(rel.pending_message_count || 0);
+      relCharCount = Number(rel.pending_char_count || 0);
+    } else {
+      relationshipId = null;
+    }
+  }
+
+  if (status === "accepted") {
+    return;
+  }
+
+  if (status === "blocked") {
     throw new AppError(
       "This message request was declined",
       403,
-      "MESSAGE_REQUEST_REJECTED"
+      "RELATIONSHIP_BLOCKED"
     );
   }
 
-  if (conv.request_initiator_id && conv.request_initiator_id !== input.userId) {
+  if (initiatorId && initiatorId !== input.userId) {
     throw new AppError(
       "Accept this message request before replying",
       403,
@@ -66,20 +106,24 @@ async function assertMessageRequestAllowed(
     );
   }
 
-  const statsRes = await client.query<{
-    message_count: number;
-    total_chars: number;
-  }>(
-    `SELECT
-       COUNT(*)::int AS message_count,
-       COALESCE(SUM(CHAR_LENGTH(content)), 0)::int AS total_chars
-     FROM messages
-     WHERE conversation_id = $1 AND sender_id = $2`,
-    [input.conversationId, input.userId]
-  );
+  let messageCount = relMessageCount ?? 0;
+  let totalChars = relCharCount ?? 0;
 
-  const messageCount = Number(statsRes.rows[0]?.message_count || 0);
-  const totalChars = Number(statsRes.rows[0]?.total_chars || 0);
+  if (relMessageCount === null || relCharCount === null) {
+    const statsRes = await client.query<{
+      message_count: number;
+      total_chars: number;
+    }>(
+      `SELECT
+         COUNT(*)::int AS message_count,
+         COALESCE(SUM(CHAR_LENGTH(content)), 0)::int AS total_chars
+       FROM messages
+       WHERE conversation_id = $1 AND sender_id = $2`,
+      [input.conversationId, input.userId]
+    );
+    messageCount = Number(statsRes.rows[0]?.message_count || 0);
+    totalChars = Number(statsRes.rows[0]?.total_chars || 0);
+  }
 
   if (
     input.additionalMessages > 0 &&
@@ -100,6 +144,17 @@ async function assertMessageRequestAllowed(
       `Message request limit reached: combined messages cannot exceed ${MESSAGE_REQUEST_MAX_CHARS} characters before acceptance`,
       403,
       "MESSAGE_REQUEST_CHAR_LIMIT_REACHED"
+    );
+  }
+
+  if (relationshipId && (input.additionalMessages !== 0 || input.charDelta !== 0)) {
+    await client.query(
+      `UPDATE user_relationships
+       SET pending_message_count = GREATEST(0, pending_message_count + $1),
+           pending_char_count = GREATEST(0, pending_char_count + $2),
+           updated_at = NOW()
+       WHERE id = $3`,
+      [input.additionalMessages, input.charDelta, relationshipId]
     );
   }
 }
@@ -141,8 +196,14 @@ export async function getConversationMessages(
   await assertConversationParticipant(conversationId, currentUserId);
 
   const countResult = await query<{ total: string }>(
-    "SELECT COUNT(*) AS total FROM messages WHERE conversation_id = $1",
-    [conversationId]
+    `SELECT COUNT(*) AS total
+     FROM messages m
+     JOIN conversation_participants cp_self
+       ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
+     WHERE m.conversation_id = $1
+       AND cp_self.is_hidden = FALSE
+       AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)`,
+    [conversationId, currentUserId]
   );
 
   const total = Number(countResult.rows[0]?.total || 0);
@@ -180,7 +241,11 @@ export async function getConversationMessages(
            )
          END AS aggregated_status
        FROM messages m
+       JOIN conversation_participants cp_self
+         ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
        WHERE m.conversation_id = $1
+         AND cp_self.is_hidden = FALSE
+         AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
        ORDER BY m.created_at DESC
        LIMIT $3 OFFSET $4
      ) sub
@@ -212,7 +277,7 @@ export async function sendMessage(
 
   const trimmedContent = input.content.trim();
 
-  const message = await withTransaction(async (client) => {
+  const { message, unhiddenRecipientIds } = await withTransaction(async (client) => {
     await assertMessageRequestAllowed(client, {
       conversationId,
       userId: senderId,
@@ -249,6 +314,14 @@ export async function sendMessage(
 
     const createdMessage = inserted.rows[0];
 
+    const unhiddenRes = await client.query<{ user_id: string }>(
+      `UPDATE conversation_participants
+       SET is_hidden = FALSE
+       WHERE conversation_id = $1 AND user_id != $2 AND is_hidden = TRUE
+       RETURNING user_id`,
+      [conversationId, senderId]
+    );
+
     const participants = await client.query<{ user_id: string }>(
       "SELECT user_id FROM conversation_participants WHERE conversation_id = $1 AND user_id != $2",
       [conversationId, senderId]
@@ -279,11 +352,17 @@ export async function sendMessage(
     );
 
     createdMessage.aggregated_status = overallStatus;
-    return mapMessageRow(createdMessage);
+    return {
+      message: mapMessageRow(createdMessage),
+      unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
+    };
   });
 
   const io = getSocketIO();
   if (io) {
+    for (const uid of unhiddenRecipientIds) {
+      io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
+    }
     io.to(`conversation:${conversationId}`).emit("message:new", message);
   }
 

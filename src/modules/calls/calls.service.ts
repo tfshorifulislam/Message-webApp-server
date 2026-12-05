@@ -402,8 +402,14 @@ export async function getConversationCalls(
   await assertConversationParticipant(conversationId, currentUserId);
 
   const countResult = await query<{ total: string }>(
-    "SELECT COUNT(*) AS total FROM calls WHERE conversation_id = $1",
-    [conversationId]
+    `SELECT COUNT(*) AS total
+     FROM calls c
+     JOIN conversation_participants cp_self
+       ON cp_self.conversation_id = c.conversation_id AND cp_self.user_id = $2
+     WHERE c.conversation_id = $1
+       AND cp_self.is_hidden = FALSE
+       AND (cp_self.history_cleared_at IS NULL OR c.created_at > cp_self.history_cleared_at)`,
+    [conversationId, currentUserId]
   );
 
   const total = Number(countResult.rows[0]?.total || 0);
@@ -419,12 +425,16 @@ export async function getConversationCalls(
        ur.username AS receiver_username,
        ur.avatar_url AS receiver_avatar_url
      FROM calls c
+     JOIN conversation_participants cp_self
+       ON cp_self.conversation_id = c.conversation_id AND cp_self.user_id = $2
      JOIN users uc ON uc.id = c.caller_id
      LEFT JOIN users ur ON ur.id = c.receiver_id
      WHERE c.conversation_id = $1
+       AND cp_self.is_hidden = FALSE
+       AND (cp_self.history_cleared_at IS NULL OR c.created_at > cp_self.history_cleared_at)
      ORDER BY c.created_at DESC
-     LIMIT $2 OFFSET $3`,
-    [conversationId, limit, offset]
+     LIMIT $3 OFFSET $4`,
+    [conversationId, currentUserId, limit, offset]
   );
 
   return {

@@ -17,6 +17,22 @@ CREATE TABLE IF NOT EXISTS users (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- User relationships table (persistent state separate from conversations)
+CREATE TABLE IF NOT EXISTS user_relationships (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  pair_key VARCHAR(100) UNIQUE NOT NULL,
+  user_one_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  user_two_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'blocked')),
+  initiator_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  blocked_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  pending_message_count INTEGER NOT NULL DEFAULT 0,
+  pending_char_count INTEGER NOT NULL DEFAULT 0,
+  accepted_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Conversations table (supports private 1-to-1 and extensible group chats)
 CREATE TABLE IF NOT EXISTS conversations (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -25,7 +41,8 @@ CREATE TABLE IF NOT EXISTS conversations (
   description TEXT NOT NULL DEFAULT '',
   avatar_url TEXT,
   created_by UUID REFERENCES users(id) ON DELETE SET NULL,
-  direct_key VARCHAR(100) UNIQUE,
+  direct_key VARCHAR(100),
+  relationship_id UUID REFERENCES user_relationships(id) ON DELETE SET NULL,
   request_status VARCHAR(20) NOT NULL DEFAULT 'accepted' CHECK (request_status IN ('pending', 'accepted', 'rejected')),
   request_initiator_id UUID REFERENCES users(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -40,6 +57,7 @@ CREATE TABLE IF NOT EXISTS conversation_participants (
   role VARCHAR(20) NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
   is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
   is_hidden BOOLEAN NOT NULL DEFAULT FALSE,
+  history_cleared_at TIMESTAMPTZ,
   joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_read_at TIMESTAMPTZ,
   UNIQUE (conversation_id, user_id)
@@ -71,7 +89,12 @@ CREATE TABLE IF NOT EXISTS message_statuses (
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
 CREATE INDEX IF NOT EXISTS idx_users_name_lower ON users (LOWER(name));
+CREATE INDEX IF NOT EXISTS idx_user_relationships_status ON user_relationships (status);
+CREATE INDEX IF NOT EXISTS idx_user_relationships_user_one ON user_relationships (user_one_id);
+CREATE INDEX IF NOT EXISTS idx_user_relationships_user_two ON user_relationships (user_two_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_type ON conversations (type);
+CREATE INDEX IF NOT EXISTS idx_conversations_direct_key ON conversations (direct_key);
+CREATE INDEX IF NOT EXISTS idx_conversations_relationship_id ON conversations (relationship_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_request_status ON conversations (request_status);
 CREATE INDEX IF NOT EXISTS idx_conversation_participants_user_id ON conversation_participants (user_id);
 CREATE INDEX IF NOT EXISTS idx_conversation_participants_conversation_id ON conversation_participants (conversation_id);

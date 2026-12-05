@@ -207,6 +207,6 @@ describe("Message Requests Integration Tests", () => {
       .set("x-csrf-token", userA.csrf)
       .send({ content: "Still there?" });
     expect(blockedAfterReject.status).toBe(403);
-    expect(blockedAfterReject.body.error.code).toBe("MESSAGE_REQUEST_REJECTED");
+    expect(blockedAfterReject.body.error.code).toBe("RELATIONSHIP_BLOCKED");
   });
 });

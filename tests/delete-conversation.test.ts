@@ -25,7 +25,7 @@ function extractCookies(
   return result;
 }
 
-describe("Delete Conversation (permanent database cleanup)", () => {
+describe("Delete Conversation (per-user history cleanup & persistent relationship)", () => {
   const testRunId = Date.now().toString();
   const createdUserIds: string[] = [];
 
@@ -110,141 +110,77 @@ describe("Delete Conversation (permanent database cleanup)", () => {
     expect(res.status).toBe(403);
   });
 
-  it("permanently deletes conversation, messages, message_statuses, calls, and call_participants without affecting unrelated chats", async () => {
-    const targetConv = await request(app)
+  it("deleting a conversation clears only the deleting user's history, keeps relationship & other user's messages, and creates a new accepted conversation when chatting again", async () => {
+    const conv = await request(app)
       .post("/api/conversations")
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
       .send({ participantId: userC.id });
-    const targetId = targetConv.body.data.id as string;
+    const oldConvId = conv.body.data.id as string;
 
-    const unrelatedConv = await request(app)
-      .post("/api/conversations")
-      .set("Cookie", userB.cookieHeader)
-      .set("x-csrf-token", userB.csrf)
-      .send({ participantId: userC.id });
-    const unrelatedId = unrelatedConv.body.data.id as string;
-
-    // Seed messages + statuses + calls + call_participants in both conversations
-    const targetMsgRes = await request(app)
-      .post(`/api/conversations/${targetId}/messages`)
+    await request(app)
+      .post(`/api/conversations/${oldConvId}/messages`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
-      .send({ content: "to be permanently deleted" });
-    const targetMsgId = targetMsgRes.body.data.id as string;
+      .send({ content: "hello" });
 
-    const unrelatedMsgRes = await request(app)
-      .post(`/api/conversations/${unrelatedId}/messages`)
-      .set("Cookie", userB.cookieHeader)
-      .set("x-csrf-token", userB.csrf)
-      .send({ content: "keep intact" });
-    const unrelatedMsgId = unrelatedMsgRes.body.data.id as string;
+    // User C accepts the relationship
+    const acceptRes = await request(app)
+      .post(`/api/conversations/${oldConvId}/request/accept`)
+      .set("Cookie", userC.cookieHeader)
+      .set("x-csrf-token", userC.csrf);
+    expect(acceptRes.status).toBe(200);
+    expect(acceptRes.body.data.relationshipStatus).toBe("accepted");
 
-    const targetCallRes = await pool.query<{ id: string }>(
-      `INSERT INTO calls (conversation_id, caller_id, receiver_id, call_type, status, duration_seconds, ended_at)
-       VALUES ($1, $2, $3, 'audio', 'completed', 45, NOW())
-       RETURNING id`,
-      [targetId, userA.id, userC.id]
-    );
-    const targetCallId = targetCallRes.rows[0].id;
-    await pool.query(
-      `INSERT INTO call_participants (call_id, user_id) VALUES ($1, $2), ($1, $3)`,
-      [targetCallId, userA.id, userC.id]
-    );
-
-    const unrelatedCallRes = await pool.query<{ id: string }>(
-      `INSERT INTO calls (conversation_id, caller_id, receiver_id, call_type, status, duration_seconds, ended_at)
-       VALUES ($1, $2, $3, 'video', 'completed', 30, NOW())
-       RETURNING id`,
-      [unrelatedId, userB.id, userC.id]
-    );
-    const unrelatedCallId = unrelatedCallRes.rows[0].id;
-    await pool.query(
-      `INSERT INTO call_participants (call_id, user_id) VALUES ($1, $2), ($1, $3)`,
-      [unrelatedCallId, userB.id, userC.id]
-    );
-
-    // Permanently delete target conversation
+    // User A deletes their conversation
     const del = await request(app)
-      .delete(`/api/conversations/${targetId}/for-me`)
+      .delete(`/api/conversations/${oldConvId}/for-me`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf);
     expect(del.status).toBe(200);
-    expect(del.body.success).toBe(true);
 
-    // Removed from both participants' lists
-    expect(await listConversationIds(userA)).not.toContain(targetId);
-    expect(await listConversationIds(userC)).not.toContain(targetId);
+    // Removed from A's list, A's history cleared, C's conversation & messages untouched
+    expect(await listConversationIds(userA)).not.toContain(oldConvId);
+    expect(await listConversationIds(userC)).toContain(oldConvId);
 
-    // All DB records for target conversation are permanently gone
-    expect(
-      (await pool.query("SELECT id FROM conversations WHERE id = $1", [targetId]))
-        .rowCount
-    ).toBe(0);
-    expect(
-      (
-        await pool.query(
-          "SELECT id FROM conversation_participants WHERE conversation_id = $1",
-          [targetId]
-        )
-      ).rowCount
-    ).toBe(0);
-    expect(
-      (
-        await pool.query("SELECT id FROM messages WHERE conversation_id = $1", [
-          targetId,
-        ])
-      ).rowCount
-    ).toBe(0);
-    expect(
-      (
-        await pool.query(
-          "SELECT id FROM message_statuses WHERE message_id = $1",
-          [targetMsgId]
-        )
-      ).rowCount
-    ).toBe(0);
-    expect(
-      (
-        await pool.query("SELECT id FROM calls WHERE conversation_id = $1", [
-          targetId,
-        ])
-      ).rowCount
-    ).toBe(0);
-    expect(
-      (
-        await pool.query(
-          "SELECT id FROM call_participants WHERE call_id = $1",
-          [targetCallId]
-        )
-      ).rowCount
-    ).toBe(0);
+    const msgsC = await request(app)
+      .get(`/api/conversations/${oldConvId}/messages`)
+      .set("Cookie", userC.cookieHeader);
+    expect(msgsC.status).toBe(200);
+    expect(msgsC.body.data.length).toBe(1);
 
-    // Unrelated conversation and all its messages/statuses/calls remain untouched
-    expect(await listConversationIds(userB)).toContain(unrelatedId);
-    expect(await listConversationIds(userC)).toContain(unrelatedId);
-    expect(
-      (
-        await pool.query("SELECT id FROM messages WHERE id = $1", [
-          unrelatedMsgId,
-        ])
-      ).rowCount
-    ).toBe(1);
-    expect(
-      (
-        await pool.query("SELECT id FROM calls WHERE id = $1", [
-          unrelatedCallId,
-        ])
-      ).rowCount
-    ).toBe(1);
-    expect(
-      (
-        await pool.query(
-          "SELECT id FROM call_participants WHERE call_id = $1",
-          [unrelatedCallId]
-        )
-      ).rowCount
-    ).toBe(2);
+    // Relationship remains accepted in DB
+    const pairKey = [userA.id, userC.id].sort().join(":");
+    const relRes = await pool.query<{ status: string }>(
+      "SELECT status FROM user_relationships WHERE pair_key = $1",
+      [pairKey]
+    );
+    expect(relRes.rows[0]?.status).toBe("accepted");
+
+    // Accepted pair starts chatting again -> creates a NEW conversation without a message request
+    const restart = await request(app)
+      .post("/api/conversations")
+      .set("Cookie", userA.cookieHeader)
+      .set("x-csrf-token", userA.csrf)
+      .send({ participantId: userC.id });
+    expect(restart.status).toBe(201);
+    expect(restart.body.created).toBe(true);
+    expect(restart.body.data.id).not.toBe(oldConvId);
+    expect(restart.body.data.relationshipStatus).toBe("accepted");
+    expect(restart.body.data.requestStatus).toBe("accepted");
+
+    // New conversation starts fresh with 0 messages for A and unrestricted sending
+    const msgsNewA = await request(app)
+      .get(`/api/conversations/${restart.body.data.id}/messages`)
+      .set("Cookie", userA.cookieHeader);
+    expect(msgsNewA.body.data.length).toBe(0);
+
+    const longMsg = await request(app)
+      .post(`/api/conversations/${restart.body.data.id}/messages`)
+      .set("Cookie", userA.cookieHeader)
+      .set("x-csrf-token", userA.csrf)
+      .send({ content: "x".repeat(120) });
+    expect(longMsg.status).toBe(201);
   });
 
   it("existing group deletion (admin delete group) cleans up all records", async () => {

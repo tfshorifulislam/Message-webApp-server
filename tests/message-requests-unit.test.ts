@@ -1,8 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+type MockRelationship = {
+  id: string;
+  pair_key: string;
+  status: "pending" | "accepted" | "blocked";
+  initiator_id: string;
+  blocked_by: string | null;
+  pending_message_count: number;
+  pending_char_count: number;
+};
+
 type MockConversation = {
   id: string;
   type: "private" | "group";
+  relationship_id: string | null;
   request_status: "pending" | "accepted" | "rejected";
   request_initiator_id: string | null;
 };
@@ -14,126 +25,168 @@ type MockMessage = {
   content: string;
 };
 
+const relationships = new Map<string, MockRelationship>();
 const conversations = new Map<string, MockConversation>();
-const participants = new Map<string, Array<{ user_id: string; role: "admin" | "member"; is_hidden: boolean }>>();
+const participants = new Map<
+  string,
+  Array<{ user_id: string; role: "admin" | "member"; is_hidden: boolean }>
+>();
 const messages: MockMessage[] = [];
 const emittedEvents: Array<{ room: string; event: string; payload: unknown }> = [];
 
 vi.mock("../src/config/database", () => ({
   query: vi.fn(async (sql: string, params: unknown[] = []) => {
-    if (sql.includes("FROM conversation_participants cp") && sql.includes("JOIN conversations c")) {
+    if (
+      sql.includes("FROM conversation_participants cp") &&
+      sql.includes("JOIN conversations c")
+    ) {
       const [convId, userId] = params as [string, string];
       const conv = conversations.get(convId);
-      const member = (participants.get(convId) ?? []).find((p) => p.user_id === userId);
+      const member = (participants.get(convId) ?? []).find(
+        (p) => p.user_id === userId
+      );
       return { rows: conv && member ? [{ role: member.role, type: conv.type }] : [] };
     }
-    if (sql.includes("SELECT id, conversation_id, sender_id, content, deleted_at FROM messages")) {
+    if (
+      sql.includes("SELECT id, conversation_id, sender_id, content, deleted_at FROM messages")
+    ) {
       const msg = messages.find((m) => m.id === params[0]);
       return { rows: msg ? [{ ...msg, deleted_at: null }] : [] };
     }
-    if (sql.includes("SELECT user_id FROM conversation_participants WHERE conversation_id = $1")) {
+    if (
+      sql.includes("SELECT user_id FROM conversation_participants WHERE conversation_id = $1")
+    ) {
       const members = participants.get(String(params[0])) ?? [];
       return { rows: members.map((m) => ({ user_id: m.user_id })) };
     }
     return { rows: [], rowCount: 0 };
   }),
-  withTransaction: vi.fn(async (cb: (client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: unknown[]; rowCount?: number }> }) => Promise<unknown>) => {
-    const client = {
-      query: async (sql: string, params: unknown[] = []) => {
-        if (sql.includes("FROM conversations") && sql.includes("FOR UPDATE")) {
-          const conv = conversations.get(String(params[0]));
-          return { rows: conv ? [conv] : [] };
-        }
-        if (sql.includes("COUNT(*)::int AS message_count") && sql.includes("FROM messages")) {
-          const [convId, senderId] = params as [string, string];
-          const matching = messages.filter(
-            (m) => m.conversation_id === convId && m.sender_id === senderId
-          );
-          const total_chars = matching.reduce(
-            (sum, m) => sum + [...m.content].length,
-            0
-          );
-          return { rows: [{ message_count: matching.length, total_chars }] };
-        }
-        if (sql.startsWith("INSERT INTO messages")) {
-          const [convId, senderId, replyToId, content, messageType] = params as [
-            string,
-            string,
-            string | null,
-            string,
-            "text",
-          ];
-          const id = `msg-${messages.length + 1}`;
-          messages.push({ id, conversation_id: convId, sender_id: senderId, content });
-          const now = new Date();
-          return {
-            rows: [
-              {
-                id,
-                conversation_id: convId,
-                sender_id: senderId,
-                reply_to_id: replyToId,
-                content,
-                message_type: messageType,
-                created_at: now,
-                updated_at: now,
-                deleted_at: null,
-                aggregated_status: "sent",
-              },
-            ],
-          };
-        }
-        if (sql.startsWith("UPDATE messages") && sql.includes("SET content = $1")) {
-          const [content, msgId] = params as [string, string];
-          const target = messages.find((m) => m.id === msgId)!;
-          target.content = content;
-          const now = new Date();
-          return {
-            rows: [
-              {
-                id: target.id,
-                conversation_id: target.conversation_id,
-                sender_id: target.sender_id,
-                reply_to_id: null,
-                content: target.content,
-                message_type: "text",
-                created_at: now,
-                updated_at: now,
-                deleted_at: null,
-                aggregated_status: "sent",
-              },
-            ],
-          };
-        }
-        if (sql.includes("SELECT user_id FROM conversation_participants WHERE conversation_id = $1 AND user_id != $2")) {
-          const [convId, senderId] = params as [string, string];
-          return {
-            rows: (participants.get(convId) ?? [])
-              .filter((p) => p.user_id !== senderId)
-              .map((p) => ({ user_id: p.user_id })),
-          };
-        }
-        if (sql.includes("SELECT user_id FROM conversation_participants WHERE conversation_id = $1")) {
-          return {
-            rows: (participants.get(String(params[0])) ?? []).map((p) => ({
-              user_id: p.user_id,
-            })),
-          };
-        }
-        if (sql.startsWith("UPDATE conversations") && sql.includes("SET request_status = $1")) {
-          const [status, convId] = params as ["accepted" | "rejected", string];
-          const conv = conversations.get(convId);
-          if (conv) conv.request_status = status;
-          return { rows: [] };
-        }
-        if (sql.startsWith("UPDATE conversation_participants")) {
-          return { rows: [] };
-        }
-        return { rows: [], rowCount: 1 };
-      },
-    };
-    return cb(client);
-  }),
+  withTransaction: vi.fn(
+    async (
+      cb: (client: {
+        query: (
+          sql: string,
+          params?: unknown[]
+        ) => Promise<{ rows: unknown[]; rowCount?: number }>;
+      }) => Promise<unknown>
+    ) => {
+      const client = {
+        query: async (sql: string, params: unknown[] = []) => {
+          const normalized = sql.replace(/\s+/g, " ").trim();
+          if (normalized.includes("FROM conversations") && normalized.includes("FOR UPDATE")) {
+            const conv = conversations.get(String(params[0]));
+            return { rows: conv ? [conv] : [] };
+          }
+          if (normalized.includes("FROM user_relationships") && normalized.includes("FOR UPDATE")) {
+            const rel = relationships.get(String(params[0]));
+            return { rows: rel ? [rel] : [] };
+          }
+          if (normalized.startsWith("UPDATE user_relationships SET pending_message_count")) {
+            const [addMsgs, addChars, relId] = params as [number, number, string];
+            const rel = relationships.get(relId);
+            if (rel) {
+              rel.pending_message_count = Math.max(0, rel.pending_message_count + addMsgs);
+              rel.pending_char_count = Math.max(0, rel.pending_char_count + addChars);
+            }
+            return { rows: [] };
+          }
+          if (normalized.startsWith("UPDATE user_relationships SET status = 'accepted'")) {
+            const rel = relationships.get(String(params[0]));
+            if (rel) {
+              rel.status = "accepted";
+              rel.blocked_by = null;
+            }
+            return { rows: [] };
+          }
+          if (normalized.startsWith("UPDATE user_relationships SET status = 'blocked'")) {
+            const [blockedBy, relId] = params as [string, string];
+            const rel = relationships.get(relId);
+            if (rel) {
+              rel.status = "blocked";
+              rel.blocked_by = blockedBy;
+            }
+            return { rows: [] };
+          }
+          if (normalized.startsWith("INSERT INTO messages")) {
+            const [convId, senderId, replyToId, content, messageType] = params as [
+              string,
+              string,
+              string | null,
+              string,
+              "text",
+            ];
+            const id = `msg-${messages.length + 1}`;
+            messages.push({ id, conversation_id: convId, sender_id: senderId, content });
+            const now = new Date();
+            return {
+              rows: [
+                {
+                  id,
+                  conversation_id: convId,
+                  sender_id: senderId,
+                  reply_to_id: replyToId,
+                  content,
+                  message_type: messageType,
+                  created_at: now,
+                  updated_at: now,
+                  deleted_at: null,
+                  aggregated_status: "sent",
+                },
+              ],
+            };
+          }
+          if (normalized.startsWith("UPDATE messages") && normalized.includes("SET content = $1")) {
+            const [content, msgId] = params as [string, string];
+            const target = messages.find((m) => m.id === msgId)!;
+            target.content = content;
+            const now = new Date();
+            return {
+              rows: [
+                {
+                  id: target.id,
+                  conversation_id: target.conversation_id,
+                  sender_id: target.sender_id,
+                  reply_to_id: null,
+                  content: target.content,
+                  message_type: "text",
+                  created_at: now,
+                  updated_at: now,
+                  deleted_at: null,
+                  aggregated_status: "sent",
+                },
+              ],
+            };
+          }
+          if (normalized.startsWith("UPDATE conversation_participants SET is_hidden = FALSE")) {
+            return { rows: [] };
+          }
+          if (normalized.includes("WHERE conversation_id = $1 AND user_id != $2")) {
+            const [convId, senderId] = params as [string, string];
+            return {
+              rows: (participants.get(convId) ?? [])
+                .filter((p) => p.user_id !== senderId)
+                .map((p) => ({ user_id: p.user_id })),
+            };
+          }
+          if (normalized.includes("SELECT user_id FROM conversation_participants WHERE conversation_id = $1")) {
+            return {
+              rows: (participants.get(String(params[0])) ?? []).map((p) => ({
+                user_id: p.user_id,
+              })),
+            };
+          }
+          if (normalized.startsWith("UPDATE conversations") && normalized.includes("SET request_status = $1")) {
+            const [status, convId] = params as ["accepted" | "rejected", string];
+            const conv = conversations.get(convId);
+            if (conv) conv.request_status = status;
+            return { rows: [] };
+          }
+          return { rows: [], rowCount: 1 };
+        },
+      };
+      return cb(client);
+    }
+  ),
 }));
 
 vi.mock("../src/sockets/io", () => ({
@@ -157,16 +210,27 @@ vi.mock("../src/sockets/presence", () => ({
 import { editMessage, sendMessage } from "../src/modules/messages/messages.service";
 import { rejectMessageRequest } from "../src/modules/conversations/conversations.service";
 
-describe("Message Request limits & transitions (unit)", () => {
+describe("Persistent Relationship & Message Request Limits (unit)", () => {
   beforeEach(() => {
+    relationships.clear();
     conversations.clear();
     participants.clear();
     messages.length = 0;
     emittedEvents.length = 0;
 
+    relationships.set("rel-1", {
+      id: "rel-1",
+      pair_key: "user-a:user-b",
+      status: "pending",
+      initiator_id: "user-a",
+      blocked_by: null,
+      pending_message_count: 0,
+      pending_char_count: 0,
+    });
     conversations.set("conv-req", {
       id: "conv-req",
       type: "private",
+      relationship_id: "rel-1",
       request_status: "pending",
       request_initiator_id: "user-a",
     });
@@ -176,10 +240,12 @@ describe("Message Request limits & transitions (unit)", () => {
     ]);
   });
 
-  it("enforces max 3 messages before acceptance", async () => {
+  it("enforces max 3 messages for pending relationship", async () => {
     await sendMessage("conv-req", "user-a", { content: "Hi" });
     await sendMessage("conv-req", "user-a", { content: "Are" });
     await sendMessage("conv-req", "user-a", { content: "You?" });
+
+    expect(relationships.get("rel-1")!.pending_message_count).toBe(3);
 
     await expect(
       sendMessage("conv-req", "user-a", { content: "4th" })
@@ -189,13 +255,12 @@ describe("Message Request limits & transitions (unit)", () => {
     });
   });
 
-  it("enforces combined 50-character total across messages and edits", async () => {
+  it("enforces combined 50-character total on pending relationship across sends & edits", async () => {
     const first = await sendMessage("conv-req", "user-a", {
       content: "a".repeat(30),
     });
-    await sendMessage("conv-req", "user-a", { content: "b".repeat(15) }); // 45 total
+    await sendMessage("conv-req", "user-a", { content: "b".repeat(15) });
 
-    // 45 + 6 = 51 -> blocked
     await expect(
       sendMessage("conv-req", "user-a", { content: "cccccc" })
     ).rejects.toMatchObject({
@@ -203,7 +268,6 @@ describe("Message Request limits & transitions (unit)", () => {
       code: "MESSAGE_REQUEST_CHAR_LIMIT_REACHED",
     });
 
-    // Editing first message beyond combined 50 chars -> blocked
     await expect(
       editMessage(first.id, "user-a", "a".repeat(40))
     ).rejects.toMatchObject({
@@ -211,13 +275,13 @@ describe("Message Request limits & transitions (unit)", () => {
       code: "MESSAGE_REQUEST_CHAR_LIMIT_REACHED",
     });
 
-    // 45 + 5 = 50 -> allowed
     await expect(
       sendMessage("conv-req", "user-a", { content: "ccccc" })
     ).resolves.toMatchObject({ content: "ccccc" });
+    expect(relationships.get("rel-1")!.pending_char_count).toBe(50);
   });
 
-  it("blocks receiver from replying before accepting, and lifts limits once accepted", async () => {
+  it("blocks receiver before accept and lifts all restrictions once relationship is accepted", async () => {
     await sendMessage("conv-req", "user-a", { content: "Hey there!" });
 
     await expect(
@@ -227,8 +291,7 @@ describe("Message Request limits & transitions (unit)", () => {
       code: "MESSAGE_REQUEST_PENDING_ACCEPTANCE",
     });
 
-    // Once accepted, both users can send arbitrarily long & many messages
-    conversations.get("conv-req")!.request_status = "accepted";
+    relationships.get("rel-1")!.status = "accepted";
 
     await expect(
       sendMessage("conv-req", "user-b", { content: "x".repeat(120) })
@@ -240,7 +303,7 @@ describe("Message Request limits & transitions (unit)", () => {
     expect(messages.length).toBe(6);
   });
 
-  it("blocks initiator from accepting/rejecting own request and blocks sending after reject", async () => {
+  it("transitions relationship to blocked on reject and blocks further messages", async () => {
     await expect(
       rejectMessageRequest("conv-req", "user-a")
     ).rejects.toMatchObject({
@@ -249,13 +312,14 @@ describe("Message Request limits & transitions (unit)", () => {
     });
 
     await rejectMessageRequest("conv-req", "user-b");
-    expect(conversations.get("conv-req")!.request_status).toBe("rejected");
+    expect(relationships.get("rel-1")!.status).toBe("blocked");
+    expect(relationships.get("rel-1")!.blocked_by).toBe("user-b");
 
     await expect(
       sendMessage("conv-req", "user-a", { content: "Please" })
     ).rejects.toMatchObject({
       statusCode: 403,
-      code: "MESSAGE_REQUEST_REJECTED",
+      code: "RELATIONSHIP_BLOCKED",
     });
   });
 });
