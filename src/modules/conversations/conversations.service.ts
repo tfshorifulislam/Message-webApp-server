@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
@@ -8,6 +9,81 @@ import {
   ConversationSummary,
   PaginatedConversations,
 } from "./conversations.types";
+
+type ConversationCleanupHook = (conversationId: string) => void;
+const conversationCleanupHooks = new Set<ConversationCleanupHook>();
+
+export function registerConversationCleanupHook(
+  hook: ConversationCleanupHook
+): void {
+  conversationCleanupHooks.add(hook);
+}
+
+function runConversationCleanupHooks(conversationId: string): void {
+  for (const hook of conversationCleanupHooks) {
+    try {
+      hook(conversationId);
+    } catch {
+      // Ignore in-memory cleanup errors after DB commit
+    }
+  }
+}
+
+async function permanentlyDeleteConversationRecords(
+  client: PoolClient,
+  conversationId: string
+): Promise<string[]> {
+  const participantRes = await client.query<{ user_id: string }>(
+    "SELECT user_id FROM conversation_participants WHERE conversation_id = $1",
+    [conversationId]
+  );
+  const participantIds = participantRes.rows.map((row) => row.user_id);
+
+  await client.query(
+    `DELETE FROM call_participants
+     WHERE call_id IN (
+       SELECT id FROM calls WHERE conversation_id = $1
+     )`,
+    [conversationId]
+  );
+
+  await client.query(
+    "DELETE FROM calls WHERE conversation_id = $1",
+    [conversationId]
+  );
+
+  await client.query(
+    `DELETE FROM message_statuses
+     WHERE message_id IN (
+       SELECT id FROM messages WHERE conversation_id = $1
+     )`,
+    [conversationId]
+  );
+
+  await client.query(
+    `UPDATE messages
+     SET reply_to_id = NULL
+     WHERE conversation_id = $1 AND reply_to_id IS NOT NULL`,
+    [conversationId]
+  );
+
+  await client.query(
+    "DELETE FROM messages WHERE conversation_id = $1",
+    [conversationId]
+  );
+
+  await client.query(
+    "DELETE FROM conversation_participants WHERE conversation_id = $1",
+    [conversationId]
+  );
+
+  await client.query(
+    "DELETE FROM conversations WHERE id = $1",
+    [conversationId]
+  );
+
+  return participantIds;
+}
 
 interface ConversationRow {
   id: string;
@@ -598,12 +674,10 @@ export async function deleteGroupConversation(
 ): Promise<void> {
   await assertGroupAdmin(conversationId, currentUserId);
 
-  const participantIds = await getConversationParticipantIds(conversationId);
-
-  await query(
-    "DELETE FROM conversations WHERE id = $1 AND type = 'group'",
-    [conversationId]
+  const participantIds = await withTransaction((client) =>
+    permanentlyDeleteConversationRecords(client, conversationId)
   );
+  runConversationCleanupHooks(conversationId);
 
   const io = getSocketIO();
   if (io) {
@@ -877,9 +951,7 @@ export async function leaveGroupConversation(
     );
 
     if (remainingRes.rows.length === 0) {
-      await client.query("DELETE FROM conversations WHERE id = $1", [
-        conversationId,
-      ]);
+      await permanentlyDeleteConversationRecords(client, conversationId);
       groupDeleted = true;
     } else if (role === "admin") {
       const hasAdmin = remainingRes.rows.some((r) => r.role === "admin");
@@ -896,6 +968,10 @@ export async function leaveGroupConversation(
 
     return { groupDeleted, promotedUserId };
   });
+
+  if (result.groupDeleted) {
+    runConversationCleanupHooks(conversationId);
+  }
 
   const io = getSocketIO();
   if (io) {
@@ -929,16 +1005,22 @@ export async function deleteConversationForUser(
 ): Promise<void> {
   await assertConversationParticipant(conversationId, userId);
 
-  await query(
-    `UPDATE conversation_participants
-     SET is_hidden = TRUE
-     WHERE conversation_id = $1 AND user_id = $2`,
-    [conversationId, userId]
+  const participantIds = await withTransaction((client) =>
+    permanentlyDeleteConversationRecords(client, conversationId)
   );
+  runConversationCleanupHooks(conversationId);
 
   const io = getSocketIO();
   if (io) {
-    io.in(`user:${userId}`).socketsLeave(`conversation:${conversationId}`);
+    for (const uid of participantIds) {
+      io.to(`user:${uid}`).emit("conversation:deleted", {
+        conversationId,
+        deletedBy: userId,
+      });
+    }
+    io.in(`conversation:${conversationId}`).socketsLeave(
+      `conversation:${conversationId}`
+    );
   }
 }
 

@@ -2,7 +2,10 @@ import config from "../../config";
 import { query } from "../../config/database";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
-import { assertConversationParticipant } from "../conversations/conversations.service";
+import {
+  assertConversationParticipant,
+  registerConversationCleanupHook,
+} from "../conversations/conversations.service";
 import {
   ActiveCallSession,
   CallParticipantProfile,
@@ -117,6 +120,16 @@ export function clearActiveCallSession(callId: string): void {
     activeCallByUser.delete(session.receiverId);
   }
 }
+
+export function clearActiveCallsForConversation(conversationId: string): void {
+  for (const [callId, session] of activeCallsById.entries()) {
+    if (session.conversationId === conversationId) {
+      clearActiveCallSession(callId);
+    }
+  }
+}
+
+registerConversationCleanupHook(clearActiveCallsForConversation);
 
 export async function assertDirectCallAccess(
   conversationId: string,

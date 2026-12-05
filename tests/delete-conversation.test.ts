@@ -5,21 +5,27 @@ import config from "../src/config";
 import { closeDatabasePool, pool } from "../src/config/database";
 import { findOrCreateGoogleUser } from "../src/modules/auth/auth.service";
 
-function extractCookies(setCookieHeader: string[] | string | undefined): Record<string, string> {
+function extractCookies(
+  setCookieHeader: string[] | string | undefined
+): Record<string, string> {
   const result: Record<string, string> = {};
   if (!setCookieHeader) return result;
-  const list = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
+  const list = Array.isArray(setCookieHeader)
+    ? setCookieHeader
+    : [setCookieHeader];
   for (const cookieStr of list) {
     const [pair] = cookieStr.split(";");
     const eqIdx = pair.indexOf("=");
     if (eqIdx > 0) {
-      result[pair.slice(0, eqIdx).trim()] = decodeURIComponent(pair.slice(eqIdx + 1).trim());
+      result[pair.slice(0, eqIdx).trim()] = decodeURIComponent(
+        pair.slice(eqIdx + 1).trim()
+      );
     }
   }
   return result;
 }
 
-describe("Delete Conversation (per-user persistent deletion)", () => {
+describe("Delete Conversation (permanent database cleanup)", () => {
   const testRunId = Date.now().toString();
   const createdUserIds: string[] = [];
 
@@ -57,12 +63,16 @@ describe("Delete Conversation (per-user persistent deletion)", () => {
 
   afterAll(async () => {
     if (createdUserIds.length > 0) {
-      await pool.query("DELETE FROM users WHERE id = ANY($1::uuid[])", [createdUserIds]);
+      await pool.query("DELETE FROM users WHERE id = ANY($1::uuid[])", [
+        createdUserIds,
+      ]);
     }
     await closeDatabasePool();
   });
 
-  async function listConversationIds(user: { cookieHeader: string }): Promise<string[]> {
+  async function listConversationIds(user: {
+    cookieHeader: string;
+  }): Promise<string[]> {
     const res = await request(app)
       .get("/api/conversations?limit=50")
       .set("Cookie", user.cookieHeader);
@@ -100,126 +110,144 @@ describe("Delete Conversation (per-user persistent deletion)", () => {
     expect(res.status).toBe(403);
   });
 
-  it("direct chat: removes only current user's list entry persistently, other participant unaffected", async () => {
-    const conv = await request(app)
+  it("permanently deletes conversation, messages, message_statuses, calls, and call_participants without affecting unrelated chats", async () => {
+    const targetConv = await request(app)
       .post("/api/conversations")
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
       .send({ participantId: userC.id });
-    const conversationId = conv.body.data.id as string;
+    const targetId = targetConv.body.data.id as string;
 
-    // send a message first
-    await request(app)
-      .post(`/api/conversations/${conversationId}/messages`)
+    const unrelatedConv = await request(app)
+      .post("/api/conversations")
+      .set("Cookie", userB.cookieHeader)
+      .set("x-csrf-token", userB.csrf)
+      .send({ participantId: userC.id });
+    const unrelatedId = unrelatedConv.body.data.id as string;
+
+    // Seed messages + statuses + calls + call_participants in both conversations
+    const targetMsgRes = await request(app)
+      .post(`/api/conversations/${targetId}/messages`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
-      .send({ content: "hello" });
+      .send({ content: "to be permanently deleted" });
+    const targetMsgId = targetMsgRes.body.data.id as string;
 
-    expect(await listConversationIds(userA)).toContain(conversationId);
-    expect(await listConversationIds(userC)).toContain(conversationId);
+    const unrelatedMsgRes = await request(app)
+      .post(`/api/conversations/${unrelatedId}/messages`)
+      .set("Cookie", userB.cookieHeader)
+      .set("x-csrf-token", userB.csrf)
+      .send({ content: "keep intact" });
+    const unrelatedMsgId = unrelatedMsgRes.body.data.id as string;
 
+    const targetCallRes = await pool.query<{ id: string }>(
+      `INSERT INTO calls (conversation_id, caller_id, receiver_id, call_type, status, duration_seconds, ended_at)
+       VALUES ($1, $2, $3, 'audio', 'completed', 45, NOW())
+       RETURNING id`,
+      [targetId, userA.id, userC.id]
+    );
+    const targetCallId = targetCallRes.rows[0].id;
+    await pool.query(
+      `INSERT INTO call_participants (call_id, user_id) VALUES ($1, $2), ($1, $3)`,
+      [targetCallId, userA.id, userC.id]
+    );
+
+    const unrelatedCallRes = await pool.query<{ id: string }>(
+      `INSERT INTO calls (conversation_id, caller_id, receiver_id, call_type, status, duration_seconds, ended_at)
+       VALUES ($1, $2, $3, 'video', 'completed', 30, NOW())
+       RETURNING id`,
+      [unrelatedId, userB.id, userC.id]
+    );
+    const unrelatedCallId = unrelatedCallRes.rows[0].id;
+    await pool.query(
+      `INSERT INTO call_participants (call_id, user_id) VALUES ($1, $2), ($1, $3)`,
+      [unrelatedCallId, userB.id, userC.id]
+    );
+
+    // Permanently delete target conversation
     const del = await request(app)
-      .delete(`/api/conversations/${conversationId}/for-me`)
+      .delete(`/api/conversations/${targetId}/for-me`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf);
     expect(del.status).toBe(200);
     expect(del.body.success).toBe(true);
 
-    // persistent: repeated list calls for A exclude it
-    expect(await listConversationIds(userA)).not.toContain(conversationId);
-    expect(await listConversationIds(userA)).not.toContain(conversationId);
-    // other participant unaffected
-    expect(await listConversationIds(userC)).toContain(conversationId);
+    // Removed from both participants' lists
+    expect(await listConversationIds(userA)).not.toContain(targetId);
+    expect(await listConversationIds(userC)).not.toContain(targetId);
 
-    // conversation itself + messages + participants intact
-    const detail = await request(app)
-      .get(`/api/conversations/${conversationId}`)
-      .set("Cookie", userC.cookieHeader);
-    expect(detail.status).toBe(200);
-    expect(detail.body.data.memberCount).toBe(2);
+    // All DB records for target conversation are permanently gone
+    expect(
+      (await pool.query("SELECT id FROM conversations WHERE id = $1", [targetId]))
+        .rowCount
+    ).toBe(0);
+    expect(
+      (
+        await pool.query(
+          "SELECT id FROM conversation_participants WHERE conversation_id = $1",
+          [targetId]
+        )
+      ).rowCount
+    ).toBe(0);
+    expect(
+      (
+        await pool.query("SELECT id FROM messages WHERE conversation_id = $1", [
+          targetId,
+        ])
+      ).rowCount
+    ).toBe(0);
+    expect(
+      (
+        await pool.query(
+          "SELECT id FROM message_statuses WHERE message_id = $1",
+          [targetMsgId]
+        )
+      ).rowCount
+    ).toBe(0);
+    expect(
+      (
+        await pool.query("SELECT id FROM calls WHERE conversation_id = $1", [
+          targetId,
+        ])
+      ).rowCount
+    ).toBe(0);
+    expect(
+      (
+        await pool.query(
+          "SELECT id FROM call_participants WHERE call_id = $1",
+          [targetCallId]
+        )
+      ).rowCount
+    ).toBe(0);
 
-    const msgs = await request(app)
-      .get(`/api/conversations/${conversationId}/messages`)
-      .set("Cookie", userC.cookieHeader);
-    expect(msgs.status).toBe(200);
-    expect(msgs.body.data.length).toBe(1);
-
-    // membership rows still exist in DB for both users
-    const members = await pool.query(
-      "SELECT user_id, is_hidden FROM conversation_participants WHERE conversation_id = $1 ORDER BY user_id",
-      [conversationId]
-    );
-    expect(members.rowCount).toBe(2);
-    const byUser = new Map(members.rows.map((r) => [r.user_id, r.is_hidden]));
-    expect(byUser.get(userA.id)).toBe(true);
-    expect(byUser.get(userC.id)).toBe(false);
-
-    // other participant can still send; conversation data for them unaffected
-    const send = await request(app)
-      .post(`/api/conversations/${conversationId}/messages`)
-      .set("Cookie", userC.cookieHeader)
-      .set("x-csrf-token", userC.csrf)
-      .send({ content: "still here" });
-    expect(send.status).toBe(201);
+    // Unrelated conversation and all its messages/statuses/calls remain untouched
+    expect(await listConversationIds(userB)).toContain(unrelatedId);
+    expect(await listConversationIds(userC)).toContain(unrelatedId);
+    expect(
+      (
+        await pool.query("SELECT id FROM messages WHERE id = $1", [
+          unrelatedMsgId,
+        ])
+      ).rowCount
+    ).toBe(1);
+    expect(
+      (
+        await pool.query("SELECT id FROM calls WHERE id = $1", [
+          unrelatedCallId,
+        ])
+      ).rowCount
+    ).toBe(1);
+    expect(
+      (
+        await pool.query(
+          "SELECT id FROM call_participants WHERE call_id = $1",
+          [unrelatedCallId]
+        )
+      ).rowCount
+    ).toBe(2);
   });
 
-  it("group chat: deletion only affects current user's list, others' data untouched", async () => {
-    const conv = await request(app)
-      .post("/api/conversations")
-      .set("Cookie", userA.cookieHeader)
-      .set("x-csrf-token", userA.csrf)
-      .send({ type: "group", name: `Group ${testRunId}`, memberIds: [userB.id, userC.id] });
-    expect(conv.status).toBe(201);
-    const conversationId = conv.body.data.id as string;
-
-    await request(app)
-      .post(`/api/conversations/${conversationId}/messages`)
-      .set("Cookie", userB.cookieHeader)
-      .set("x-csrf-token", userB.csrf)
-      .send({ content: "group message" });
-
-    expect(await listConversationIds(userA)).toContain(conversationId);
-    expect(await listConversationIds(userB)).toContain(conversationId);
-    expect(await listConversationIds(userC)).toContain(conversationId);
-
-    const del = await request(app)
-      .delete(`/api/conversations/${conversationId}/for-me`)
-      .set("Cookie", userA.cookieHeader)
-      .set("x-csrf-token", userA.csrf);
-    expect(del.status).toBe(200);
-
-    // current user no longer sees it; others still do
-    expect(await listConversationIds(userA)).not.toContain(conversationId);
-    expect(await listConversationIds(userB)).toContain(conversationId);
-    expect(await listConversationIds(userC)).toContain(conversationId);
-
-    // group not destroyed; member counts for other participants unchanged
-    const detailB = await request(app)
-      .get(`/api/conversations/${conversationId}`)
-      .set("Cookie", userB.cookieHeader);
-    expect(detailB.status).toBe(200);
-    expect(detailB.body.data.memberCount).toBe(3);
-    expect(detailB.body.data.name).toBe(`Group ${testRunId}`);
-
-    // current user remains a member in DB; nothing removed for others
-    const members = await pool.query(
-      "SELECT user_id, is_hidden FROM conversation_participants WHERE conversation_id = $1",
-      [conversationId]
-    );
-    expect(members.rowCount).toBe(3);
-    const byUser = new Map(members.rows.map((r) => [r.user_id, r.is_hidden]));
-    expect(byUser.get(userA.id)).toBe(true);
-    expect(byUser.get(userB.id)).toBe(false);
-    expect(byUser.get(userC.id)).toBe(false);
-
-    // messages intact
-    const msgs = await request(app)
-      .get(`/api/conversations/${conversationId}/messages`)
-      .set("Cookie", userB.cookieHeader);
-    expect(msgs.body.data.length).toBe(1);
-  });
-
-  it("existing group deletion (admin delete group) still works and is separate", async () => {
+  it("existing group deletion (admin delete group) cleans up all records", async () => {
     const conv = await request(app)
       .post("/api/conversations")
       .set("Cookie", userA.cookieHeader)
@@ -234,7 +262,10 @@ describe("Delete Conversation (per-user persistent deletion)", () => {
     expect(del.status).toBe(200);
 
     expect(await listConversationIds(userB)).not.toContain(conversationId);
-    const check = await pool.query("SELECT id FROM conversations WHERE id = $1", [conversationId]);
+    const check = await pool.query(
+      "SELECT id FROM conversations WHERE id = $1",
+      [conversationId]
+    );
     expect(check.rowCount).toBe(0);
   });
 

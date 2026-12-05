@@ -3,6 +3,7 @@ import { AppError } from "../../utils/app-error";
 import {
   assertConversationParticipant,
   getUserConversationIds,
+  registerConversationCleanupHook,
 } from "../conversations/conversations.service";
 import { getActiveCallForUser } from "./calls.service";
 import {
@@ -136,6 +137,17 @@ export function clearGroupCallSession(callId: string): void {
     activeGroupCallByConversation.delete(session.conversationId);
   }
 }
+
+export function clearActiveGroupCallForConversation(
+  conversationId: string
+): void {
+  const callId = activeGroupCallByConversation.get(conversationId);
+  if (callId) {
+    clearGroupCallSession(callId);
+  }
+}
+
+registerConversationCleanupHook(clearActiveGroupCallForConversation);
 
 async function getGroupMetaAndMemberIds(
   conversationId: string,
