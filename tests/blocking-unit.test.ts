@@ -1,0 +1,465 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+type MockUser = {
+  id: string;
+  name: string;
+  email: string;
+  username: string;
+  avatar_url: string | null;
+  bio: string;
+  last_seen: Date;
+  created_at: Date;
+  is_active: boolean;
+};
+
+type MockRelationship = {
+  id: string;
+  pair_key: string;
+  user_one_id: string;
+  user_two_id: string;
+  status: "pending" | "accepted" | "blocked";
+  initiator_id: string;
+  blocked_by: string | null;
+  pending_message_count: number;
+  pending_char_count: number;
+  accepted_at: Date | null;
+};
+
+type MockConversation = {
+  id: string;
+  type: "private" | "group";
+  relationship_id: string | null;
+  request_status: "pending" | "accepted" | "rejected";
+  request_initiator_id: string | null;
+};
+
+const users = new Map<string, MockUser>();
+const relationships = new Map<string, MockRelationship>();
+const conversations = new Map<string, MockConversation>();
+const participants = new Map<string, Array<{ user_id: string; role: "admin" | "member" }>>();
+const onlineUserIds = new Set<string>();
+const emittedEvents: Array<{ room: string; event: string; payload: unknown }> = [];
+
+function findRelByPairKey(pairKey: string): MockRelationship | undefined {
+  for (const rel of relationships.values()) {
+    if (rel.pair_key === pairKey) return rel;
+  }
+  return undefined;
+}
+
+vi.mock("../src/config/database", () => ({
+  query: vi.fn(async (sql: string, params: unknown[] = []) => {
+    const normalized = sql.replace(/\s+/g, " ").trim();
+
+    if (normalized.startsWith("SELECT id, is_active FROM users WHERE id = $1")) {
+      const user = users.get(String(params[0]));
+      return { rows: user ? [{ id: user.id, is_active: user.is_active }] : [] };
+    }
+
+    if (normalized.startsWith("SELECT DISTINCT cp_other.user_id FROM conversation_participants")) {
+      const me = String(params[0]);
+      const peerIds = new Set<string>();
+      for (const members of participants.values()) {
+        if (!members.some((m) => m.user_id === me)) continue;
+        for (const m of members) {
+          if (m.user_id === me) continue;
+          const pairKey = [me, m.user_id].sort().join(":");
+          const rel = findRelByPairKey(pairKey);
+          if (rel?.status === "blocked") continue;
+          peerIds.add(m.user_id);
+        }
+      }
+      return { rows: Array.from(peerIds).map((user_id) => ({ user_id })) };
+    }
+
+    if (
+      normalized.startsWith("SELECT u.id, u.name, u.username, u.avatar_url, u.bio FROM user_relationships ur")
+    ) {
+      const me = String(params[0]);
+      const rows: Array<{
+        id: string;
+        name: string;
+        username: string;
+        avatar_url: string | null;
+        bio: string;
+      }> = [];
+      for (const rel of relationships.values()) {
+        if (rel.status === "blocked" && rel.blocked_by === me) {
+          const otherId = rel.user_one_id === me ? rel.user_two_id : rel.user_one_id;
+          const u = users.get(otherId);
+          if (u && u.is_active) {
+            rows.push({
+              id: u.id,
+              name: u.name,
+              username: u.username,
+              avatar_url: u.avatar_url,
+              bio: u.bio,
+            });
+          }
+        }
+      }
+      return { rows };
+    }
+
+    if (
+      normalized.startsWith("SELECT CASE WHEN user_one_id = $1 THEN user_two_id")
+    ) {
+      const me = String(params[0]);
+      const rows: Array<{ other_user_id: string; blocked_by: string | null }> = [];
+      for (const rel of relationships.values()) {
+        if (
+          rel.status === "blocked" &&
+          (rel.user_one_id === me || rel.user_two_id === me)
+        ) {
+          rows.push({
+            other_user_id: rel.user_one_id === me ? rel.user_two_id : rel.user_one_id,
+            blocked_by: rel.blocked_by,
+          });
+        }
+      }
+      return { rows };
+    }
+
+    if (normalized.startsWith("SELECT status FROM user_relationships WHERE pair_key = $1")) {
+      const rel = findRelByPairKey(String(params[0]));
+      return { rows: rel ? [{ status: rel.status }] : [] };
+    }
+
+    if (normalized.includes("FROM users WHERE LOWER(username) = LOWER($1)")) {
+      const username = String(params[0]).toLowerCase();
+      const found = Array.from(users.values()).find(
+        (u) => u.username.toLowerCase() === username && u.is_active
+      );
+      return { rows: found ? [found] : [] };
+    }
+
+    if (normalized.includes("FROM users WHERE id != $1")) {
+      const me = String(params[0]);
+      const list = Array.from(users.values()).filter((u) => u.id !== me && u.is_active);
+      return { rows: list };
+    }
+
+    if (
+      normalized.includes("FROM conversation_participants cp") &&
+      normalized.includes("JOIN conversations c")
+    ) {
+      const [convId, userId] = params as [string, string];
+      const conv = conversations.get(convId);
+      const member = (participants.get(convId) ?? []).find((p) => p.user_id === userId);
+      return { rows: conv && member ? [{ role: member.role, type: conv.type }] : [] };
+    }
+
+    if (
+      normalized.includes("SELECT u.id, u.name, u.username, u.avatar_url FROM conversation_participants cp")
+    ) {
+      const convId = String(params[0]);
+      const members = (participants.get(convId) ?? [])
+        .map((m) => users.get(m.user_id))
+        .filter((u): u is MockUser => Boolean(u && u.is_active));
+      return { rows: members };
+    }
+
+    if (normalized.includes("FROM conversations c") && normalized.includes("ur.status AS relationship_status")) {
+      const conv = conversations.get(String(params[0]));
+      if (!conv) return { rows: [] };
+      const rel = conv.relationship_id ? relationships.get(conv.relationship_id) : undefined;
+      return {
+        rows: [
+          {
+            type: conv.type,
+            relationship_status: rel?.status ?? null,
+            request_status: conv.request_status,
+          },
+        ],
+      };
+    }
+
+    return { rows: [], rowCount: 0 };
+  }),
+  withTransaction: vi.fn(
+    async (
+      cb: (client: {
+        query: (sql: string, params?: unknown[]) => Promise<{ rows: unknown[]; rowCount?: number }>;
+      }) => Promise<unknown>
+    ) => {
+      const client = {
+        query: async (sql: string, params: unknown[] = []) => {
+          const normalized = sql.replace(/\s+/g, " ").trim();
+
+          if (normalized.startsWith("INSERT INTO user_relationships")) {
+            const [pairKey, userOneId, userTwoId, blockedBy] = params as [
+              string,
+              string,
+              string,
+              string,
+            ];
+            let rel = findRelByPairKey(pairKey);
+            if (!rel) {
+              rel = {
+                id: `rel-${relationships.size + 1}`,
+                pair_key: pairKey,
+                user_one_id: userOneId,
+                user_two_id: userTwoId,
+                status: "blocked",
+                initiator_id: blockedBy,
+                blocked_by: blockedBy,
+                pending_message_count: 0,
+                pending_char_count: 0,
+                accepted_at: null,
+              };
+              relationships.set(rel.id, rel);
+            } else {
+              rel.status = "blocked";
+              rel.blocked_by = blockedBy;
+            }
+            return { rows: [{ id: rel.id }] };
+          }
+
+          if (normalized.includes("FROM user_relationships") && normalized.includes("FOR UPDATE")) {
+            const keyOrId = String(params[0]);
+            const rel = relationships.get(keyOrId) ?? findRelByPairKey(keyOrId);
+            return { rows: rel ? [rel] : [] };
+          }
+
+          if (normalized.startsWith("UPDATE user_relationships SET status = $2")) {
+            const [relId, nextStatus] = params as [string, "pending" | "accepted"];
+            const rel = relationships.get(relId);
+            if (rel) {
+              rel.status = nextStatus;
+              rel.blocked_by = null;
+            }
+            return { rows: [] };
+          }
+
+          if (normalized.startsWith("UPDATE conversations c SET relationship_id")) {
+            const relationshipId = String(params[0]);
+            const updatedIds: Array<{ id: string }> = [];
+            for (const conv of conversations.values()) {
+              if (conv.type !== "private") continue;
+              const members = participants.get(conv.id) ?? [];
+              const targetA = String(params[params.length - 2]);
+              const targetB = String(params[params.length - 1]);
+              if (
+                members.some((m) => m.user_id === targetA) &&
+                members.some((m) => m.user_id === targetB)
+              ) {
+                conv.relationship_id = conv.relationship_id ?? relationshipId;
+                conv.request_status = normalized.includes("'rejected'")
+                  ? "rejected"
+                  : (String(params[1]) as "pending" | "accepted");
+                updatedIds.push({ id: conv.id });
+              }
+            }
+            return { rows: updatedIds };
+          }
+
+          if (normalized.includes("FROM conversations") && normalized.includes("FOR UPDATE")) {
+            const conv = conversations.get(String(params[0]));
+            return { rows: conv ? [conv] : [] };
+          }
+
+          return { rows: [], rowCount: 1 };
+        },
+      };
+      return cb(client);
+    }
+  ),
+}));
+
+vi.mock("../src/sockets/io", () => ({
+  getSocketIO: () => ({
+    to: (room: string) => ({
+      emit: (event: string, payload: unknown) => {
+        emittedEvents.push({ room, event, payload });
+      },
+    }),
+  }),
+}));
+
+vi.mock("../src/sockets/presence", () => ({
+  isUserOnline: (userId: string) => onlineUserIds.has(userId),
+}));
+
+import { assertDirectCallAccess } from "../src/modules/calls/calls.service";
+import {
+  getPresenceAudienceUserIds,
+  isPrivateConversationBlocked,
+} from "../src/modules/conversations/conversations.service";
+import { sendMessage } from "../src/modules/messages/messages.service";
+import {
+  blockUser,
+  listBlockedUsers,
+  unblockUser,
+} from "../src/modules/relationships/relationships.service";
+import { getUserByUsername, searchUsers } from "../src/modules/users/users.service";
+
+const USER_A = "11111111-1111-4111-8111-111111111111";
+const USER_B = "22222222-2222-4222-8222-222222222222";
+const USER_C = "33333333-3333-4333-8333-333333333333";
+
+describe("Bidirectional User Blocking System (unit)", () => {
+  beforeEach(() => {
+    users.clear();
+    relationships.clear();
+    conversations.clear();
+    participants.clear();
+    onlineUserIds.clear();
+    emittedEvents.length = 0;
+
+    const now = new Date("2026-12-05T10:00:00.000Z");
+    users.set(USER_A, {
+      id: USER_A,
+      name: "Alice",
+      email: "alice@example.com",
+      username: "alice",
+      avatar_url: null,
+      bio: "",
+      last_seen: now,
+      created_at: now,
+      is_active: true,
+    });
+    users.set(USER_B, {
+      id: USER_B,
+      name: "Bob",
+      email: "bob@example.com",
+      username: "bob",
+      avatar_url: null,
+      bio: "",
+      last_seen: now,
+      created_at: now,
+      is_active: true,
+    });
+    users.set(USER_C, {
+      id: USER_C,
+      name: "Charlie",
+      email: "charlie@example.com",
+      username: "charlie",
+      avatar_url: null,
+      bio: "",
+      last_seen: now,
+      created_at: now,
+      is_active: true,
+    });
+
+    onlineUserIds.add(USER_A);
+    onlineUserIds.add(USER_B);
+    onlineUserIds.add(USER_C);
+
+    relationships.set("rel-ab", {
+      id: "rel-ab",
+      pair_key: `${USER_A}:${USER_B}`,
+      user_one_id: USER_A,
+      user_two_id: USER_B,
+      status: "accepted",
+      initiator_id: USER_A,
+      blocked_by: null,
+      pending_message_count: 1,
+      pending_char_count: 5,
+      accepted_at: now,
+    });
+
+    conversations.set("conv-ab", {
+      id: "conv-ab",
+      type: "private",
+      relationship_id: "rel-ab",
+      request_status: "accepted",
+      request_initiator_id: USER_A,
+    });
+    participants.set("conv-ab", [
+      { user_id: USER_A, role: "member" },
+      { user_id: USER_B, role: "member" },
+    ]);
+
+    conversations.set("group-abc", {
+      id: "group-abc",
+      type: "group",
+      relationship_id: null,
+      request_status: "accepted",
+      request_initiator_id: null,
+    });
+    participants.set("group-abc", [
+      { user_id: USER_A, role: "admin" },
+      { user_id: USER_B, role: "member" },
+      { user_id: USER_C, role: "member" },
+    ]);
+  });
+
+  it("blocks messaging, calling, typing, and presence bidirectionally while keeping groups intact", async () => {
+    const result = await blockUser(USER_A, USER_B);
+    expect(result.relationshipStatus).toBe("blocked");
+    expect(result.blockedBy).toBe(USER_A);
+
+    // 1:1 messaging blocked both ways
+    await expect(
+      sendMessage("conv-ab", USER_B, { content: "Hi Alice" })
+    ).rejects.toMatchObject({ statusCode: 403, code: "RELATIONSHIP_BLOCKED" });
+    await expect(
+      sendMessage("conv-ab", USER_A, { content: "Hi Bob" })
+    ).rejects.toMatchObject({ statusCode: 403, code: "RELATIONSHIP_BLOCKED" });
+
+    // 1:1 calling blocked both ways
+    await expect(assertDirectCallAccess("conv-ab", USER_B)).rejects.toMatchObject({
+      statusCode: 403,
+      code: "RELATIONSHIP_BLOCKED",
+    });
+    await expect(assertDirectCallAccess("conv-ab", USER_A)).rejects.toMatchObject({
+      statusCode: 403,
+      code: "RELATIONSHIP_BLOCKED",
+    });
+
+    // Private typing blocked, group chat untouched
+    expect(await isPrivateConversationBlocked("conv-ab")).toBe(true);
+    expect(await isPrivateConversationBlocked("group-abc")).toBe(false);
+
+    // Online status & lastSeen hidden on user lookups
+    const bViewOfA = await getUserByUsername("alice", USER_B);
+    expect(bViewOfA.online).toBe(false);
+    expect(bViewOfA.lastSeen).toBeNull();
+    expect(bViewOfA.isBlocked).toBe(true);
+    expect(bViewOfA.blockedByMe).toBe(false);
+
+    const aSearch = await searchUsers(USER_A, "", 20);
+    const bobFromA = aSearch.find((u) => u.id === USER_B)!;
+    const charlieFromA = aSearch.find((u) => u.id === USER_C)!;
+    expect(bobFromA.online).toBe(false);
+    expect(bobFromA.lastSeen).toBeNull();
+    expect(bobFromA.blockedByMe).toBe(true);
+    expect(charlieFromA.online).toBe(true);
+    expect(charlieFromA.lastSeen).not.toBeNull();
+
+    // Presence broadcast audience excludes blocked peer even when sharing a group
+    const audienceForA = await getPresenceAudienceUserIds(USER_A);
+    expect(audienceForA).toEqual([USER_C]);
+    const audienceForB = await getPresenceAudienceUserIds(USER_B);
+    expect(audienceForB).toEqual([USER_C]);
+
+    // Blocked list shows only Bob for Alice
+    expect((await listBlockedUsers(USER_A)).map((u) => u.id)).toEqual([USER_B]);
+    expect(await listBlockedUsers(USER_B)).toEqual([]);
+  });
+
+  it("allows only the blocker to unblock and restores prior accepted relationship and presence", async () => {
+    await blockUser(USER_A, USER_B);
+
+    await expect(unblockUser(USER_B, USER_A)).rejects.toMatchObject({
+      statusCode: 403,
+      code: "FORBIDDEN_UNBLOCK",
+    });
+
+    const unblocked = await unblockUser(USER_A, USER_B);
+    expect(unblocked.relationshipStatus).toBe("accepted");
+    expect(unblocked.blockedBy).toBeNull();
+
+    await expect(assertDirectCallAccess("conv-ab", USER_B)).resolves.toMatchObject({
+      receiverId: USER_A,
+    });
+
+    const bViewOfA = await getUserByUsername("alice", USER_B);
+    expect(bViewOfA.online).toBe(true);
+    expect(bViewOfA.lastSeen).not.toBeNull();
+    expect(bViewOfA.isBlocked).toBeUndefined();
+
+    const audienceForA = await getPresenceAudienceUserIds(USER_A);
+    expect(audienceForA.sort()).toEqual([USER_B, USER_C].sort());
+  });
+});

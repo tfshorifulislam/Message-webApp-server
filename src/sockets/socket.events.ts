@@ -34,8 +34,9 @@ import {
 } from "../modules/calls/calls.validation";
 import {
   assertConversationParticipant,
+  getPresenceAudienceUserIds,
   getUserActiveConversationIds,
-  getUserConversationIds,
+  isPrivateConversationBlocked,
 } from "../modules/conversations/conversations.service";
 import {
   markConversationAsRead,
@@ -53,6 +54,7 @@ export const SOCKET_EVENTS = {
   CONVERSATION_READ: "conversation:read",
   CONVERSATION_DELETED: "conversation:deleted",
   CONVERSATION_REQUEST_UPDATED: "conversation:request_updated",
+  RELATIONSHIP_UPDATED: "relationship:updated",
   GROUP_JOIN: "group:join",
   GROUP_LEAVE: "group:leave",
   GROUP_UPDATED: "group:updated",
@@ -232,6 +234,9 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
 
     try {
       await assertConversationParticipant(parsed.data, user.id);
+      if (await isPrivateConversationBlocked(parsed.data)) {
+        return;
+      }
       socket.to(`conversation:${parsed.data}`).emit(SOCKET_EVENTS.TYPING_START, {
         conversationId: parsed.data,
         userId: user.id,
@@ -248,6 +253,9 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
 
     try {
       await assertConversationParticipant(parsed.data, user.id);
+      if (await isPrivateConversationBlocked(parsed.data)) {
+        return;
+      }
       socket.to(`conversation:${parsed.data}`).emit(SOCKET_EVENTS.TYPING_STOP, {
         conversationId: parsed.data,
         userId: user.id,
@@ -1113,10 +1121,10 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
       }
 
       const lastSeen = await updateLastSeen(user.id);
-      const conversationIds = await getUserConversationIds(user.id);
+      const audienceUserIds = await getPresenceAudienceUserIds(user.id);
 
-      for (const conversationId of conversationIds) {
-        io.to(`conversation:${conversationId}`).emit(SOCKET_EVENTS.USER_OFFLINE, {
+      for (const recipientUserId of audienceUserIds) {
+        io.to(`user:${recipientUserId}`).emit(SOCKET_EVENTS.USER_OFFLINE, {
           userId: user.id,
           lastSeen: lastSeen.toISOString(),
         });
@@ -1127,7 +1135,6 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
   });
 
   try {
-    const conversationIds = await getUserConversationIds(user.id);
     const activeConversationIds = await getUserActiveConversationIds(user.id);
     for (const conversationId of activeConversationIds) {
       socket.join(`conversation:${conversationId}`);
@@ -1136,8 +1143,9 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
     await markPendingMessagesDelivered(user.id);
 
     if (becameOnline) {
-      for (const conversationId of conversationIds) {
-        socket.to(`conversation:${conversationId}`).emit(SOCKET_EVENTS.USER_ONLINE, {
+      const audienceUserIds = await getPresenceAudienceUserIds(user.id);
+      for (const recipientUserId of audienceUserIds) {
+        io.to(`user:${recipientUserId}`).emit(SOCKET_EVENTS.USER_ONLINE, {
           userId: user.id,
         });
       }

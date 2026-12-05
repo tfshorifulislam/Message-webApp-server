@@ -32,3 +32,7 @@ export const usernameParamSchema = z.object({
       message: "Invalid username",
     }),
 });
+
+export const userIdParamSchema = z.object({
+  userId: z.string().uuid("Invalid user id"),
+});

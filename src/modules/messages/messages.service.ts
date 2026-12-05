@@ -92,7 +92,7 @@ async function assertMessageRequestAllowed(
 
   if (status === "blocked") {
     throw new AppError(
-      "This message request was declined",
+      "Messaging is disabled because this conversation is blocked",
       403,
       "RELATIONSHIP_BLOCKED"
     );

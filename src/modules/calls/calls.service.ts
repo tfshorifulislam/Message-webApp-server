@@ -173,6 +173,19 @@ export async function assertDirectCallAccess(
     );
   }
 
+  const pairKey = [caller.id, receiver.id].sort().join(":");
+  const relRes = await query<{ status: string }>(
+    `SELECT status FROM user_relationships WHERE pair_key = $1`,
+    [pairKey]
+  );
+  if (relRes.rows[0]?.status === "blocked") {
+    throw new AppError(
+      "Calls are disabled because this conversation is blocked",
+      403,
+      "RELATIONSHIP_BLOCKED"
+    );
+  }
+
   return {
     receiverId: receiver.id,
     caller: {
@@ -308,6 +321,19 @@ export async function acceptCall(
 
   if (session.status !== "ringing") {
     throw new AppError("Call is no longer ringing", 409, "INVALID_CALL_STATE");
+  }
+
+  const pairKey = [session.callerId, session.receiverId].sort().join(":");
+  const relRes = await query<{ status: string }>(
+    `SELECT status FROM user_relationships WHERE pair_key = $1`,
+    [pairKey]
+  );
+  if (relRes.rows[0]?.status === "blocked") {
+    throw new AppError(
+      "Calls are disabled because this conversation is blocked",
+      403,
+      "RELATIONSHIP_BLOCKED"
+    );
   }
 
   const now = new Date();
@@ -446,4 +472,27 @@ export async function getConversationCalls(
       totalPages: Math.max(1, Math.ceil(total / limit)),
     },
   };
+}
+
+export async function terminateActiveCallBetweenUsers(
+  userA: string,
+  userB: string
+): Promise<CallRecord | null> {
+  const callId = activeCallByUser.get(userA);
+  if (!callId) {
+    return null;
+  }
+
+  const session = activeCallsById.get(callId);
+  if (
+    !session ||
+    !((session.callerId === userA && session.receiverId === userB) ||
+      (session.callerId === userB && session.receiverId === userA))
+  ) {
+    return null;
+  }
+
+  const nextStatus = session.status === "accepted" ? "completed" : "cancelled";
+  const result = await finalizeCall(callId, null, nextStatus);
+  return result?.call ?? null;
 }

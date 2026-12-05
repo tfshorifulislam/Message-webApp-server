@@ -1,6 +1,7 @@
 import { query } from "../../config/database";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
+import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
 import { OwnUserProfile, PublicUser, UpdateProfileInput } from "./users.types";
 
 interface UserRow {
@@ -14,15 +15,26 @@ interface UserRow {
   created_at: Date;
 }
 
-function mapPublicUser(row: UserRow): PublicUser {
+function mapPublicUser(
+  row: UserRow,
+  blockState?: { blockedBy: string | null },
+  currentUserId?: string
+): PublicUser {
+  const isBlocked = Boolean(blockState);
   return {
     id: row.id,
     name: row.name,
     username: row.username,
     avatarUrl: row.avatar_url,
     bio: row.bio,
-    online: isUserOnline(row.id),
-    lastSeen: row.last_seen.toISOString(),
+    online: isBlocked ? false : isUserOnline(row.id),
+    lastSeen: isBlocked ? null : row.last_seen.toISOString(),
+    ...(isBlocked
+      ? {
+          isBlocked: true,
+          blockedByMe: Boolean(currentUserId && blockState?.blockedBy === currentUserId),
+        }
+      : {}),
   };
 }
 
@@ -107,6 +119,7 @@ export async function searchUsers(
   limit: number
 ): Promise<PublicUser[]> {
   const cleaned = searchQuery.replace(/^@+/, "").trim();
+  const blockMap = await getBlockedStatusMapForUser(currentUserId);
 
   if (!cleaned) {
     const result = await query<UserRow>(
@@ -117,7 +130,9 @@ export async function searchUsers(
        LIMIT $2`,
       [currentUserId, limit]
     );
-    return result.rows.map(mapPublicUser);
+    return result.rows.map((row) =>
+      mapPublicUser(row, blockMap.get(row.id), currentUserId)
+    );
   }
 
   const pattern = `%${cleaned}%`;
@@ -134,10 +149,15 @@ export async function searchUsers(
     [currentUserId, pattern, cleaned, limit]
   );
 
-  return result.rows.map(mapPublicUser);
+  return result.rows.map((row) =>
+    mapPublicUser(row, blockMap.get(row.id), currentUserId)
+  );
 }
 
-export async function getUserByUsername(username: string): Promise<PublicUser> {
+export async function getUserByUsername(
+  username: string,
+  currentUserId?: string
+): Promise<PublicUser> {
   const result = await query<UserRow>(
     `SELECT id, name, email, username, avatar_url, bio, last_seen, created_at
      FROM users
@@ -150,25 +170,35 @@ export async function getUserByUsername(username: string): Promise<PublicUser> {
     throw new AppError("User not found", 404, "USER_NOT_FOUND");
   }
 
-  return mapPublicUser(user);
+  const blockMap =
+    currentUserId && currentUserId !== user.id
+      ? await getBlockedStatusMapForUser(currentUserId)
+      : undefined;
+
+  return mapPublicUser(user, blockMap?.get(user.id), currentUserId);
 }
 
 export async function getRecentContacts(currentUserId: string): Promise<PublicUser[]> {
-  const result = await query<UserRow>(
-    `SELECT DISTINCT u.id, u.name, u.email, u.username, u.avatar_url, u.bio, u.last_seen, u.created_at,
-            c.updated_at AS conversation_updated_at
-     FROM conversation_participants cp_self
-     JOIN conversations c ON c.id = cp_self.conversation_id
-     JOIN conversation_participants cp_other
-       ON cp_other.conversation_id = c.id AND cp_other.user_id != $1
-     JOIN users u ON u.id = cp_other.user_id
-     WHERE cp_self.user_id = $1 AND u.is_active = TRUE
-     ORDER BY c.updated_at DESC
-     LIMIT 50`,
-    [currentUserId]
-  );
+  const [result, blockMap] = await Promise.all([
+    query<UserRow>(
+      `SELECT DISTINCT u.id, u.name, u.email, u.username, u.avatar_url, u.bio, u.last_seen, u.created_at,
+              c.updated_at AS conversation_updated_at
+       FROM conversation_participants cp_self
+       JOIN conversations c ON c.id = cp_self.conversation_id
+       JOIN conversation_participants cp_other
+         ON cp_other.conversation_id = c.id AND cp_other.user_id != $1
+       JOIN users u ON u.id = cp_other.user_id
+       WHERE cp_self.user_id = $1 AND u.is_active = TRUE
+       ORDER BY c.updated_at DESC
+       LIMIT 50`,
+      [currentUserId]
+    ),
+    getBlockedStatusMapForUser(currentUserId),
+  ]);
 
-  return result.rows.map(mapPublicUser);
+  return result.rows.map((row) =>
+    mapPublicUser(row, blockMap.get(row.id), currentUserId)
+  );
 }
 
 export async function updateLastSeen(userId: string): Promise<Date> {

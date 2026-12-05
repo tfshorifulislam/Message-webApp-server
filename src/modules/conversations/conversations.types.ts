@@ -9,7 +9,7 @@ export interface ConversationParticipantInfo {
   avatarUrl: string | null;
   role: ConversationRole;
   online: boolean;
-  lastSeen: string;
+  lastSeen: string | null;
   joinedAt: string;
   lastReadAt: string | null;
 }
@@ -25,6 +25,7 @@ export interface ConversationSummary {
   memberCount: number;
   currentUserRole: ConversationRole | null;
   relationshipStatus: RelationshipStatus;
+  blockedBy: string | null;
   requestStatus: MessageRequestStatus;
   requestInitiatorId: string | null;
   requestMessageCount: number;
@@ -40,7 +41,7 @@ export interface ConversationSummary {
     username: string;
     avatarUrl: string | null;
     online: boolean;
-    lastSeen: string;
+    lastSeen: string | null;
   } | null;
   createdAt: string;
   updatedAt: string;

@@ -2,6 +2,11 @@ import { Request, Response } from "express";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import {
+  blockUser,
+  listBlockedUsers,
+  unblockUser,
+} from "../relationships/relationships.service";
+import {
   getOwnProfile,
   getRecentContacts,
   getUserByUsername,
@@ -49,11 +54,41 @@ export const getContactsHandler = asyncHandler(async (req: Request, res: Respons
 });
 
 export const getUserByUsernameHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
   const username = String(req.params.username);
-  const user = await getUserByUsername(username);
+  const user = await getUserByUsername(username, authUser.id);
 
   res.status(200).json({
     success: true,
     data: user,
+  });
+});
+
+export const getBlockedUsersHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  const users = await listBlockedUsers(authUser.id);
+  res.status(200).json({
+    success: true,
+    data: users,
+  });
+});
+
+export const blockUserHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  const targetUserId = String(req.params.userId);
+  const result = await blockUser(authUser.id, targetUserId);
+  res.status(200).json({
+    success: true,
+    data: result,
+  });
+});
+
+export const unblockUserHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  const targetUserId = String(req.params.userId);
+  const result = await unblockUser(authUser.id, targetUserId);
+  res.status(200).json({
+    success: true,
+    data: result,
   });
 });

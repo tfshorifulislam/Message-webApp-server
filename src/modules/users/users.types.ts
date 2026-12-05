@@ -5,7 +5,9 @@ export interface PublicUser {
   avatarUrl: string | null;
   bio: string;
   online: boolean;
-  lastSeen: string;
+  lastSeen: string | null;
+  isBlocked?: boolean;
+  blockedByMe?: boolean;
 }
 
 export interface OwnUserProfile extends PublicUser {
