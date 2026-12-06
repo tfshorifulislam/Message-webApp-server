@@ -3,10 +3,13 @@ import { z } from "zod";
 import {
   acceptCall,
   assertCallParticipant,
+  CALL_RING_TIMEOUT_MS,
   finalizeCall,
   getActiveCallForUser,
+  getPendingIncomingCallForUser,
   initiateCall,
   markCallConnected,
+  markCallDeliveredToRecipient,
 } from "../modules/calls/calls.service";
 import {
   assertGroupCallRelayTargets,
@@ -77,6 +80,7 @@ export const SOCKET_EVENTS = {
   CALL_INITIATE: "call:initiate",
   CALL_INCOMING: "call:incoming",
   CALL_OUTGOING: "call:outgoing",
+  CALL_RINGING: "call:ringing",
   CALL_ACCEPT: "call:accept",
   CALL_ACCEPTED: "call:accepted",
   CALL_REJECT: "call:reject",
@@ -301,29 +305,44 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
           return;
         }
 
-        if (result.outcome !== "ringing") {
-          void sendPushToUsers(
-            [result.receiverId],
-            {
-              title: "Missed call",
-              body: `Missed ${validated.callType} call from ${user.name}`,
-              data: {
-                type: "missed_call",
+        // Start server-side ring timeout so unanswered calls finalize as "missed" ("No answer")
+        result.session.ringTimeoutTimer = setTimeout(() => {
+          void finalizeCall(result.call.id, null, "missed")
+            .then((finalized) => {
+              if (!finalized) return;
+              const timeoutPayload = {
+                callId: result.call.id,
                 conversationId: validated.conversationId,
-                callType: validated.callType,
-              },
-              channelId: "calls",
-              priority: "high",
-            },
-            { conversationId: validated.conversationId, excludeMuted: true }
-          );
-          replyAck(ack, {
-            ok: false,
-            error: "User is currently offline",
-            data: result.call,
-          });
-          return;
-        }
+                call: finalized.call,
+                reason: "no_answer",
+              };
+              io.to(`user:${result.session.callerId}`).emit(
+                SOCKET_EVENTS.CALL_ENDED,
+                timeoutPayload
+              );
+              io.to(`user:${result.session.receiverId}`).emit(
+                SOCKET_EVENTS.CALL_ENDED,
+                timeoutPayload
+              );
+              void sendPushToUsers(
+                [result.session.receiverId],
+                {
+                  title: "Missed call",
+                  body: `Missed ${validated.callType} call from ${user.name}`,
+                  data: {
+                    type: "missed_call",
+                    callId: result.call.id,
+                    conversationId: validated.conversationId,
+                    callType: validated.callType,
+                  },
+                  channelId: "calls",
+                  priority: "high",
+                },
+                { conversationId: validated.conversationId, excludeMuted: true }
+              );
+            })
+            .catch(() => {});
+        }, CALL_RING_TIMEOUT_MS);
 
         void sendPushToUsers(
           [result.session.receiverId],
@@ -342,13 +361,15 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
           { conversationId: validated.conversationId, excludeMuted: true }
         );
 
-        io.to(`user:${result.session.receiverId}`).emit(
-          SOCKET_EVENTS.CALL_INCOMING,
-          {
-            call: result.call,
-            caller: result.caller,
-          }
-        );
+        if (result.recipientOnline) {
+          io.to(`user:${result.session.receiverId}`).emit(
+            SOCKET_EVENTS.CALL_INCOMING,
+            {
+              call: result.call,
+              caller: result.caller,
+            }
+          );
+        }
 
         socket.emit(SOCKET_EVENTS.CALL_OUTGOING, {
           call: result.call,
@@ -360,6 +381,40 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
         replyAck(ack, {
           ok: false,
           error: error instanceof Error ? error.message : "Failed to start call",
+        });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.CALL_RINGING,
+    (payload: { callId?: string }, ack) => {
+      try {
+        const validated = callIdPayloadSchema.parse(payload);
+        const delivered = markCallDeliveredToRecipient(
+          validated.callId,
+          user.id,
+          socket.id
+        );
+        if (!delivered) {
+          replyAck(ack, { ok: false, error: "Call not found or already ended" });
+          return;
+        }
+        if (delivered.newlyDelivered) {
+          io.to(`user:${delivered.session.callerId}`).emit(
+            SOCKET_EVENTS.CALL_RINGING,
+            {
+              callId: delivered.session.id,
+              conversationId: delivered.session.conversationId,
+            }
+          );
+        }
+        replyAck(ack, { ok: true });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error ? error.message : "Failed to mark ringing",
         });
       }
     }
@@ -1223,6 +1278,14 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
     }
 
     await markPendingMessagesDelivered(user.id);
+
+    const pendingIncomingCall = await getPendingIncomingCallForUser(user.id);
+    if (pendingIncomingCall) {
+      socket.emit(SOCKET_EVENTS.CALL_INCOMING, {
+        call: pendingIncomingCall.call,
+        caller: pendingIncomingCall.caller,
+      });
+    }
 
     if (becameOnline) {
       const audienceUserIds = await getPresenceAudienceUserIds(user.id);

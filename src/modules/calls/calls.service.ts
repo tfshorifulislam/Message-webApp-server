@@ -170,9 +170,18 @@ export function getActiveCallForUser(userId: string): ActiveCallSession | undefi
   return activeCallsById.get(callId);
 }
 
+export const CALL_RING_TIMEOUT_MS = Math.max(
+  15_000,
+  Number(process.env.CALL_RING_TIMEOUT_MS) || 45_000
+);
+
 export function clearActiveCallSession(callId: string): void {
   const session = activeCallsById.get(callId);
   if (!session) return;
+  if (session.ringTimeoutTimer) {
+    clearTimeout(session.ringTimeoutTimer);
+    session.ringTimeoutTimer = null;
+  }
   if (session.disconnectTimer) {
     clearTimeout(session.disconnectTimer);
     session.disconnectTimer = null;
@@ -309,13 +318,14 @@ export async function initiateCall(input: {
 }): Promise<
   | {
       outcome: "ringing";
+      recipientOnline: boolean;
       call: CallRecord;
       session: ActiveCallSession;
       caller: CallParticipantProfile;
       receiver: CallParticipantProfile;
     }
   | {
-      outcome: "busy" | "offline";
+      outcome: "busy";
       call: CallRecord;
       receiverId: string;
     }
@@ -347,19 +357,7 @@ export async function initiateCall(input: {
     };
   }
 
-  if (!isUserOnline(receiverId)) {
-    const missedRes = await query<CallRow>(
-      `INSERT INTO calls (conversation_id, caller_id, receiver_id, call_type, status, ended_at)
-       VALUES ($1, $2, $3, $4, 'missed', NOW())
-       RETURNING *`,
-      [input.conversationId, input.callerId, receiverId, input.callType]
-    );
-    return {
-      outcome: "offline",
-      call: mapCallRow(missedRes.rows[0]),
-      receiverId,
-    };
-  }
+  const recipientOnline = isUserOnline(receiverId);
 
   const inserted = await query<CallRow>(
     `INSERT INTO calls (conversation_id, caller_id, receiver_id, call_type, status)
@@ -376,9 +374,13 @@ export async function initiateCall(input: {
     receiverId,
     callType: input.callType,
     status: "ringing",
+    recipientDelivered: false,
     callerSocketId: input.callerSocketId,
     receiverSocketId: null,
     startedAt: null,
+    callerProfile: caller,
+    receiverProfile: receiver,
+    ringTimeoutTimer: null,
     disconnectTimer: null,
   };
 
@@ -392,6 +394,7 @@ export async function initiateCall(input: {
 
   return {
     outcome: "ringing",
+    recipientOnline,
     call,
     session,
     caller,
@@ -427,7 +430,12 @@ export async function acceptCall(
     session.receiverId
   );
 
+  if (session.ringTimeoutTimer) {
+    clearTimeout(session.ringTimeoutTimer);
+    session.ringTimeoutTimer = null;
+  }
   session.status = "accepted";
+  session.recipientDelivered = true;
   session.receiverSocketId = socketId;
   // Duration must not start when the receiver accepts. It starts once the
   // peers report that the WebRTC connectionState is "connected".
@@ -631,4 +639,51 @@ export async function terminateActiveCallBetweenUsers(
   const nextStatus = session.status === "accepted" ? "completed" : "cancelled";
   const result = await finalizeCall(callId, null, nextStatus);
   return result?.call ?? null;
+}
+
+
+export function markCallDeliveredToRecipient(
+  callId: string,
+  userId: string,
+  socketId: string
+): { session: ActiveCallSession; newlyDelivered: boolean } | null {
+  const session = activeCallsById.get(callId);
+  if (!session || session.receiverId !== userId || session.status !== "ringing") {
+    return null;
+  }
+  const newlyDelivered = !session.recipientDelivered;
+  session.recipientDelivered = true;
+  session.receiverSocketId = socketId;
+  return { session, newlyDelivered };
+}
+
+export async function getPendingIncomingCallForUser(userId: string): Promise<{
+  session: ActiveCallSession;
+  call: CallRecord;
+  caller: CallParticipantProfile;
+} | null> {
+  const session = getActiveCallForUser(userId);
+  if (!session || session.receiverId !== userId || session.status !== "ringing") {
+    return null;
+  }
+
+  const res = await query<CallRow>(`SELECT * FROM calls WHERE id = $1`, [
+    session.id,
+  ]);
+  const row = res.rows[0];
+  if (!row || row.status !== "ringing") {
+    return null;
+  }
+
+  const caller: CallParticipantProfile = session.callerProfile ?? {
+    id: session.callerId,
+    name: "Callink User",
+    username: "",
+    avatarUrl: null,
+  };
+  const call = mapCallRow(row);
+  call.caller = caller;
+  call.receiver = session.receiverProfile;
+
+  return { session, call, caller };
 }

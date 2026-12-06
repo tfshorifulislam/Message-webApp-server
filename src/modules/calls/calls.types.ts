@@ -56,9 +56,13 @@ export interface ActiveCallSession {
   receiverId: string;
   callType: CallType;
   status: "ringing" | "accepted";
+  recipientDelivered: boolean;
   callerSocketId: string;
   receiverSocketId: string | null;
   startedAt: Date | null;
+  callerProfile?: CallParticipantProfile;
+  receiverProfile?: CallParticipantProfile;
+  ringTimeoutTimer?: NodeJS.Timeout | null;
   disconnectTimer?: NodeJS.Timeout | null;
 }
 
