@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { query } from "../../config/database";
 import { AppError } from "../../utils/app-error";
+import { assertConversationParticipant } from "../conversations/conversations.service";
 import {
   deleteCloudinaryAsset,
   isCloudinaryConfigured,
@@ -14,6 +15,7 @@ import {
 } from "./statuses.types";
 
 export const MAX_STATUS_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_TEXT_STATUS_LENGTH = 500;
 const DEFAULT_STATUS_BG = "#1f2c34";
 
 const ALLOWED_STATUS_IMAGE_MIMES = new Set([
@@ -101,6 +103,13 @@ export async function createTextStatus(
   const trimmed = input.textContent.trim();
   if (!trimmed) {
     throw new AppError("Status text cannot be empty", 400, "EMPTY_STATUS_TEXT");
+  }
+  if (input.textContent.length > MAX_TEXT_STATUS_LENGTH) {
+    throw new AppError(
+      "Text Status cannot exceed 500 characters",
+      400,
+      "TEXT_STATUS_TOO_LONG"
+    );
   }
 
   const inserted = await query<{ id: string }>(
@@ -399,4 +408,30 @@ export async function deleteOwnStatus(
   }
 
   return { id: statusId, deleted: true };
+}
+
+export async function sharePublicStatus(
+  statusId: string,
+  requesterId: string,
+  conversationIds: string[]
+): Promise<{ status: StatusItem; conversationIds: string[] }> {
+  const status = await getStatusById(statusId);
+
+  if (status.author.id === requesterId) {
+    throw new AppError(
+      "You can only share other users' public status posts",
+      403,
+      "FORBIDDEN_STATUS_ACTION"
+    );
+  }
+
+  const uniqueTargets = Array.from(new Set(conversationIds));
+  for (const targetConvId of uniqueTargets) {
+    await assertConversationParticipant(targetConvId, requesterId);
+  }
+
+  return {
+    status,
+    conversationIds: uniqueTargets,
+  };
 }

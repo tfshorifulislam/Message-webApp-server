@@ -9,10 +9,12 @@ import {
   getStatusImageHandler,
   listMyStatusesHandler,
   listPublicStatusesHandler,
+  shareStatusHandler,
 } from "./statuses.controller";
 import {
   createTextStatusSchema,
   listStatusesQuerySchema,
+  shareStatusSchema,
   statusIdParamSchema,
   uploadImageStatusQuerySchema,
 } from "./statuses.validation";
@@ -60,6 +62,12 @@ router.delete(
   "/:statusId",
   validate({ params: statusIdParamSchema }),
   deleteStatusHandler
+);
+
+router.post(
+  "/:statusId/share",
+  validate({ params: statusIdParamSchema, body: shareStatusSchema }),
+  shareStatusHandler
 );
 
 export default router;

@@ -9,6 +9,7 @@ import {
   getStatusImageData,
   listMyStatuses,
   listPublicStatuses,
+  sharePublicStatus,
 } from "./statuses.service";
 
 export const createTextStatusHandler = asyncHandler(
@@ -114,6 +115,23 @@ export const deleteStatusHandler = asyncHandler(
     const authUser = getAuthenticatedUser(req);
     const statusId = String(req.params.statusId);
     const result = await deleteOwnStatus(statusId, authUser.id);
+
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const shareStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = String(req.params.statusId);
+    const result = await sharePublicStatus(
+      statusId,
+      authUser.id,
+      req.body.conversationIds
+    );
 
     res.status(200).json({
       success: true,

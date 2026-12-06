@@ -33,7 +33,23 @@ type MockStatus = {
 
 const users = new Map<string, MockUser>();
 const statuses = new Map<string, MockStatus>();
+const allowedParticipantConvs = new Set<string>();
 let seq = 0;
+
+vi.mock("../src/modules/conversations/conversations.service", async (importOriginal) => {
+  const actual = await importOriginal<
+    typeof import("../src/modules/conversations/conversations.service")
+  >();
+  return {
+    ...actual,
+    assertConversationParticipant: vi.fn(async (convId: string, userId: string) => {
+      if (!allowedParticipantConvs.has(`${convId}:${userId}`)) {
+        const { AppError } = await import("../src/utils/app-error");
+        throw new AppError("Not a participant of this conversation", 403, "FORBIDDEN");
+      }
+    }),
+  };
+});
 
 vi.mock("../src/config/database", () => ({
   query: vi.fn(async (sql: string, params: unknown[] = []) => {
@@ -325,5 +341,64 @@ describe("Callink Status API (unit)", () => {
     expect(imgRes.status).toBe(200);
     expect(imgRes.headers["content-type"]).toContain("image/png");
     expect(Buffer.compare(imgRes.body, pngBytes)).toBe(0);
+  });
+
+  it("enforces the 500-character limit on text status posts", async () => {
+    const exact500 = "a".repeat(500);
+    const okRes = await request(app)
+      .post("/api/statuses")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({ textContent: exact500 });
+    expect(okRes.status).toBe(201);
+
+    const over500 = "a".repeat(501);
+    const errRes = await request(app)
+      .post("/api/statuses")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({ textContent: over500 });
+    expect(errRes.status).toBe(400);
+    expect(JSON.stringify(errRes.body)).toContain(
+      "Text Status cannot exceed 500 characters"
+    );
+  });
+
+  it("enforces ownership and participant permissions when sharing public statuses", async () => {
+    const createRes = await request(app)
+      .post("/api/statuses")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({ textContent: "Public update from Alice" });
+    expect(createRes.status).toBe(201);
+    const statusId = createRes.body.data.id as string;
+
+    const conv1 = "00000000-0000-4000-8000-000000000101";
+    const conv2 = "00000000-0000-4000-8000-000000000102";
+    const forbiddenConv = "00000000-0000-4000-8000-000000000103";
+    allowedParticipantConvs.add(`${conv1}:${ALICE_ID}`);
+    allowedParticipantConvs.add(`${conv1}:${BOB_ID}`);
+    allowedParticipantConvs.add(`${conv2}:${BOB_ID}`);
+
+    // Author cannot share their own status
+    const selfShare = await request(app)
+      .post(`/api/statuses/${statusId}/share`)
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({ conversationIds: [conv1] });
+    expect(selfShare.status).toBe(403);
+
+    // Non-participant conversation is rejected
+    const notParticipantShare = await request(app)
+      .post(`/api/statuses/${statusId}/share`)
+      .set("Authorization", `Bearer ${bobToken}`)
+      .send({ conversationIds: [forbiddenConv] });
+    expect(notParticipantShare.status).toBe(403);
+
+    // Bob can share Alice's public status to conversations he belongs to
+    const okShare = await request(app)
+      .post(`/api/statuses/${statusId}/share`)
+      .set("Authorization", `Bearer ${bobToken}`)
+      .send({ conversationIds: [conv1, conv2, conv1] });
+    expect(okShare.status).toBe(200);
+    expect(okShare.body.data.status.id).toBe(statusId);
+    expect(okShare.body.data.status.author.id).toBe(ALICE_ID);
+    expect(okShare.body.data.conversationIds).toEqual([conv1, conv2]);
   });
 });
