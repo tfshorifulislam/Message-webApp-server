@@ -25,6 +25,13 @@ export interface MessageReactionSummary {
   reactedByMe: boolean;
 }
 
+export interface EncryptedEnvelope {
+  recipientUserId: string;
+  recipientDeviceId: number;
+  type: number;
+  body: string;
+}
+
 export interface MessageResponse {
   id: string;
   conversationId: string;
@@ -32,6 +39,10 @@ export interface MessageResponse {
   replyToId: string | null;
   content: string;
   messageType: MessageContentType;
+  isEncrypted?: boolean;
+  encryptionVersion?: number | null;
+  senderDeviceId?: number | null;
+  encryptedEnvelopes?: EncryptedEnvelope[] | null;
   voice?: VoiceMessageMetadata | null;
   attachment?: MessageAttachmentMetadata | null;
   reactions?: MessageReactionSummary[];

@@ -3,6 +3,8 @@ import { closeDatabasePool, pool } from "../config/database";
 
 export const REQUIRED_TABLES = [
   "users",
+  "user_devices",
+  "device_one_time_prekeys",
   "user_relationships",
   "conversations",
   "conversation_participants",
@@ -56,6 +58,44 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS privacy_settings JSONB NOT NULL DEFAULT '{}'::jsonb;
       CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
       CREATE INDEX IF NOT EXISTS idx_users_name_lower ON users (LOWER(name));
+    `,
+  },
+  {
+    table: "user_devices",
+    sql: `
+      CREATE TABLE IF NOT EXISTS user_devices (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        device_id INTEGER NOT NULL,
+        device_name VARCHAR(120) NOT NULL DEFAULT 'Web Browser',
+        registration_id INTEGER NOT NULL,
+        identity_key TEXT NOT NULL,
+        signed_prekey_id INTEGER NOT NULL,
+        signed_prekey_public TEXT NOT NULL,
+        signed_prekey_signature TEXT NOT NULL,
+        is_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+        revoked_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, device_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_devices_user_active ON user_devices (user_id, is_revoked);
+    `,
+  },
+  {
+    table: "device_one_time_prekeys",
+    sql: `
+      CREATE TABLE IF NOT EXISTS device_one_time_prekeys (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        device_id INTEGER NOT NULL,
+        key_id INTEGER NOT NULL,
+        public_key TEXT NOT NULL,
+        consumed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, device_id, key_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_device_prekeys_available ON device_one_time_prekeys (user_id, device_id) WHERE consumed_at IS NULL;
     `,
   },
   {
@@ -185,6 +225,10 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         pinned_at TIMESTAMPTZ,
         forwarded_from_id UUID REFERENCES messages(id) ON DELETE SET NULL,
         expires_at TIMESTAMPTZ,
+        is_encrypted BOOLEAN NOT NULL DEFAULT FALSE,
+        encryption_version INTEGER,
+        sender_device_id INTEGER,
+        encrypted_envelopes JSONB,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         deleted_at TIMESTAMPTZ
@@ -196,7 +240,11 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS pinned_by UUID REFERENCES users(id) ON DELETE SET NULL,
         ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ,
         ADD COLUMN IF NOT EXISTS forwarded_from_id UUID REFERENCES messages(id) ON DELETE SET NULL,
-        ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+        ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS is_encrypted BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS encryption_version INTEGER,
+        ADD COLUMN IF NOT EXISTS sender_device_id INTEGER,
+        ADD COLUMN IF NOT EXISTS encrypted_envelopes JSONB;
       ALTER TABLE messages
         ADD CONSTRAINT messages_message_type_check
         CHECK (message_type IN ('text', 'image', 'file', 'voice', 'system'));

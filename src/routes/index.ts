@@ -2,6 +2,7 @@ import { Router } from "express";
 import authRoutes from "../modules/auth/auth.routes";
 import { callsRouter, conversationCallsRouter } from "../modules/calls/calls.routes";
 import conversationsRoutes from "../modules/conversations/conversations.routes";
+import e2eeRoutes from "../modules/e2ee/e2ee.routes";
 import {
   conversationMessagesRouter,
   messagesRouter,
@@ -17,5 +18,6 @@ router.use("/conversations", conversationMessagesRouter);
 router.use("/conversations", conversationCallsRouter);
 router.use("/messages", messagesRouter);
 router.use("/calls", callsRouter);
+router.use("/e2ee", e2eeRoutes);
 
 export default router;

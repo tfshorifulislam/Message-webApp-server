@@ -32,6 +32,13 @@ export const listMessagesQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional().default(30),
 });
 
+const encryptedEnvelopeSchema = z.object({
+  recipientUserId: z.string().uuid("Invalid recipient user ID"),
+  recipientDeviceId: z.number().int().min(1),
+  type: z.number().int().min(1).max(10),
+  body: z.string().min(1).max(65_536),
+});
+
 export const sendMessageSchema = z.object({
   content: z
     .string()
@@ -40,6 +47,10 @@ export const sendMessageSchema = z.object({
     .max(5000, "Message is too long"),
   messageType: z.enum(["text", "image", "file"]).optional().default("text"),
   replyToId: z.string().uuid("Invalid reply message ID").optional(),
+  isEncrypted: z.boolean().optional().default(false),
+  encryptionVersion: z.number().int().min(1).max(10).optional(),
+  senderDeviceId: z.number().int().min(1).optional(),
+  encryptedEnvelopes: z.array(encryptedEnvelopeSchema).max(200).optional(),
 });
 
 export const editMessageSchema = z.object({
@@ -48,6 +59,10 @@ export const editMessageSchema = z.object({
     .trim()
     .min(1, "Message content cannot be empty")
     .max(5000, "Message is too long"),
+  isEncrypted: z.boolean().optional().default(false),
+  encryptionVersion: z.number().int().min(1).max(10).optional(),
+  senderDeviceId: z.number().int().min(1).optional(),
+  encryptedEnvelopes: z.array(encryptedEnvelopeSchema).max(200).optional(),
 });
 
 export const reactionBodySchema = z.object({

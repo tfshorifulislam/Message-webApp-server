@@ -55,7 +55,12 @@ export const sendMessageHandler = asyncHandler(async (req: Request, res: Respons
 export const editMessageHandler = asyncHandler(async (req: Request, res: Response) => {
   const authUser = getAuthenticatedUser(req);
   const messageId = String(req.params.messageId);
-  const updated = await editMessage(messageId, authUser.id, req.body.content);
+  const updated = await editMessage(messageId, authUser.id, req.body.content, {
+    isEncrypted: req.body.isEncrypted,
+    encryptionVersion: req.body.encryptionVersion,
+    senderDeviceId: req.body.senderDeviceId,
+    encryptedEnvelopes: req.body.encryptedEnvelopes,
+  });
 
   res.status(200).json({
     success: true,

@@ -10,6 +10,7 @@ import type {
   RelationshipStatus,
 } from "../conversations/conversations.types";
 import {
+  EncryptedEnvelope,
   MessageAttachmentMetadata,
   MessageContentType,
   MessageReactionSummary,
@@ -252,6 +253,10 @@ interface MessageRow {
   pinned_at?: Date | null;
   forwarded_from_id?: string | null;
   expires_at?: Date | null;
+  is_encrypted?: boolean;
+  encryption_version?: number | null;
+  sender_device_id?: number | null;
+  encrypted_envelopes?: unknown;
   is_starred?: boolean;
   reactions_json?: unknown;
   created_at: Date;
@@ -349,6 +354,12 @@ function mapMessageRow(row: MessageRow): MessageResponse {
     forwardedFromId: row.forwarded_from_id ?? null,
     isForwarded: Boolean(row.forwarded_from_id),
     expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
+    isEncrypted: Boolean(row.is_encrypted),
+    encryptionVersion: row.encryption_version ?? null,
+    senderDeviceId: row.sender_device_id ?? null,
+    encryptedEnvelopes: Array.isArray(row.encrypted_envelopes)
+      ? (row.encrypted_envelopes as EncryptedEnvelope[])
+      : null,
     status: row.aggregated_status || "sent",
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -394,6 +405,17 @@ export async function getConversationMessages(
          m.pinned_at,
          m.forwarded_from_id,
          m.expires_at,
+         m.is_encrypted,
+         m.encryption_version,
+         m.sender_device_id,
+         CASE
+           WHEN m.is_encrypted AND m.encrypted_envelopes IS NOT NULL THEN (
+             SELECT COALESCE(jsonb_agg(env), '[]'::jsonb)
+             FROM jsonb_array_elements(m.encrypted_envelopes) AS env
+             WHERE env->>'recipientUserId' = $2::text
+           )
+           ELSE NULL
+         END AS encrypted_envelopes,
          m.created_at,
          m.updated_at,
          m.deleted_at,
@@ -483,11 +505,16 @@ export async function sendMessage(
     content: string;
     messageType?: MessageContentType;
     replyToId?: string;
+    isEncrypted?: boolean;
+    encryptionVersion?: number;
+    senderDeviceId?: number;
+    encryptedEnvelopes?: EncryptedEnvelope[];
   }
 ): Promise<MessageResponse> {
   await assertConversationParticipant(conversationId, senderId);
 
-  const trimmedContent = input.content.trim();
+  const isEncrypted = Boolean(input.isEncrypted);
+  const trimmedContent = isEncrypted ? "[Encrypted message]" : input.content.trim();
 
   const { message, unhiddenRecipientIds, recipientIds } = await withTransaction(async (client) => {
     await assertMessageRequestAllowed(client, {
@@ -514,9 +541,14 @@ export async function sendMessage(
     const expiresAt = await computeMessageExpiresAt(client, conversationId);
 
     const inserted = await client.query<MessageRow>(
-      `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
+      `INSERT INTO messages (
+         conversation_id, sender_id, reply_to_id, content, message_type, expires_at,
+         is_encrypted, encryption_version, sender_device_id, encrypted_envelopes
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at,
+                 is_encrypted, encryption_version, sender_device_id, encrypted_envelopes,
+                 created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
       [
         conversationId,
         senderId,
@@ -524,6 +556,12 @@ export async function sendMessage(
         trimmedContent,
         input.messageType || "text",
         expiresAt,
+        isEncrypted,
+        isEncrypted ? (input.encryptionVersion ?? 1) : null,
+        isEncrypted ? (input.senderDeviceId ?? null) : null,
+        isEncrypted && input.encryptedEnvelopes
+          ? JSON.stringify(input.encryptedEnvelopes)
+          : null,
       ]
     );
 
@@ -599,7 +637,13 @@ export async function sendMessage(
 export async function editMessage(
   messageId: string,
   userId: string,
-  content: string
+  content: string,
+  e2ee?: {
+    isEncrypted?: boolean;
+    encryptionVersion?: number;
+    senderDeviceId?: number;
+    encryptedEnvelopes?: EncryptedEnvelope[];
+  }
 ): Promise<MessageResponse> {
   const existing = await query<{
     id: string;
@@ -643,7 +687,8 @@ export async function editMessage(
     );
   }
 
-  const trimmedContent = content.trim();
+  const isEncrypted = Boolean(e2ee?.isEncrypted);
+  const trimmedContent = isEncrypted ? "[Encrypted message]" : content.trim();
   const charDelta = countChars(trimmedContent) - countChars(message.content);
 
   const mapped = await withTransaction(async (client) => {
@@ -656,9 +701,16 @@ export async function editMessage(
 
     const updated = await client.query<MessageRow>(
       `UPDATE messages
-       SET content = $1, updated_at = NOW()
+       SET content = $1,
+           is_encrypted = COALESCE($3, is_encrypted),
+           encryption_version = COALESCE($4, encryption_version),
+           sender_device_id = COALESCE($5, sender_device_id),
+           encrypted_envelopes = COALESCE($6::jsonb, encrypted_envelopes),
+           updated_at = NOW()
        WHERE id = $2
-       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, created_at, updated_at, deleted_at,
+       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type,
+                 is_encrypted, encryption_version, sender_device_id, encrypted_envelopes,
+                 created_at, updated_at, deleted_at,
          (
            SELECT
              CASE
@@ -669,7 +721,16 @@ export async function editMessage(
            FROM message_statuses ms
            WHERE ms.message_id = messages.id
          ) AS aggregated_status`,
-      [trimmedContent, messageId]
+      [
+        trimmedContent,
+        messageId,
+        isEncrypted ? true : null,
+        isEncrypted ? (e2ee?.encryptionVersion ?? 1) : null,
+        isEncrypted ? (e2ee?.senderDeviceId ?? null) : null,
+        isEncrypted && e2ee?.encryptedEnvelopes
+          ? JSON.stringify(e2ee.encryptedEnvelopes)
+          : null,
+      ]
     );
 
     return mapMessageRow(updated.rows[0]);
