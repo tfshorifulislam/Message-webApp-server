@@ -1,27 +1,9 @@
 import { query } from "../../config/database";
 import { AppError } from "../../utils/app-error";
-import {
-  assertConversationParticipant,
-  getUserConversationIds,
-  registerConversationCleanupHook,
-} from "../conversations/conversations.service";
+import { assertConversationParticipant, getUserConversationIds, registerConversationCleanupHook,} from "../conversations/conversations.service";
 import { getActiveCallForUser } from "./calls.service";
-import {
-  assertLiveKitConfig,
-  buildGroupCallRoomName,
-  createLiveKitRoomToken,
-  deleteLiveKitRoom,
-} from "./livekit.service";
-import {
-  ActiveGroupCallSession,
-  ActiveGroupCallSummary,
-  CallRecord,
-  CallStatus,
-  CallType,
-  GroupCallConnectionStatus,
-  GroupCallParticipantInfo,
-  GroupCallParticipantState,
-} from "./calls.types";
+import { assertLiveKitConfig, buildGroupCallRoomName, createLiveKitRoomToken, deleteLiveKitRoom,} from "./livekit.service";
+import { ActiveGroupCallSession, ActiveGroupCallSummary, CallRecord,CallStatus, CallType, GroupCallConnectionStatus, GroupCallParticipantInfo, GroupCallParticipantState, } from "./calls.types";
 
 const activeGroupCallsById = new Map<string, ActiveGroupCallSession>();
 const activeGroupCallByConversation = new Map<string, string>();
@@ -73,9 +55,7 @@ function toParticipantInfo(
   };
 }
 
-export function serializeGroupCallParticipants(
-  session: ActiveGroupCallSession
-): GroupCallParticipantInfo[] {
+export function serializeGroupCallParticipants( session: ActiveGroupCallSession ): GroupCallParticipantInfo[] {
   return Array.from(session.participants.values()).map(toParticipantInfo);
 }
 
