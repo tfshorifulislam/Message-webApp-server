@@ -1,3 +1,4 @@
+import { createHmac } from "crypto";
 import config from "../../config";
 import { query } from "../../config/database";
 import { isUserOnline } from "../../sockets/presence";
@@ -72,24 +73,88 @@ function mapCallRow(row: CallRow): CallRecord {
   };
 }
 
+function expandTurnUrls(url: string): string[] {
+  const trimmed = url.trim();
+  if (!trimmed) return [];
+
+  const hasTransport = /[?&]transport=/i.test(trimmed);
+
+  if (/^turns:/i.test(trimmed)) {
+    if (hasTransport) return [trimmed];
+    const separator = trimmed.includes("?") ? "&" : "?";
+    return [`${trimmed}${separator}transport=tcp`];
+  }
+
+  if (!/^turn:/i.test(trimmed)) {
+    return [trimmed];
+  }
+
+  if (hasTransport) return [trimmed];
+
+  const base = trimmed.replace(/\?+$/, "");
+  const separator = base.includes("?") ? "&" : "?";
+  const tlsBase = base.replace(/^turn:/i, "turns:");
+  const tlsVariants = [`${tlsBase}${separator}transport=tcp`];
+
+  // Standard TURN TLS port is 5349. Include it alongside the configured port
+  // so deployments that follow the convention still get a TLS fallback.
+  if (/:3478(?=$|[?&])/.test(tlsBase)) {
+    tlsVariants.push(
+      `${tlsBase.replace(/:3478(?=$|[?&])/, ":5349")}${separator}transport=tcp`
+    );
+  }
+
+  return [
+    `${base}${separator}transport=udp`,
+    `${base}${separator}transport=tcp`,
+    ...tlsVariants,
+  ];
+}
+
+function getTurnCredentials(): {
+  username?: string;
+  credential?: string;
+} {
+  const { turnSecret, turnCredentialTtlSeconds, turnUsername, turnCredential } =
+    config.webrtc;
+
+  // coturn / Metered support time-limited credentials derived from a shared
+  // secret (the TURN REST API). Prefer this over static credentials when set.
+  if (turnSecret) {
+    const ttl = Math.min(
+      Math.max(Number(turnCredentialTtlSeconds) || 3600, 60),
+      86400
+    );
+    const username = `${Math.floor(Date.now() / 1000) + ttl}:callink`;
+    const credential = createHmac("sha1", turnSecret)
+      .update(username)
+      .digest("base64");
+    return { username, credential };
+  }
+
+  return {
+    ...(turnUsername ? { username: turnUsername } : {}),
+    ...(turnCredential ? { credential: turnCredential } : {}),
+  };
+}
+
 export function getIceServers(): IceServerConfig[] {
   const servers: IceServerConfig[] = [];
 
-  if (config.webrtc.stunServerUrl) {
-    servers.push({ urls: config.webrtc.stunServerUrl });
+  const stunUrls = Array.from(new Set(config.webrtc.stunServerUrls));
+  if (stunUrls.length > 0) {
+    servers.push({ urls: stunUrls });
   }
 
-  if (config.webrtc.turnServerUrl) {
-    const turnConfig: IceServerConfig = {
-      urls: config.webrtc.turnServerUrl,
-    };
-    if (config.webrtc.turnUsername) {
-      turnConfig.username = config.webrtc.turnUsername;
-    }
-    if (config.webrtc.turnCredential) {
-      turnConfig.credential = config.webrtc.turnCredential;
-    }
-    servers.push(turnConfig);
+  const turnUrls = Array.from(
+    new Set(config.webrtc.turnServerUrls.flatMap(expandTurnUrls))
+  );
+
+  if (turnUrls.length > 0) {
+    servers.push({
+      urls: turnUrls,
+      ...getTurnCredentials(),
+    });
   }
 
   return servers;
@@ -362,23 +427,68 @@ export async function acceptCall(
     session.receiverId
   );
 
-  const now = new Date();
   session.status = "accepted";
   session.receiverSocketId = socketId;
-  session.startedAt = now;
+  // Duration must not start when the receiver accepts. It starts once the
+  // peers report that the WebRTC connectionState is "connected".
+  session.startedAt = null;
 
   const updated = await query<CallRow>(
     `UPDATE calls
-     SET status = 'accepted', started_at = $1, updated_at = NOW()
-     WHERE id = $2
+     SET status = 'accepted', updated_at = NOW()
+     WHERE id = $1
      RETURNING *`,
-    [now, callId]
+    [callId]
   );
 
   return {
     session,
     call: mapCallRow(updated.rows[0]),
   };
+}
+
+/**
+ * Records the moment the peer connection is actually established. The call
+ * duration is measured from this timestamp, so a call that is accepted but
+ * never connects is persisted with a duration of zero.
+ */
+export async function markCallConnected(
+  callId: string,
+  userId: string
+): Promise<CallRecord | null> {
+  const session = activeCallsById.get(callId);
+  if (!session) {
+    throw new AppError("Call not found or already ended", 404, "CALL_NOT_FOUND");
+  }
+
+  if (session.callerId !== userId && session.receiverId !== userId) {
+    throw new AppError(
+      "You are not a participant of this call",
+      403,
+      "FORBIDDEN_CALL_ACTION"
+    );
+  }
+
+  if (session.status !== "accepted") {
+    throw new AppError(
+      "Call connection cannot be established before it is accepted",
+      409,
+      "INVALID_CALL_STATE"
+    );
+  }
+
+  const startedAt = session.startedAt ?? new Date();
+  session.startedAt = startedAt;
+
+  const updated = await query<CallRow>(
+    `UPDATE calls
+     SET started_at = COALESCE(started_at, $1), updated_at = NOW()
+     WHERE id = $2
+     RETURNING *`,
+    [startedAt, callId]
+  );
+
+  return updated.rows[0] ? mapCallRow(updated.rows[0]) : null;
 }
 
 export async function finalizeCall(

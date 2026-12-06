@@ -205,7 +205,8 @@ vi.mock("../src/config/database", () => ({
     }
 
     if (normalized.startsWith("UPDATE calls SET status = 'accepted'")) {
-      const [startedAt, callId] = params as [Date, string];
+      const [callId] = params as [string];
+      const now = new Date();
       return {
         rows: [
           {
@@ -215,11 +216,11 @@ vi.mock("../src/config/database", () => ({
             receiver_id: USER_B,
             call_type: "audio",
             status: "accepted",
-            started_at: startedAt,
+            started_at: null,
             ended_at: null,
             duration_seconds: 0,
-            created_at: startedAt,
-            updated_at: startedAt,
+            created_at: now,
+            updated_at: now,
           },
         ],
       };

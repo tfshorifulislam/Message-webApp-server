@@ -85,7 +85,45 @@ JWT_SECRET=your-strong-random-secret
 JWT_EXPIRES_IN=7d
 ```
 
-### 3. Google OAuth 2.0 Setup
+### 3. WebRTC / Calling Configuration
+
+1-to-1 calls use peer-to-peer WebRTC. Group calls use LiveKit.
+
+A STUN-only setup works on the same network but fails between different
+networks/NATs. Configure a TURN relay so media can be relayed when a direct
+peer-to-peer path cannot be established.
+
+- `STUN_SERVER_URLS` — comma-separated STUN URLs. Defaults to reliable public
+  STUN servers when omitted.
+- `TURN_SERVER_URLS` — comma-separated TURN base URLs. Each `turn:` URL is
+  expanded into UDP, TCP and TLS (`turns:`) variants so calls can connect when
+  UDP is blocked.
+- `TURN_USERNAME` / `TURN_CREDENTIAL` — static long-term TURN credentials.
+- `TURN_SECRET` / `TURN_CREDENTIAL_TTL_SECONDS` — optional coturn REST API
+  shared secret. When set, the server issues short-lived credentials instead of
+  using the static values.
+- `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` — LiveKit group call
+  configuration.
+
+```env
+STUN_SERVER_URLS=stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302
+# Public Open Relay TURN server (replace with your own coturn/Metered server
+# for production). Include UDP, TCP and TLS variants for restrictive networks.
+TURN_SERVER_URLS=turn:openrelay.metered.ca:80,turn:openrelay.metered.ca:443?transport=tcp,turns:openrelay.metered.ca:443?transport=tcp
+TURN_USERNAME=openrelayproject
+TURN_CREDENTIAL=openrelayproject
+# Optional: time-limited credentials via coturn REST API
+TURN_SECRET=
+TURN_CREDENTIAL_TTL_SECONDS=3600
+```
+
+Call duration semantics: the receiver accepting a call does **not** start the
+timer. The server records `started_at` only after a client reports that the
+WebRTC `connectionState` is `connected` (the `call:connected` socket event).
+If the peer connection never succeeds, the call is saved with
+`duration_seconds = 0`.
+
+### 4. Google OAuth 2.0 Setup
 
 In the Google Cloud Console:
 1. Create or select an OAuth 2.0 Client ID (Web application).
@@ -95,7 +133,7 @@ In the Google Cloud Console:
    http://localhost:8000/api/auth/google/callback
    ```
 
-### 4. PostgreSQL Setup & Migrations
+### 5. PostgreSQL Setup & Migrations
 
 Run the SQL migration script to create all tables and indexes:
 

@@ -98,6 +98,13 @@ describe("Callink 1-to-1 Calling Integration Tests", () => {
       .send({ participantId: userB.id });
 
     directConvId = convRes.body.data.id;
+
+    // New private conversations start as pending message requests; calls are
+    // blocked until the recipient accepts, so accept for the test users.
+    await request(app)
+      .post(`/api/conversations/${directConvId}/request/accept`)
+      .set("Cookie", userB.cookieHeader)
+      .set("x-csrf-token", userB.csrf);
   });
 
   afterAll(async () => {
@@ -171,6 +178,13 @@ describe("Callink 1-to-1 Calling Integration Tests", () => {
       const accepted = await acceptedPromise;
       expect(accepted.callId).toBe(callId);
 
+      // Accepting must not start the billing/duration clock.
+      const activeAfterAccept = await request(app)
+        .get("/api/calls/active")
+        .set("Cookie", userA.cookieHeader);
+      expect(activeAfterAccept.status).toBe(200);
+      expect(activeAfterAccept.body.data.startedAt).toBeNull();
+
       // Unauthorized userC cannot relay SDP offer
       const unauthOffer = await new Promise<{ ok: boolean }>((resolve) => {
         socketC.emit(
@@ -214,6 +228,11 @@ describe("Callink 1-to-1 Calling Integration Tests", () => {
         .set("x-csrf-token", userB.csrf)
         .send({ participantId: userC.id });
 
+      await request(app)
+        .post(`/api/conversations/${bcConv.body.data.id}/request/accept`)
+        .set("Cookie", userC.cookieHeader)
+        .set("x-csrf-token", userC.csrf);
+
       const busyInit = await new Promise<{ ok: boolean; error: string }>((resolve) => {
         socketC.emit(
           "call:initiate",
@@ -228,11 +247,21 @@ describe("Callink 1-to-1 Calling Integration Tests", () => {
       const endedPromise = new Promise<{ callId: string; call: { status: string } }>((resolve) => {
         socketB.once("call:ended", resolve);
       });
-      const endAck = await new Promise<{ ok: boolean; data: { status: string } }>((resolve) => {
-        socketA.emit("call:end", { callId }, (ack: { ok: boolean; data: { status: string } }) => resolve(ack));
+      const endAck = await new Promise<{
+        ok: boolean;
+        data: { status: string; durationSeconds: number; startedAt: string | null };
+      }>((resolve) => {
+        socketA.emit("call:end", { callId }, (ack: {
+          ok: boolean;
+          data: { status: string; durationSeconds: number; startedAt: string | null };
+        }) => resolve(ack));
       });
       expect(endAck.ok).toBe(true);
       expect(endAck.data.status).toBe("completed");
+      // No call:connected event was sent, so the connection never completed
+      // and the persisted duration must stay at zero.
+      expect(endAck.data.startedAt).toBeNull();
+      expect(endAck.data.durationSeconds).toBe(0);
       const ended = await endedPromise;
       expect(ended.call.status).toBe("completed");
 
@@ -241,6 +270,67 @@ describe("Callink 1-to-1 Calling Integration Tests", () => {
       socketA.close();
       socketB.close();
       socketC.close();
+    }
+  });
+
+  it("starts the call timer only after the WebRTC connection is reported connected", async () => {
+    const socketA = await connectClient(signAuthToken({ sub: userA.id, email: userA.email }));
+    const socketB = await connectClient(signAuthToken({ sub: userB.id, email: userB.email }));
+
+    try {
+      const incomingPromise = new Promise<{ call: { id: string } }>((resolve) => {
+        socketB.once("call:incoming", resolve);
+      });
+      const initAck = await new Promise<{ ok: boolean; data: { id: string } }>((resolve) => {
+        socketA.emit(
+          "call:initiate",
+          { conversationId: directConvId, callType: "audio" },
+          (ack: { ok: boolean; data: { id: string } }) => resolve(ack)
+        );
+      });
+      expect(initAck.ok).toBe(true);
+      const callId = initAck.data.id;
+      await incomingPromise;
+
+      const acceptAck = await new Promise<{ ok: boolean }>((resolve) => {
+        socketB.emit("call:accept", { callId }, (ack: { ok: boolean }) => resolve(ack));
+      });
+      expect(acceptAck.ok).toBe(true);
+
+      // Both peers report the peer connection is up; the server must treat
+      // the first report as the start and ignore the duplicate.
+      const connectedA = await new Promise<{ ok: boolean }>((resolve) => {
+        socketA.emit("call:connected", { callId }, (ack: { ok: boolean }) => resolve(ack));
+      });
+      const connectedB = await new Promise<{ ok: boolean }>((resolve) => {
+        socketB.emit("call:connected", { callId }, (ack: { ok: boolean }) => resolve(ack));
+      });
+      expect(connectedA.ok).toBe(true);
+      expect(connectedB.ok).toBe(true);
+
+      const activeAfterConnect = await request(app)
+        .get("/api/calls/active")
+        .set("Cookie", userA.cookieHeader);
+      expect(activeAfterConnect.body.data.startedAt).not.toBeNull();
+
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+
+      const endAck = await new Promise<{
+        ok: boolean;
+        data: { status: string; durationSeconds: number; startedAt: string | null };
+      }>((resolve) => {
+        socketA.emit("call:end", { callId }, (ack: {
+          ok: boolean;
+          data: { status: string; durationSeconds: number; startedAt: string | null };
+        }) => resolve(ack));
+      });
+      expect(endAck.ok).toBe(true);
+      expect(endAck.data.status).toBe("completed");
+      expect(endAck.data.startedAt).not.toBeNull();
+      expect(endAck.data.durationSeconds).toBeGreaterThanOrEqual(1);
+    } finally {
+      socketA.close();
+      socketB.close();
     }
   });
 

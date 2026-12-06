@@ -6,6 +6,7 @@ import {
   finalizeCall,
   getActiveCallForUser,
   initiateCall,
+  markCallConnected,
 } from "../modules/calls/calls.service";
 import {
   assertGroupCallRelayTargets,
@@ -86,7 +87,9 @@ export const SOCKET_EVENTS = {
   CALL_ENDED: "call:ended",
   CALL_OFFER: "call:offer",
   CALL_ANSWER: "call:answer",
+  CALL_CONNECTED: "call:connected",
   CALL_ICE_CANDIDATE: "call:ice-candidate",
+  CALL_ICE_RESTART: "call:ice-restart",
   CALL_PARTICIPANT_DISCONNECTED: "call:participant-disconnected",
   GROUP_CALL_START: "group-call:start",
   GROUP_CALL_INCOMING: "group-call:incoming",
@@ -541,6 +544,25 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
   );
 
   socket.on(
+    SOCKET_EVENTS.CALL_CONNECTED,
+    async (payload: { callId?: string }, ack) => {
+      try {
+        const { callId } = callIdPayloadSchema.parse(payload);
+        const call = await markCallConnected(callId, user.id);
+        replyAck(ack, { ok: true, data: call });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to record call connection",
+        });
+      }
+    }
+  );
+
+  socket.on(
     SOCKET_EVENTS.CALL_ICE_CANDIDATE,
     (payload: { callId?: string; candidate?: unknown }, ack) => {
       try {
@@ -562,6 +584,32 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
             error instanceof Error
               ? error.message
               : "Failed to relay ICE candidate",
+        });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.CALL_ICE_RESTART,
+    (payload: { callId?: string }, ack) => {
+      try {
+        const { callId } = callIdPayloadSchema.parse(payload);
+        const session = assertCallParticipant(callId, user.id);
+        const peerId =
+          session.callerId === user.id ? session.receiverId : session.callerId;
+
+        io.to(`user:${peerId}`).emit(SOCKET_EVENTS.CALL_ICE_RESTART, {
+          callId,
+          fromUserId: user.id,
+        });
+        replyAck(ack, { ok: true });
+      } catch (error) {
+        replyAck(ack, {
+          ok: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Failed to request ICE restart",
         });
       }
     }

@@ -13,6 +13,38 @@ function getRequiredEnv(name: string, fallbackName?: string): string {
   return value;
 }
 
+function parseUrlList(value: string | undefined): string[] {
+  if (!value) return [];
+  return Array.from(
+    new Set(
+      value
+        .split(/[\s,]+/)
+        .map((item) => item.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+const DEFAULT_STUN_SERVERS = [
+  "stun:stun.l.google.com:19302",
+  "stun:stun1.l.google.com:19302",
+  "stun:stun.cloudflare.com:3478",
+];
+
+const configuredStunServerUrls = parseUrlList(
+  process.env.STUN_SERVER_URLS || process.env.STUN_SERVER_URL
+);
+const stunServerUrls =
+  configuredStunServerUrls.length > 0
+    ? configuredStunServerUrls
+    : DEFAULT_STUN_SERVERS;
+const turnServerUrls = parseUrlList(
+  process.env.TURN_SERVER_URLS ||
+    process.env.TURN_URLS ||
+    process.env.TURN_SERVER_URL ||
+    process.env.TURN_URL
+);
+
 const nodeEnv = process.env.NODE_ENV || "development";
 const isProduction = nodeEnv === "production";
 const backendUrl = (process.env.BACKEND_URL || "http://localhost:8000").replace(/\/+$/, "");
@@ -46,10 +78,18 @@ export const config = {
     csrfName: "callink_csrf",
   },
   webrtc: {
-    stunServerUrl: process.env.STUN_SERVER_URL || "stun:stun.l.google.com:19302",
-    turnServerUrl: process.env.TURN_SERVER_URL || "",
+    stunServerUrls,
+    turnServerUrls,
+    // Backward-compatible single-value aliases.
+    stunServerUrl: stunServerUrls[0] ?? "",
+    turnServerUrl: turnServerUrls[0] ?? "",
     turnUsername: process.env.TURN_USERNAME || "",
     turnCredential: process.env.TURN_CREDENTIAL || "",
+    // When set, short-lived TURN credentials are derived from this shared
+    // secret (coturn `static-auth-secret` / TURN REST API).
+    turnSecret: process.env.TURN_SECRET || "",
+    turnCredentialTtlSeconds:
+      Number(process.env.TURN_CREDENTIAL_TTL_SECONDS) || 3600,
   },
   livekit: {
     apiKey: (process.env.LIVEKIT_API_KEY || "").trim(),
