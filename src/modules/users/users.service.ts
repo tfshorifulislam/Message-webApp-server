@@ -2,7 +2,52 @@ import { query } from "../../config/database";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
-import { OwnUserProfile, PublicUser, UpdateProfileInput } from "./users.types";
+import {
+  OwnUserProfile,
+  PublicUser,
+  UpdateProfileInput,
+  UserPrivacySettings,
+} from "./users.types";
+
+export const DEFAULT_USER_SETTINGS: UserPrivacySettings = {
+  showLastSeen: true,
+  showOnlineStatus: true,
+  showReadReceipts: true,
+  soundsEnabled: true,
+  desktopNotifications: true,
+  previewText: true,
+};
+
+function normalizeUserSettings(raw: unknown): UserPrivacySettings {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_USER_SETTINGS };
+  const obj = raw as Record<string, unknown>;
+  return {
+    showLastSeen:
+      typeof obj.showLastSeen === "boolean"
+        ? obj.showLastSeen
+        : DEFAULT_USER_SETTINGS.showLastSeen,
+    showOnlineStatus:
+      typeof obj.showOnlineStatus === "boolean"
+        ? obj.showOnlineStatus
+        : DEFAULT_USER_SETTINGS.showOnlineStatus,
+    showReadReceipts:
+      typeof obj.showReadReceipts === "boolean"
+        ? obj.showReadReceipts
+        : DEFAULT_USER_SETTINGS.showReadReceipts,
+    soundsEnabled:
+      typeof obj.soundsEnabled === "boolean"
+        ? obj.soundsEnabled
+        : DEFAULT_USER_SETTINGS.soundsEnabled,
+    desktopNotifications:
+      typeof obj.desktopNotifications === "boolean"
+        ? obj.desktopNotifications
+        : DEFAULT_USER_SETTINGS.desktopNotifications,
+    previewText:
+      typeof obj.previewText === "boolean"
+        ? obj.previewText
+        : DEFAULT_USER_SETTINGS.previewText,
+  };
+}
 
 interface UserRow {
   id: string;
@@ -11,6 +56,7 @@ interface UserRow {
   username: string;
   avatar_url: string | null;
   bio: string;
+  privacy_settings?: unknown;
   last_seen: Date;
   created_at: Date;
 }
@@ -43,12 +89,13 @@ function mapOwnProfile(row: UserRow): OwnUserProfile {
     ...mapPublicUser(row),
     email: row.email,
     createdAt: row.created_at.toISOString(),
+    settings: normalizeUserSettings(row.privacy_settings),
   };
 }
 
 export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
   const result = await query<UserRow>(
-    `SELECT id, name, email, username, avatar_url, bio, last_seen, created_at
+    `SELECT id, name, email, username, avatar_url, bio, privacy_settings, last_seen, created_at
      FROM users
      WHERE id = $1 AND is_active = TRUE`,
     [userId]
@@ -211,4 +258,61 @@ export async function updateLastSeen(userId: string): Promise<Date> {
   );
 
   return result.rows[0]?.last_seen ?? new Date();
+}
+
+
+export async function updateOwnSettings(
+  userId: string,
+  partial: Partial<UserPrivacySettings>
+): Promise<UserPrivacySettings> {
+  const current = await getOwnProfile(userId);
+  const merged = normalizeUserSettings({
+    ...(current.settings ?? DEFAULT_USER_SETTINGS),
+    ...partial,
+  });
+
+  await query(
+    `UPDATE users
+     SET privacy_settings = $1::jsonb, updated_at = NOW()
+     WHERE id = $2`,
+    [JSON.stringify(merged), userId]
+  );
+
+  return merged;
+}
+
+export async function reportUser(
+  reporterId: string,
+  reportedUserId: string,
+  input: { reason: string; details?: string; conversationId?: string }
+): Promise<{ id: string; createdAt: string }> {
+  if (reporterId === reportedUserId) {
+    throw new AppError("You cannot report yourself", 400, "INVALID_REPORT_TARGET");
+  }
+
+  const targetRes = await query<{ id: string }>(
+    `SELECT id FROM users WHERE id = $1 AND is_active = TRUE`,
+    [reportedUserId]
+  );
+  if (!targetRes.rowCount || targetRes.rowCount === 0) {
+    throw new AppError("Target user not found", 404, "USER_NOT_FOUND");
+  }
+
+  const res = await query<{ id: string; created_at: Date }>(
+    `INSERT INTO user_reports (reporter_id, reported_user_id, conversation_id, reason, details)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, created_at`,
+    [
+      reporterId,
+      reportedUserId,
+      input.conversationId ?? null,
+      input.reason,
+      input.details ?? "",
+    ]
+  );
+
+  return {
+    id: res.rows[0].id,
+    createdAt: res.rows[0].created_at.toISOString(),
+  };
 }

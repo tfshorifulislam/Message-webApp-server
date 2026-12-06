@@ -36,6 +36,8 @@ export interface ConversationSummary {
   online: boolean;
   pinned: boolean;
   muted: boolean;
+  archived: boolean;
+  disappearingTtlSeconds: number | null;
   participant: {
     id: string;
     name: string;

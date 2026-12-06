@@ -90,6 +90,28 @@ CREATE TABLE IF NOT EXISTS voice_messages (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS message_attachments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  message_id UUID NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+  conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  sender_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  file_name VARCHAR(255) NOT NULL,
+  mime_type VARCHAR(120) NOT NULL,
+  byte_size INTEGER NOT NULL,
+  attachment_data BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS device_push_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token VARCHAR(255) NOT NULL,
+  platform VARCHAR(20) NOT NULL DEFAULT 'android' CHECK (platform IN ('android', 'ios', 'web')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, token)
+);
+
 -- Message statuses table (tracks per-recipient delivery and read state)
 CREATE TABLE IF NOT EXISTS message_statuses (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -119,6 +141,9 @@ CREATE INDEX IF NOT EXISTS idx_message_statuses_user_status ON message_statuses 
 CREATE INDEX IF NOT EXISTS idx_message_statuses_message_id ON message_statuses (message_id);
 CREATE INDEX IF NOT EXISTS idx_voice_messages_message_id ON voice_messages (message_id);
 CREATE INDEX IF NOT EXISTS idx_voice_messages_conversation_id ON voice_messages (conversation_id);
+CREATE INDEX IF NOT EXISTS idx_message_attachments_message_id ON message_attachments (message_id);
+CREATE INDEX IF NOT EXISTS idx_message_attachments_conversation_id ON message_attachments (conversation_id);
+CREATE INDEX IF NOT EXISTS idx_device_push_tokens_user_id ON device_push_tokens (user_id);
 
 -- Calls table (1-to-1 audio and video call history)
 CREATE TABLE IF NOT EXISTS calls (

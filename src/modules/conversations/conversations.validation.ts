@@ -91,3 +91,12 @@ export const pinConversationSchema = z.object({
 export const muteConversationSchema = z.object({
   muted: z.boolean(),
 });
+
+
+export const archiveConversationSchema = z.object({
+  archived: z.boolean(),
+});
+
+export const disappearingConversationSchema = z.object({
+  ttlSeconds: z.number().int().min(60).max(31_536_000).nullable(),
+});

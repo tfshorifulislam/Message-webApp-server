@@ -7,8 +7,13 @@ export const REQUIRED_TABLES = [
   "conversations",
   "conversation_participants",
   "messages",
+  "message_reactions",
+  "starred_messages",
   "voice_messages",
+  "message_attachments",
   "message_statuses",
+  "device_push_tokens",
+  "user_reports",
   "calls",
   "call_participants",
   "schema_migrations",
@@ -42,10 +47,13 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         avatar_url TEXT,
         bio VARCHAR(300) NOT NULL DEFAULT '',
         is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        privacy_settings JSONB NOT NULL DEFAULT '{}'::jsonb,
         last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS privacy_settings JSONB NOT NULL DEFAULT '{}'::jsonb;
       CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
       CREATE INDEX IF NOT EXISTS idx_users_name_lower ON users (LOWER(name));
     `,
@@ -86,6 +94,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         relationship_id UUID REFERENCES user_relationships(id) ON DELETE SET NULL,
         request_status VARCHAR(20) NOT NULL DEFAULT 'accepted',
         request_initiator_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        disappearing_ttl_seconds INTEGER,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
@@ -97,7 +106,8 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS created_by UUID REFERENCES users(id) ON DELETE SET NULL,
         ADD COLUMN IF NOT EXISTS relationship_id UUID REFERENCES user_relationships(id) ON DELETE SET NULL,
         ADD COLUMN IF NOT EXISTS request_status VARCHAR(20) NOT NULL DEFAULT 'accepted',
-        ADD COLUMN IF NOT EXISTS request_initiator_id UUID REFERENCES users(id) ON DELETE SET NULL;
+        ADD COLUMN IF NOT EXISTS request_initiator_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        ADD COLUMN IF NOT EXISTS disappearing_ttl_seconds INTEGER;
       DO $$
       BEGIN
         IF NOT EXISTS (
@@ -128,6 +138,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         role VARCHAR(20) NOT NULL DEFAULT 'member',
         is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
         is_muted BOOLEAN NOT NULL DEFAULT FALSE,
+        is_archived BOOLEAN NOT NULL DEFAULT FALSE,
         is_hidden BOOLEAN NOT NULL DEFAULT FALSE,
         history_cleared_at TIMESTAMPTZ,
         joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -137,6 +148,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       ALTER TABLE conversation_participants
         ADD COLUMN IF NOT EXISTS role VARCHAR(20) NOT NULL DEFAULT 'member',
         ADD COLUMN IF NOT EXISTS is_muted BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE,
         ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN NOT NULL DEFAULT FALSE,
         ADD COLUMN IF NOT EXISTS history_cleared_at TIMESTAMPTZ;
       DO $$
@@ -168,6 +180,11 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         reply_to_id UUID REFERENCES messages(id) ON DELETE SET NULL,
         content TEXT NOT NULL,
         message_type VARCHAR(20) NOT NULL DEFAULT 'text' CHECK (message_type IN ('text', 'image', 'file', 'voice', 'system')),
+        is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+        pinned_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        pinned_at TIMESTAMPTZ,
+        forwarded_from_id UUID REFERENCES messages(id) ON DELETE SET NULL,
+        expires_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         deleted_at TIMESTAMPTZ
@@ -175,10 +192,43 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       ALTER TABLE messages
         DROP CONSTRAINT IF EXISTS messages_message_type_check;
       ALTER TABLE messages
+        ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS pinned_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS forwarded_from_id UUID REFERENCES messages(id) ON DELETE SET NULL,
+        ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+      ALTER TABLE messages
         ADD CONSTRAINT messages_message_type_check
         CHECK (message_type IN ('text', 'image', 'file', 'voice', 'system'));
       CREATE INDEX IF NOT EXISTS idx_messages_conversation_created ON messages (conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages (sender_id);
+    `,
+  },
+  {
+    table: "message_reactions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS message_reactions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        emoji VARCHAR(32) NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (message_id, user_id, emoji)
+      );
+      CREATE INDEX IF NOT EXISTS idx_message_reactions_message_id ON message_reactions (message_id);
+    `,
+  },
+  {
+    table: "starred_messages",
+    sql: `
+      CREATE TABLE IF NOT EXISTS starred_messages (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_starred_messages_user_id ON starred_messages (user_id, created_at DESC);
     `,
   },
   {
@@ -198,6 +248,54 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       );
       CREATE INDEX IF NOT EXISTS idx_voice_messages_message_id ON voice_messages (message_id);
       CREATE INDEX IF NOT EXISTS idx_voice_messages_conversation_id ON voice_messages (conversation_id);
+    `,
+  },
+  {
+    table: "message_attachments",
+    sql: `
+      CREATE TABLE IF NOT EXISTS message_attachments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        message_id UUID NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+        conversation_id UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        sender_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        file_name VARCHAR(255) NOT NULL,
+        mime_type VARCHAR(120) NOT NULL,
+        byte_size INTEGER NOT NULL,
+        attachment_data BYTEA NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_message_attachments_message_id ON message_attachments (message_id);
+      CREATE INDEX IF NOT EXISTS idx_message_attachments_conversation_id ON message_attachments (conversation_id);
+    `,
+  },
+  {
+    table: "device_push_tokens",
+    sql: `
+      CREATE TABLE IF NOT EXISTS device_push_tokens (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token VARCHAR(255) NOT NULL,
+        platform VARCHAR(20) NOT NULL DEFAULT 'android' CHECK (platform IN ('android', 'ios', 'web')),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, token)
+      );
+      CREATE INDEX IF NOT EXISTS idx_device_push_tokens_user_id ON device_push_tokens (user_id);
+    `,
+  },
+  {
+    table: "user_reports",
+    sql: `
+      CREATE TABLE IF NOT EXISTS user_reports (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        reporter_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        reported_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        conversation_id UUID REFERENCES conversations(id) ON DELETE SET NULL,
+        reason VARCHAR(120) NOT NULL,
+        details TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_reports_reported_user ON user_reports (reported_user_id, created_at DESC);
     `,
   },
   {

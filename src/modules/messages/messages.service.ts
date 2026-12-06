@@ -4,12 +4,15 @@ import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import { assertConversationParticipant } from "../conversations/conversations.service";
+import { sendPushToUsers } from "../notifications/push.service";
 import type {
   MessageRequestStatus,
   RelationshipStatus,
 } from "../conversations/conversations.types";
 import {
+  MessageAttachmentMetadata,
   MessageContentType,
+  MessageReactionSummary,
   MessageResponse,
   MessageStatusType,
   PaginatedMessages,
@@ -19,6 +22,34 @@ import {
 export const MESSAGE_REQUEST_MAX_MESSAGES = 3;
 export const MESSAGE_REQUEST_MAX_CHARS = 50;
 export const MAX_VOICE_MESSAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+const BLOCKED_ATTACHMENT_MIMES = new Set([
+  "text/html",
+  "application/javascript",
+  "text/javascript",
+  "application/x-msdownload",
+  "application/x-executable",
+  "application/x-sh",
+  "application/x-bat",
+]);
+
+export function normalizeAttachmentMimeType(rawContentType: string | undefined): string {
+  const base =
+    (rawContentType || "application/octet-stream")
+      .split(";")[0]
+      ?.trim()
+      .toLowerCase() || "application/octet-stream";
+
+  if (BLOCKED_ATTACHMENT_MIMES.has(base)) {
+    throw new AppError(
+      "This file type is not allowed for security reasons",
+      400,
+      "UNSUPPORTED_ATTACHMENT_TYPE"
+    );
+  }
+  return base;
+}
 
 const ALLOWED_VOICE_BASE_MIMES = new Set([
   "audio/webm",
@@ -216,6 +247,13 @@ interface MessageRow {
   reply_to_id: string | null;
   content: string;
   message_type: MessageContentType;
+  is_pinned?: boolean;
+  pinned_by?: string | null;
+  pinned_at?: Date | null;
+  forwarded_from_id?: string | null;
+  expires_at?: Date | null;
+  is_starred?: boolean;
+  reactions_json?: unknown;
   created_at: Date;
   updated_at: Date;
   deleted_at: Date | null;
@@ -225,6 +263,55 @@ interface MessageRow {
   voice_duration_ms?: number | string | null;
   voice_byte_size?: number | string | null;
   voice_waveform?: unknown;
+  attachment_id?: string | null;
+  attachment_file_name?: string | null;
+  attachment_mime_type?: string | null;
+  attachment_byte_size?: number | string | null;
+}
+
+function parseReactionsJson(raw: unknown): MessageReactionSummary[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is MessageReactionSummary =>
+      Boolean(item && typeof item === "object" && "emoji" in item)
+    )
+    .map((item) => ({
+      emoji: String(item.emoji),
+      count: Number(item.count || 0),
+      userIds: Array.isArray(item.userIds) ? item.userIds.map(String) : [],
+      reactedByMe: Boolean(item.reactedByMe),
+    }));
+}
+
+async function computeMessageExpiresAt(
+  client: PoolClient,
+  conversationId: string
+): Promise<Date | null> {
+  const res = await client.query<{ disappearing_ttl_seconds: number | null }>(
+    `SELECT disappearing_ttl_seconds FROM conversations WHERE id = $1`,
+    [conversationId]
+  );
+  const ttl = res.rows[0]?.disappearing_ttl_seconds;
+  if (!ttl || ttl <= 0) return null;
+  return new Date(Date.now() + ttl * 1000);
+}
+
+function buildAttachmentMetadata(row: MessageRow): MessageAttachmentMetadata | null {
+  if (
+    row.deleted_at ||
+    !row.attachment_id ||
+    !row.attachment_file_name ||
+    !row.attachment_mime_type
+  ) {
+    return null;
+  }
+  return {
+    id: row.attachment_id,
+    fileName: row.attachment_file_name,
+    mimeType: row.attachment_mime_type,
+    byteSize: Math.max(0, Number(row.attachment_byte_size || 0)),
+    url: `/messages/attachments/${row.attachment_id}`,
+  };
 }
 
 function buildVoiceMetadata(row: MessageRow): VoiceMessageMetadata | null {
@@ -243,6 +330,8 @@ function buildVoiceMetadata(row: MessageRow): VoiceMessageMetadata | null {
 
 function mapMessageRow(row: MessageRow): MessageResponse {
   const voice = buildVoiceMetadata(row);
+  const attachment = buildAttachmentMetadata(row);
+  const reactions = parseReactionsJson(row.reactions_json);
   return {
     id: row.id,
     conversationId: row.conversation_id,
@@ -251,6 +340,15 @@ function mapMessageRow(row: MessageRow): MessageResponse {
     content: row.deleted_at ? "This message was deleted" : row.content,
     messageType: row.message_type,
     ...(voice ? { voice } : {}),
+    ...(attachment ? { attachment } : {}),
+    reactions,
+    isPinned: Boolean(row.is_pinned),
+    pinnedBy: row.pinned_by ?? null,
+    pinnedAt: row.pinned_at ? row.pinned_at.toISOString() : null,
+    isStarred: Boolean(row.is_starred),
+    forwardedFromId: row.forwarded_from_id ?? null,
+    isForwarded: Boolean(row.forwarded_from_id),
+    expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
     status: row.aggregated_status || "sent",
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -273,7 +371,8 @@ export async function getConversationMessages(
        ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
      WHERE m.conversation_id = $1
        AND cp_self.is_hidden = FALSE
-       AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)`,
+       AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
+       AND (m.expires_at IS NULL OR m.expires_at > NOW())`,
     [conversationId, currentUserId]
   );
 
@@ -290,14 +389,48 @@ export async function getConversationMessages(
          m.reply_to_id,
          m.content,
          m.message_type,
+         m.is_pinned,
+         m.pinned_by,
+         m.pinned_at,
+         m.forwarded_from_id,
+         m.expires_at,
          m.created_at,
          m.updated_at,
          m.deleted_at,
+         EXISTS (
+           SELECT 1 FROM starred_messages sm
+           WHERE sm.message_id = m.id AND sm.user_id = $2
+         ) AS is_starred,
+         COALESCE((
+           SELECT json_agg(
+             json_build_object(
+               'emoji', r_agg.emoji,
+               'count', r_agg.cnt,
+               'userIds', r_agg.user_ids,
+               'reactedByMe', ($2::uuid = ANY(r_agg.user_ids))
+             )
+             ORDER BY r_agg.first_at ASC
+           )
+           FROM (
+             SELECT
+               mr.emoji,
+               COUNT(*)::int AS cnt,
+               ARRAY_AGG(mr.user_id ORDER BY mr.created_at ASC) AS user_ids,
+               MIN(mr.created_at) AS first_at
+             FROM message_reactions mr
+             WHERE mr.message_id = m.id
+             GROUP BY mr.emoji
+           ) r_agg
+         ), '[]'::json) AS reactions_json,
          vm.id AS voice_id,
          vm.mime_type AS voice_mime_type,
          vm.duration_ms AS voice_duration_ms,
          vm.byte_size AS voice_byte_size,
          vm.waveform AS voice_waveform,
+         ma.id AS attachment_id,
+         ma.file_name AS attachment_file_name,
+         ma.mime_type AS attachment_mime_type,
+         ma.byte_size AS attachment_byte_size,
          CASE
            WHEN m.sender_id = $2 THEN (
              SELECT
@@ -318,11 +451,13 @@ export async function getConversationMessages(
          END AS aggregated_status
        FROM messages m
        LEFT JOIN voice_messages vm ON vm.message_id = m.id
+       LEFT JOIN message_attachments ma ON ma.message_id = m.id
        JOIN conversation_participants cp_self
          ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
        WHERE m.conversation_id = $1
          AND cp_self.is_hidden = FALSE
          AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
+         AND (m.expires_at IS NULL OR m.expires_at > NOW())
        ORDER BY m.created_at DESC
        LIMIT $3 OFFSET $4
      ) sub
@@ -354,7 +489,7 @@ export async function sendMessage(
 
   const trimmedContent = input.content.trim();
 
-  const { message, unhiddenRecipientIds } = await withTransaction(async (client) => {
+  const { message, unhiddenRecipientIds, recipientIds } = await withTransaction(async (client) => {
     await assertMessageRequestAllowed(client, {
       conversationId,
       userId: senderId,
@@ -376,16 +511,19 @@ export async function sendMessage(
       }
     }
 
+    const expiresAt = await computeMessageExpiresAt(client, conversationId);
+
     const inserted = await client.query<MessageRow>(
-      `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
+      `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
       [
         conversationId,
         senderId,
         input.replyToId || null,
         trimmedContent,
         input.messageType || "text",
+        expiresAt,
       ]
     );
 
@@ -432,6 +570,7 @@ export async function sendMessage(
     return {
       message: mapMessageRow(createdMessage),
       unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
+      recipientIds: participants.rows.map((r) => r.user_id),
     };
   });
 
@@ -442,6 +581,17 @@ export async function sendMessage(
     }
     io.to(`conversation:${conversationId}`).emit("message:new", message);
   }
+
+  void sendPushToUsers(
+    recipientIds,
+    {
+      title: "New message on Callink",
+      body: "You have a new message",
+      data: { type: "message", conversationId, messageId: message.id },
+      channelId: "messages",
+    },
+    { conversationId, excludeMuted: true }
+  );
 
   return message;
 }
@@ -787,7 +937,7 @@ export async function sendVoiceMessage(
   const waveform = normalizeVoiceWaveform(input.waveform ?? []);
   const durationMs = Math.max(0, Math.min(600_000, Math.round(input.durationMs)));
 
-  const { message, unhiddenRecipientIds } = await withTransaction(async (client) => {
+  const { message, unhiddenRecipientIds, recipientIds } = await withTransaction(async (client) => {
     await assertMessageRequestAllowed(client, {
       conversationId,
       userId: senderId,
@@ -809,11 +959,13 @@ export async function sendVoiceMessage(
       }
     }
 
+    const expiresAt = await computeMessageExpiresAt(client, conversationId);
+
     const inserted = await client.query<MessageRow>(
-      `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type)
-       VALUES ($1, $2, $3, $4, 'voice')
-       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
-      [conversationId, senderId, input.replyToId || null, "Voice message"]
+      `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at)
+       VALUES ($1, $2, $3, $4, 'voice', $5)
+       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
+      [conversationId, senderId, input.replyToId || null, "Voice message", expiresAt]
     );
 
     const createdMessage = inserted.rows[0];
@@ -889,6 +1041,7 @@ export async function sendVoiceMessage(
     return {
       message: mapMessageRow(createdMessage),
       unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
+      recipientIds: participants.rows.map((r) => r.user_id),
     };
   });
 
@@ -899,6 +1052,17 @@ export async function sendVoiceMessage(
     }
     io.to(`conversation:${conversationId}`).emit("message:new", message);
   }
+
+  void sendPushToUsers(
+    recipientIds,
+    {
+      title: "New message on Callink",
+      body: "You have a new message",
+      data: { type: "message", conversationId, messageId: message.id },
+      channelId: "messages",
+    },
+    { conversationId, excludeMuted: true }
+  );
 
   return message;
 }
@@ -961,4 +1125,675 @@ export async function getVoiceRecordingForUser(
       ? row.audio_data
       : Buffer.from(row.audio_data),
   };
+}
+
+export async function sendAttachmentMessage(
+  conversationId: string,
+  senderId: string,
+  input: {
+    fileBuffer: Buffer;
+    fileName: string;
+    mimeType: string;
+    replyToId?: string;
+  }
+): Promise<MessageResponse> {
+  await assertConversationParticipant(conversationId, senderId);
+
+  if (!Buffer.isBuffer(input.fileBuffer) || input.fileBuffer.length === 0) {
+    throw new AppError("Attachment file cannot be empty", 400, "EMPTY_ATTACHMENT");
+  }
+
+  if (input.fileBuffer.length > MAX_ATTACHMENT_BYTES) {
+    throw new AppError(
+      "Attachment exceeds maximum size of 10 MB",
+      413,
+      "ATTACHMENT_TOO_LARGE"
+    );
+  }
+
+  const normalizedMime = normalizeAttachmentMimeType(input.mimeType);
+  const safeFileName =
+    input.fileName.replace(/[\r\n"\\/]+/g, "_").trim().slice(0, 200) ||
+    "attachment";
+  const messageType: MessageContentType = normalizedMime.startsWith("image/")
+    ? "image"
+    : "file";
+
+  const { message, unhiddenRecipientIds, recipientIds } = await withTransaction(
+    async (client) => {
+      await assertMessageRequestAllowed(client, {
+        conversationId,
+        userId: senderId,
+        additionalMessages: 1,
+        charDelta: 0,
+      });
+
+      if (input.replyToId) {
+        const replyCheck = await client.query<{ id: string }>(
+          "SELECT id FROM messages WHERE id = $1 AND conversation_id = $2",
+          [input.replyToId, conversationId]
+        );
+        if (!replyCheck.rowCount || replyCheck.rowCount === 0) {
+          throw new AppError(
+            "Replied message not found in this conversation",
+            404,
+            "REPLY_MESSAGE_NOT_FOUND"
+          );
+        }
+      }
+
+      const expiresAt = await computeMessageExpiresAt(client, conversationId);
+
+      const inserted = await client.query<MessageRow>(
+        `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
+        [conversationId, senderId, input.replyToId || null, safeFileName, messageType, expiresAt]
+      );
+
+      const createdMessage = inserted.rows[0];
+
+      const attInserted = await client.query<{
+        id: string;
+        file_name: string;
+        mime_type: string;
+        byte_size: number;
+      }>(
+        `INSERT INTO message_attachments (
+           message_id, conversation_id, sender_id, file_name, mime_type, byte_size, attachment_data
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, file_name, mime_type, byte_size`,
+        [
+          createdMessage.id,
+          conversationId,
+          senderId,
+          safeFileName,
+          normalizedMime,
+          input.fileBuffer.length,
+          input.fileBuffer,
+        ]
+      );
+
+      const attRow = attInserted.rows[0];
+      createdMessage.attachment_id = attRow.id;
+      createdMessage.attachment_file_name = attRow.file_name;
+      createdMessage.attachment_mime_type = attRow.mime_type;
+      createdMessage.attachment_byte_size = attRow.byte_size;
+
+      const unhiddenRes = await client.query<{ user_id: string }>(
+        `UPDATE conversation_participants
+         SET is_hidden = FALSE
+         WHERE conversation_id = $1 AND user_id != $2 AND is_hidden = TRUE
+         RETURNING user_id`,
+        [conversationId, senderId]
+      );
+
+      const participants = await client.query<{ user_id: string }>(
+        "SELECT user_id FROM conversation_participants WHERE conversation_id = $1 AND user_id != $2",
+        [conversationId, senderId]
+      );
+
+      let overallStatus: MessageStatusType = "sent";
+      for (const participant of participants.rows) {
+        const recipientStatus: MessageStatusType = isUserOnline(participant.user_id)
+          ? "delivered"
+          : "sent";
+
+        if (recipientStatus === "delivered") {
+          overallStatus = "delivered";
+        }
+
+        await client.query(
+          `INSERT INTO message_statuses (message_id, user_id, status)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (message_id, user_id) DO NOTHING`,
+          [createdMessage.id, participant.user_id, recipientStatus]
+        );
+      }
+
+      await client.query(
+        "UPDATE conversations SET updated_at = NOW() WHERE id = $1",
+        [conversationId]
+      );
+
+      createdMessage.aggregated_status = overallStatus;
+      return {
+        message: mapMessageRow(createdMessage),
+        unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
+        recipientIds: participants.rows.map((r) => r.user_id),
+      };
+    }
+  );
+
+  const io = getSocketIO();
+  if (io) {
+    for (const uid of unhiddenRecipientIds) {
+      io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
+    }
+    io.to(`conversation:${conversationId}`).emit("message:new", message);
+  }
+
+  void sendPushToUsers(
+    recipientIds,
+    {
+      title: "New message on Callink",
+      body: messageType === "image" ? "Sent an image" : "Sent a file",
+      data: { type: "message", conversationId, messageId: message.id },
+      channelId: "messages",
+    },
+    { conversationId, excludeMuted: true }
+  );
+
+  return message;
+}
+
+export async function getAttachmentForUser(
+  attachmentId: string,
+  userId: string
+): Promise<{
+  id: string;
+  fileName: string;
+  mimeType: string;
+  byteSize: number;
+  data: Buffer;
+}> {
+  const result = await query<{
+    id: string;
+    file_name: string;
+    mime_type: string;
+    byte_size: number;
+    attachment_data: Buffer;
+    deleted_at: Date | null;
+    is_hidden: boolean;
+    history_cleared_at: Date | null;
+    message_created_at: Date;
+  }>(
+    `SELECT
+       ma.id,
+       ma.file_name,
+       ma.mime_type,
+       ma.byte_size,
+       ma.attachment_data,
+       m.deleted_at,
+       cp.is_hidden,
+       cp.history_cleared_at,
+       m.created_at AS message_created_at
+     FROM message_attachments ma
+     JOIN messages m ON m.id = ma.message_id
+     JOIN conversation_participants cp
+       ON cp.conversation_id = ma.conversation_id AND cp.user_id = $2
+     WHERE ma.id = $1`,
+    [attachmentId, userId]
+  );
+
+  const row = result.rows[0];
+  if (
+    !row ||
+    row.deleted_at ||
+    row.is_hidden ||
+    (row.history_cleared_at && row.message_created_at <= row.history_cleared_at)
+  ) {
+    throw new AppError("Attachment not found", 404, "ATTACHMENT_NOT_FOUND");
+  }
+
+  return {
+    id: row.id,
+    fileName: row.file_name,
+    mimeType: row.mime_type,
+    byteSize: Number(row.byte_size),
+    data: Buffer.isBuffer(row.attachment_data)
+      ? row.attachment_data
+      : Buffer.from(row.attachment_data),
+  };
+}
+
+
+async function getMessageAccessRow(messageId: string, userId: string) {
+  const res = await query<{
+    id: string;
+    conversation_id: string;
+    sender_id: string;
+    content: string;
+    message_type: MessageContentType;
+    deleted_at: Date | null;
+    expires_at: Date | null;
+  }>(
+    `SELECT m.id, m.conversation_id, m.sender_id, m.content, m.message_type, m.deleted_at, m.expires_at
+     FROM messages m
+     JOIN conversation_participants cp
+       ON cp.conversation_id = m.conversation_id AND cp.user_id = $2
+     WHERE m.id = $1
+       AND cp.is_hidden = FALSE
+       AND (cp.history_cleared_at IS NULL OR m.created_at > cp.history_cleared_at)
+       AND (m.expires_at IS NULL OR m.expires_at > NOW())`,
+    [messageId, userId]
+  );
+
+  const row = res.rows[0];
+  if (!row) {
+    throw new AppError("Message not found", 404, "MESSAGE_NOT_FOUND");
+  }
+  return row;
+}
+
+async function getAggregatedReactionsForMessage(
+  messageId: string,
+  currentUserId: string
+): Promise<MessageReactionSummary[]> {
+  const res = await query<{
+    emoji: string;
+    count: number;
+    user_ids: string[];
+  }>(
+    `SELECT
+       emoji,
+       COUNT(*)::int AS count,
+       ARRAY_AGG(user_id ORDER BY created_at ASC) AS user_ids
+     FROM message_reactions
+     WHERE message_id = $1
+     GROUP BY emoji
+     ORDER BY MIN(created_at) ASC`,
+    [messageId]
+  );
+
+  return res.rows.map((r) => ({
+    emoji: r.emoji,
+    count: Number(r.count || 0),
+    userIds: Array.isArray(r.user_ids) ? r.user_ids : [],
+    reactedByMe: Array.isArray(r.user_ids) && r.user_ids.includes(currentUserId),
+  }));
+}
+
+export async function toggleMessageReaction(
+  messageId: string,
+  userId: string,
+  emoji: string
+): Promise<{
+  messageId: string;
+  conversationId: string;
+  reactions: MessageReactionSummary[];
+}> {
+  const msg = await getMessageAccessRow(messageId, userId);
+  if (msg.deleted_at) {
+    throw new AppError("Cannot react to a deleted message", 400, "MESSAGE_DELETED");
+  }
+
+  const existing = await query<{ id: string }>(
+    `SELECT id FROM message_reactions
+     WHERE message_id = $1 AND user_id = $2 AND emoji = $3`,
+    [messageId, userId, emoji]
+  );
+
+  if (existing.rowCount && existing.rowCount > 0) {
+    await query(
+      `DELETE FROM message_reactions WHERE id = $1`,
+      [existing.rows[0].id]
+    );
+  } else {
+    await query(
+      `INSERT INTO message_reactions (message_id, user_id, emoji)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (message_id, user_id, emoji) DO NOTHING`,
+      [messageId, userId, emoji]
+    );
+  }
+
+  const reactions = await getAggregatedReactionsForMessage(messageId, userId);
+
+  const io = getSocketIO();
+  if (io) {
+    io.to(`conversation:${msg.conversation_id}`).emit("message:reaction:updated", {
+      messageId,
+      conversationId: msg.conversation_id,
+      reactions: reactions.map(({ emoji: e, count, userIds }) => ({
+        emoji: e,
+        count,
+        userIds,
+      })),
+    });
+  }
+
+  return { messageId, conversationId: msg.conversation_id, reactions };
+}
+
+export async function removeMessageReaction(
+  messageId: string,
+  userId: string,
+  emoji: string
+): Promise<{
+  messageId: string;
+  conversationId: string;
+  reactions: MessageReactionSummary[];
+}> {
+  const msg = await getMessageAccessRow(messageId, userId);
+  await query(
+    `DELETE FROM message_reactions
+     WHERE message_id = $1 AND user_id = $2 AND emoji = $3`,
+    [messageId, userId, emoji]
+  );
+  const reactions = await getAggregatedReactionsForMessage(messageId, userId);
+
+  const io = getSocketIO();
+  if (io) {
+    io.to(`conversation:${msg.conversation_id}`).emit("message:reaction:updated", {
+      messageId,
+      conversationId: msg.conversation_id,
+      reactions: reactions.map(({ emoji: e, count, userIds }) => ({
+        emoji: e,
+        count,
+        userIds,
+      })),
+    });
+  }
+
+  return { messageId, conversationId: msg.conversation_id, reactions };
+}
+
+export async function setMessagePinned(
+  messageId: string,
+  userId: string,
+  pinned: boolean
+): Promise<{
+  messageId: string;
+  conversationId: string;
+  isPinned: boolean;
+  pinnedBy: string | null;
+  pinnedAt: string | null;
+}> {
+  const msg = await getMessageAccessRow(messageId, userId);
+  if (msg.deleted_at) {
+    throw new AppError("Cannot pin a deleted message", 400, "MESSAGE_DELETED");
+  }
+
+  const updated = await query<{
+    is_pinned: boolean;
+    pinned_by: string | null;
+    pinned_at: Date | null;
+  }>(
+    `UPDATE messages
+     SET is_pinned = $2,
+         pinned_by = CASE WHEN $2 THEN $3::uuid ELSE NULL END,
+         pinned_at = CASE WHEN $2 THEN NOW() ELSE NULL END
+     WHERE id = $1
+     RETURNING is_pinned, pinned_by, pinned_at`,
+    [messageId, pinned, userId]
+  );
+
+  const row = updated.rows[0];
+  const payload = {
+    messageId,
+    conversationId: msg.conversation_id,
+    isPinned: Boolean(row?.is_pinned),
+    pinnedBy: row?.pinned_by ?? null,
+    pinnedAt: row?.pinned_at ? row.pinned_at.toISOString() : null,
+  };
+
+  const io = getSocketIO();
+  if (io) {
+    io.to(`conversation:${msg.conversation_id}`).emit("message:pin:updated", payload);
+  }
+
+  return payload;
+}
+
+export async function starMessage(
+  messageId: string,
+  userId: string,
+  starred: boolean
+): Promise<{ messageId: string; isStarred: boolean }> {
+  await getMessageAccessRow(messageId, userId);
+  if (starred) {
+    await query(
+      `INSERT INTO starred_messages (user_id, message_id)
+       VALUES ($1, $2)
+       ON CONFLICT (user_id, message_id) DO NOTHING`,
+      [userId, messageId]
+    );
+  } else {
+    await query(
+      `DELETE FROM starred_messages WHERE user_id = $1 AND message_id = $2`,
+      [userId, messageId]
+    );
+  }
+  return { messageId, isStarred: starred };
+}
+
+export async function listStarredMessages(userId: string): Promise<MessageResponse[]> {
+  const result = await query<MessageRow>(
+    `SELECT
+       m.id,
+       m.conversation_id,
+       m.sender_id,
+       m.reply_to_id,
+       m.content,
+       m.message_type,
+       m.is_pinned,
+       m.pinned_by,
+       m.pinned_at,
+       m.forwarded_from_id,
+       m.expires_at,
+       m.created_at,
+       m.updated_at,
+       m.deleted_at,
+       TRUE AS is_starred,
+       '[]'::json AS reactions_json,
+       vm.id AS voice_id,
+       vm.mime_type AS voice_mime_type,
+       vm.duration_ms AS voice_duration_ms,
+       vm.byte_size AS voice_byte_size,
+       vm.waveform AS voice_waveform,
+       ma.id AS attachment_id,
+       ma.file_name AS attachment_file_name,
+       ma.mime_type AS attachment_mime_type,
+       ma.byte_size AS attachment_byte_size,
+       'read'::text AS aggregated_status
+     FROM starred_messages sm
+     JOIN messages m ON m.id = sm.message_id
+     JOIN conversation_participants cp
+       ON cp.conversation_id = m.conversation_id AND cp.user_id = $1
+     LEFT JOIN voice_messages vm ON vm.message_id = m.id
+     LEFT JOIN message_attachments ma ON ma.message_id = m.id
+     WHERE sm.user_id = $1
+       AND m.deleted_at IS NULL
+       AND cp.is_hidden = FALSE
+       AND (cp.history_cleared_at IS NULL OR m.created_at > cp.history_cleared_at)
+       AND (m.expires_at IS NULL OR m.expires_at > NOW())
+     ORDER BY sm.created_at DESC
+     LIMIT 100`,
+    [userId]
+  );
+
+  return result.rows.map(mapMessageRow);
+}
+
+export async function forwardMessage(
+  sourceMessageId: string,
+  senderId: string,
+  targetConversationIds: string[]
+): Promise<MessageResponse[]> {
+  const source = await getMessageAccessRow(sourceMessageId, senderId);
+  if (source.deleted_at) {
+    throw new AppError("Cannot forward a deleted message", 400, "MESSAGE_DELETED");
+  }
+
+  const voiceSource =
+    source.message_type === "voice"
+      ? await query<{
+          mime_type: string;
+          duration_ms: number;
+          byte_size: number;
+          waveform: unknown;
+          audio_data: Buffer;
+        }>(
+          `SELECT mime_type, duration_ms, byte_size, waveform, audio_data
+           FROM voice_messages WHERE message_id = $1`,
+          [sourceMessageId]
+        )
+      : null;
+
+  const attachmentSource =
+    source.message_type === "image" || source.message_type === "file"
+      ? await query<{
+          file_name: string;
+          mime_type: string;
+          byte_size: number;
+          attachment_data: Buffer;
+        }>(
+          `SELECT file_name, mime_type, byte_size, attachment_data
+           FROM message_attachments WHERE message_id = $1`,
+          [sourceMessageId]
+        )
+      : null;
+
+  const uniqueTargets = Array.from(new Set(targetConversationIds));
+  const createdMessages: MessageResponse[] = [];
+
+  for (const targetConvId of uniqueTargets) {
+    await assertConversationParticipant(targetConvId, senderId);
+
+    const { message, unhiddenRecipientIds } = await withTransaction(
+      async (client) => {
+        await assertMessageRequestAllowed(client, {
+          conversationId: targetConvId,
+          userId: senderId,
+          additionalMessages: 1,
+          charDelta: countChars(source.content),
+        });
+
+        const expiresAt = await computeMessageExpiresAt(client, targetConvId);
+        const inserted = await client.query<MessageRow>(
+          `INSERT INTO messages (
+             conversation_id, sender_id, content, message_type, forwarded_from_id, expires_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, forwarded_from_id, expires_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
+          [
+            targetConvId,
+            senderId,
+            source.content,
+            source.message_type,
+            source.id,
+            expiresAt,
+          ]
+        );
+        const created = inserted.rows[0];
+
+        if (voiceSource?.rows[0]) {
+          const vs = voiceSource.rows[0];
+          const vIns = await client.query<{
+            id: string;
+            mime_type: string;
+            duration_ms: number;
+            byte_size: number;
+            waveform: unknown;
+          }>(
+            `INSERT INTO voice_messages (
+               message_id, conversation_id, sender_id, mime_type, byte_size, duration_ms, waveform, audio_data
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+             RETURNING id, mime_type, duration_ms, byte_size, waveform`,
+            [
+              created.id,
+              targetConvId,
+              senderId,
+              vs.mime_type,
+              vs.byte_size,
+              vs.duration_ms,
+              JSON.stringify(vs.waveform),
+              vs.audio_data,
+            ]
+          );
+          const vr = vIns.rows[0];
+          created.voice_id = vr.id;
+          created.voice_mime_type = vr.mime_type;
+          created.voice_duration_ms = vr.duration_ms;
+          created.voice_byte_size = vr.byte_size;
+          created.voice_waveform = vr.waveform;
+        }
+
+        if (attachmentSource?.rows[0]) {
+          const att = attachmentSource.rows[0];
+          const aIns = await client.query<{
+            id: string;
+            file_name: string;
+            mime_type: string;
+            byte_size: number;
+          }>(
+            `INSERT INTO message_attachments (
+               message_id, conversation_id, sender_id, file_name, mime_type, byte_size, attachment_data
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING id, file_name, mime_type, byte_size`,
+            [
+              created.id,
+              targetConvId,
+              senderId,
+              att.file_name,
+              att.mime_type,
+              att.byte_size,
+              att.attachment_data,
+            ]
+          );
+          const ar = aIns.rows[0];
+          created.attachment_id = ar.id;
+          created.attachment_file_name = ar.file_name;
+          created.attachment_mime_type = ar.mime_type;
+          created.attachment_byte_size = ar.byte_size;
+        }
+
+        const unhiddenRes = await client.query<{ user_id: string }>(
+          `UPDATE conversation_participants
+           SET is_hidden = FALSE
+           WHERE conversation_id = $1 AND user_id != $2 AND is_hidden = TRUE
+           RETURNING user_id`,
+          [targetConvId, senderId]
+        );
+
+        const participants = await client.query<{ user_id: string }>(
+          `SELECT user_id FROM conversation_participants WHERE conversation_id = $1 AND user_id != $2`,
+          [targetConvId, senderId]
+        );
+
+        let overallStatus: MessageStatusType = "sent";
+        for (const participant of participants.rows) {
+          const recipientStatus: MessageStatusType = isUserOnline(participant.user_id)
+            ? "delivered"
+            : "sent";
+          if (recipientStatus === "delivered") {
+            overallStatus = "delivered";
+          }
+          await client.query(
+            `INSERT INTO message_statuses (message_id, user_id, status)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (message_id, user_id) DO NOTHING`,
+            [created.id, participant.user_id, recipientStatus]
+          );
+        }
+
+        await client.query(
+          `UPDATE conversations SET updated_at = NOW() WHERE id = $1`,
+          [targetConvId]
+        );
+
+        created.aggregated_status = overallStatus;
+        return {
+          message: mapMessageRow(created),
+          unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
+        };
+      }
+    );
+
+    const io = getSocketIO();
+    if (io) {
+      for (const uid of unhiddenRecipientIds) {
+        io.in(`user:${uid}`).socketsJoin(`conversation:${targetConvId}`);
+      }
+      io.to(`conversation:${targetConvId}`).emit("message:new", message);
+    }
+
+    createdMessages.push(message);
+  }
+
+  return createdMessages;
 }

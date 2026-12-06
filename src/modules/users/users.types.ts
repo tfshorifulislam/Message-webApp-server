@@ -1,3 +1,12 @@
+export interface UserPrivacySettings {
+  showLastSeen: boolean;
+  showOnlineStatus: boolean;
+  showReadReceipts: boolean;
+  soundsEnabled: boolean;
+  desktopNotifications: boolean;
+  previewText: boolean;
+}
+
 export interface PublicUser {
   id: string;
   name: string;
@@ -13,6 +22,7 @@ export interface PublicUser {
 export interface OwnUserProfile extends PublicUser {
   email: string;
   createdAt: string;
+  settings?: UserPrivacySettings;
 }
 
 export interface UpdateProfileInput {

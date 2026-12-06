@@ -14,6 +14,8 @@ import {
   listUserConversations,
   rejectMessageRequest,
   removeGroupParticipant,
+  setConversationArchived,
+  setConversationDisappearing,
   setConversationMuted,
   setConversationPinned,
   updateGroupConversation,
@@ -221,3 +223,39 @@ export const rejectMessageRequestHandler = asyncHandler(async (req: Request, res
     message: "Message request declined",
   });
 });
+
+
+export const archiveConversationHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const conversationId = String(req.params.conversationId);
+    const archived = Boolean(req.body.archived);
+
+    await setConversationArchived(conversationId, authUser.id, archived);
+
+    res.status(200).json({
+      success: true,
+      data: { conversationId, archived },
+    });
+  }
+);
+
+export const disappearingConversationHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const conversationId = String(req.params.conversationId);
+    const ttlSeconds =
+      req.body.ttlSeconds === null ? null : Number(req.body.ttlSeconds);
+
+    const data = await setConversationDisappearing(
+      conversationId,
+      authUser.id,
+      ttlSeconds
+    );
+
+    res.status(200).json({
+      success: true,
+      data,
+    });
+  }
+);

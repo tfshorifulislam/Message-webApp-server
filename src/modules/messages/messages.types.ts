@@ -10,6 +10,21 @@ export interface VoiceMessageMetadata {
   url: string;
 }
 
+export interface MessageAttachmentMetadata {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  byteSize: number;
+  url: string;
+}
+
+export interface MessageReactionSummary {
+  emoji: string;
+  count: number;
+  userIds: string[];
+  reactedByMe: boolean;
+}
+
 export interface MessageResponse {
   id: string;
   conversationId: string;
@@ -18,6 +33,15 @@ export interface MessageResponse {
   content: string;
   messageType: MessageContentType;
   voice?: VoiceMessageMetadata | null;
+  attachment?: MessageAttachmentMetadata | null;
+  reactions?: MessageReactionSummary[];
+  isPinned?: boolean;
+  pinnedBy?: string | null;
+  pinnedAt?: string | null;
+  isStarred?: boolean;
+  forwardedFromId?: string | null;
+  isForwarded?: boolean;
+  expiresAt?: string | null;
   status: MessageStatusType;
   createdAt: string;
   updatedAt: string;

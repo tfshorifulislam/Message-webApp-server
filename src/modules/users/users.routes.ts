@@ -7,13 +7,21 @@ import {
   getContactsHandler,
   getMe,
   getUserByUsernameHandler,
+  registerPushTokenHandler,
+  reportUserHandler,
   searchUsersHandler,
   unblockUserHandler,
+  unregisterPushTokenHandler,
   updateMe,
+  updateMySettingsHandler,
 } from "./users.controller";
 import {
+  registerPushTokenSchema,
+  reportUserSchema,
   searchUsersQuerySchema,
+  unregisterPushTokenSchema,
   updateProfileSchema,
+  updateUserSettingsSchema,
   userIdParamSchema,
   usernameParamSchema,
 } from "./users.validation";
@@ -24,11 +32,19 @@ router.use(authenticate);
 
 router.get("/me", getMe);
 router.patch("/me", validate({ body: updateProfileSchema }), updateMe);
+router.patch("/me/settings", validate({ body: updateUserSettingsSchema }), updateMySettingsHandler);
 router.get("/search", validate({ query: searchUsersQuerySchema }), searchUsersHandler);
 router.get("/contacts", getContactsHandler);
 router.get("/blocked", getBlockedUsersHandler);
+router.post("/push-token", validate({ body: registerPushTokenSchema }), registerPushTokenHandler);
+router.delete("/push-token", validate({ body: unregisterPushTokenSchema }), unregisterPushTokenHandler);
 router.post("/:userId/block", validate({ params: userIdParamSchema }), blockUserHandler);
 router.delete("/:userId/block", validate({ params: userIdParamSchema }), unblockUserHandler);
+router.post(
+  "/:userId/report",
+  validate({ params: userIdParamSchema, body: reportUserSchema }),
+  reportUserHandler
+);
 router.get("/:username", validate({ params: usernameParamSchema }), getUserByUsernameHandler);
 
 export default router;

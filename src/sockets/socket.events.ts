@@ -46,6 +46,7 @@ import {
   sendMessage,
 } from "../modules/messages/messages.service";
 import { sendMessageSchema } from "../modules/messages/messages.validation";
+import { sendPushToUsers } from "../modules/notifications/push.service";
 import { updateLastSeen } from "../modules/users/users.service";
 import { addOnlineSocket, removeOnlineSocket } from "./presence";
 
@@ -301,6 +302,21 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
         }
 
         if (result.outcome !== "ringing") {
+          void sendPushToUsers(
+            [result.receiverId],
+            {
+              title: "Missed call",
+              body: `Missed ${validated.callType} call from ${user.name}`,
+              data: {
+                type: "missed_call",
+                conversationId: validated.conversationId,
+                callType: validated.callType,
+              },
+              channelId: "calls",
+              priority: "high",
+            },
+            { conversationId: validated.conversationId, excludeMuted: true }
+          );
           replyAck(ack, {
             ok: false,
             error: "User is currently offline",
@@ -308,6 +324,23 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
           });
           return;
         }
+
+        void sendPushToUsers(
+          [result.session.receiverId],
+          {
+            title: `Incoming ${validated.callType} call`,
+            body: `${user.name} is calling you on Callink`,
+            data: {
+              type: "incoming_call",
+              callId: result.call.id,
+              conversationId: validated.conversationId,
+              callType: validated.callType,
+            },
+            channelId: "calls",
+            priority: "high",
+          },
+          { conversationId: validated.conversationId, excludeMuted: true }
+        );
 
         io.to(`user:${result.session.receiverId}`).emit(
           SOCKET_EVENTS.CALL_INCOMING,

@@ -7,11 +7,17 @@ import {
   unblockUser,
 } from "../relationships/relationships.service";
 import {
+  removeDevicePushToken,
+  upsertDevicePushToken,
+} from "../notifications/push.service";
+import {
   getOwnProfile,
   getRecentContacts,
   getUserByUsername,
+  reportUser,
   searchUsers,
   updateOwnProfile,
+  updateOwnSettings,
 } from "./users.service";
 
 export const getMe = asyncHandler(async (req: Request, res: Response) => {
@@ -92,3 +98,45 @@ export const unblockUserHandler = asyncHandler(async (req: Request, res: Respons
     data: result,
   });
 });
+
+export const registerPushTokenHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  await upsertDevicePushToken(authUser.id, req.body.token, req.body.platform);
+  res.status(200).json({
+    success: true,
+    message: "Push token registered",
+  });
+});
+
+export const unregisterPushTokenHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  await removeDevicePushToken(authUser.id, req.body.token);
+  res.status(200).json({
+    success: true,
+    message: "Push token removed",
+  });
+});
+
+
+export const updateMySettingsHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const settings = await updateOwnSettings(authUser.id, req.body);
+    res.status(200).json({
+      success: true,
+      data: settings,
+    });
+  }
+);
+
+export const reportUserHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const targetUserId = String(req.params.userId);
+    const report = await reportUser(authUser.id, targetUserId, req.body);
+    res.status(201).json({
+      success: true,
+      data: report,
+    });
+  }
+);

@@ -4,13 +4,21 @@ import { asyncHandler } from "../../utils/async-handler";
 import {
   deleteMessage,
   editMessage,
+  forwardMessage,
+  getAttachmentForUser,
   getConversationMessages,
   getVoiceRecordingForUser,
+  listStarredMessages,
   markConversationAsRead,
   markMessageAsRead,
   normalizeVoiceWaveform,
+  removeMessageReaction,
+  sendAttachmentMessage,
   sendMessage,
   sendVoiceMessage,
+  setMessagePinned,
+  starMessage,
+  toggleMessageReaction,
 } from "./messages.service";
 
 export const getMessagesHandler = asyncHandler(async (req: Request, res: Response) => {
@@ -172,5 +180,127 @@ export const streamVoiceMessageHandler = asyncHandler(
     }
 
     res.status(200).setHeader("Content-Length", String(totalLength)).send(recording.audioData);
+  }
+);
+
+export const sendAttachmentMessageHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const conversationId = String(req.params.conversationId);
+    const fileBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const fileName = String(req.query.fileName || "attachment");
+    const replyToId =
+      typeof req.query.replyToId === "string" && req.query.replyToId.length > 0
+        ? req.query.replyToId
+        : undefined;
+
+    const message = await sendAttachmentMessage(conversationId, authUser.id, {
+      fileBuffer,
+      fileName,
+      mimeType: String(req.headers["content-type"] || "application/octet-stream"),
+      replyToId,
+    });
+
+    res.status(201).json({
+      success: true,
+      data: message,
+    });
+  }
+);
+
+export const downloadAttachmentHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const attachmentId = String(req.params.attachmentId);
+    const attachment = await getAttachmentForUser(attachmentId, authUser.id);
+
+    res.setHeader("Content-Type", attachment.mimeType);
+    res.setHeader("Content-Length", String(attachment.data.length));
+    res.setHeader(
+      "Content-Disposition",
+      `inline; filename="${encodeURIComponent(attachment.fileName)}"`
+    );
+    res.setHeader("Cache-Control", "private, max-age=86400");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.status(200).send(attachment.data);
+  }
+);
+
+
+export const toggleReactionHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const messageId = String(req.params.messageId);
+    const result = await toggleMessageReaction(
+      messageId,
+      authUser.id,
+      String(req.body.emoji)
+    );
+    res.status(200).json({ success: true, data: result });
+  }
+);
+
+export const removeReactionHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const messageId = String(req.params.messageId);
+    const result = await removeMessageReaction(
+      messageId,
+      authUser.id,
+      String(req.body.emoji)
+    );
+    res.status(200).json({ success: true, data: result });
+  }
+);
+
+export const pinMessageHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const messageId = String(req.params.messageId);
+    const result = await setMessagePinned(
+      messageId,
+      authUser.id,
+      Boolean(req.body.pinned)
+    );
+    res.status(200).json({ success: true, data: result });
+  }
+);
+
+export const starMessageHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const messageId = String(req.params.messageId);
+    const result = await starMessage(messageId, authUser.id, true);
+    res.status(200).json({ success: true, data: result });
+  }
+);
+
+export const unstarMessageHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const messageId = String(req.params.messageId);
+    const result = await starMessage(messageId, authUser.id, false);
+    res.status(200).json({ success: true, data: result });
+  }
+);
+
+export const listStarredMessagesHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const items = await listStarredMessages(authUser.id);
+    res.status(200).json({ success: true, data: items });
+  }
+);
+
+export const forwardMessageHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const messageId = String(req.params.messageId);
+    const items = await forwardMessage(
+      messageId,
+      authUser.id,
+      req.body.conversationIds
+    );
+    res.status(201).json({ success: true, data: items });
   }
 );

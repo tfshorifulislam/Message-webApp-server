@@ -62,6 +62,12 @@ async function permanentlyDeleteConversationRecords(
   );
 
   await client.query(
+    `DELETE FROM message_attachments
+     WHERE conversation_id = $1`,
+    [conversationId]
+  );
+
+  await client.query(
     `DELETE FROM message_statuses
      WHERE message_id IN (
        SELECT id FROM messages WHERE conversation_id = $1
@@ -111,6 +117,8 @@ interface ConversationRow {
   member_count: string;
   is_pinned: boolean;
   is_muted: boolean;
+  is_archived?: boolean;
+  disappearing_ttl_seconds?: number | null;
   created_at: Date;
   updated_at: Date;
   other_user_id: string | null;
@@ -176,6 +184,8 @@ function mapConversationRow(row: ConversationRow): ConversationSummary {
     online,
     pinned: row.is_pinned,
     muted: Boolean(row.is_muted),
+    archived: Boolean(row.is_archived),
+    disappearingTtlSeconds: row.disappearing_ttl_seconds ?? null,
     participant:
       !isGroup && row.other_user_id
         ? {
@@ -409,6 +419,8 @@ export async function getConversationById(
        ) AS member_count,
        cp_self.is_pinned,
        cp_self.is_muted,
+       cp_self.is_archived,
+       c.disappearing_ttl_seconds,
        c.created_at,
        c.updated_at,
        u.id AS other_user_id,
@@ -557,6 +569,8 @@ export async function listUserConversations(
        ) AS member_count,
        cp_self.is_pinned,
        cp_self.is_muted,
+       cp_self.is_archived,
+       c.disappearing_ttl_seconds,
        c.created_at,
        c.updated_at,
        u.id AS other_user_id,
@@ -1540,4 +1554,74 @@ export async function rejectMessageRequest(
     }
     io.in(`user:${userId}`).socketsLeave(`conversation:${conversationId}`);
   }
+}
+
+
+export async function setConversationArchived(
+  conversationId: string,
+  userId: string,
+  archived: boolean
+): Promise<void> {
+  await assertConversationParticipant(conversationId, userId);
+
+  await query(
+    `UPDATE conversation_participants
+     SET is_archived = $1
+     WHERE conversation_id = $2 AND user_id = $3`,
+    [archived, conversationId, userId]
+  );
+
+  const io = getSocketIO();
+  if (io) {
+    io.to(`user:${userId}`).emit("conversation:archive_updated", {
+      conversationId,
+      archived,
+    });
+  }
+}
+
+export async function setConversationDisappearing(
+  conversationId: string,
+  userId: string,
+  ttlSeconds: number | null
+): Promise<{ conversationId: string; disappearingTtlSeconds: number | null }> {
+  const convRes = await query<{ type: "private" | "group" }>(
+    `SELECT type FROM conversations WHERE id = $1`,
+    [conversationId]
+  );
+  const conv = convRes.rows[0];
+  if (!conv) {
+    throw new AppError("Conversation not found", 404, "CONVERSATION_NOT_FOUND");
+  }
+
+  const membership = await assertConversationParticipant(conversationId, userId);
+  if (conv.type === "group" && membership.role !== "admin") {
+    throw new AppError(
+      "Only group admins can change disappearing messages",
+      403,
+      "ADMIN_REQUIRED"
+    );
+  }
+
+  await query(
+    `UPDATE conversations
+     SET disappearing_ttl_seconds = $1, updated_at = NOW()
+     WHERE id = $2`,
+    [ttlSeconds, conversationId]
+  );
+
+  const payload = {
+    conversationId,
+    disappearingTtlSeconds: ttlSeconds,
+  };
+
+  const io = getSocketIO();
+  if (io) {
+    io.to(`conversation:${conversationId}`).emit(
+      "conversation:disappearing_updated",
+      payload
+    );
+  }
+
+  return payload;
 }

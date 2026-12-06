@@ -4,9 +4,11 @@ import { validate } from "../../middleware/validate.middleware";
 import {
   acceptMessageRequestHandler,
   addParticipantsHandler,
+  archiveConversationHandler,
   createConversationHandler,
   deleteConversationForMeHandler,
   deleteGroupHandler,
+  disappearingConversationHandler,
   getConversationHandler,
   getParticipantsHandler,
   leaveGroupHandler,
@@ -20,8 +22,10 @@ import {
 } from "./conversations.controller";
 import {
   addParticipantsSchema,
+  archiveConversationSchema,
   conversationIdParamSchema,
   createConversationSchema,
+  disappearingConversationSchema,
   listConversationsQuerySchema,
   muteConversationSchema,
   participantUserIdParamSchema,
@@ -113,6 +117,21 @@ router.patch(
   "/:conversationId/mute",
   validate({ params: conversationIdParamSchema, body: muteConversationSchema }),
   muteConversationHandler
+);
+
+router.patch(
+  "/:conversationId/archive",
+  validate({ params: conversationIdParamSchema, body: archiveConversationSchema }),
+  archiveConversationHandler
+);
+
+router.patch(
+  "/:conversationId/disappearing",
+  validate({
+    params: conversationIdParamSchema,
+    body: disappearingConversationSchema,
+  }),
+  disappearingConversationHandler
 );
 
 router.post(

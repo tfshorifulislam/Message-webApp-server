@@ -27,10 +27,47 @@ function isMatchingState(cookieState: string, queryState: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export const initiateGoogleAuth = asyncHandler(async (_req: Request, res: Response) => {
+function isAllowedMobileRedirectUri(raw: unknown): raw is string {
+  if (typeof raw !== "string" || !raw.trim()) {
+    return false;
+  }
+  try {
+    const parsed = new URL(raw.trim());
+    return (
+      parsed.protocol === "callink:" ||
+      parsed.protocol === "exp:" ||
+      parsed.protocol === "exps:"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function appendRedirectParam(baseUri: string, key: string, value: string): string {
+  const url = new URL(baseUri);
+  url.searchParams.set(key, value);
+  return url.toString();
+}
+
+const MOBILE_REDIRECT_COOKIE = "callink_oauth_mobile_redirect";
+
+export const initiateGoogleAuth = asyncHandler(async (req: Request, res: Response) => {
   const requestId = crypto.randomBytes(4).toString("hex");
   const state = crypto.randomBytes(32).toString("hex");
   setOAuthStateCookie(res, state);
+
+  const redirectUri = req.query.redirectUri;
+  if (isAllowedMobileRedirectUri(redirectUri)) {
+    res.cookie(MOBILE_REDIRECT_COOKIE, redirectUri.trim(), {
+      httpOnly: true,
+      secure: config.isProduction,
+      sameSite: "lax",
+      maxAge: 5 * 60 * 1000,
+      path: "/",
+    });
+  } else {
+    res.clearCookie(MOBILE_REDIRECT_COOKIE, { path: "/" });
+  }
 
   console.info("[OAuth] Initiating Google auth", {
     requestId,
@@ -49,6 +86,7 @@ export const handleGoogleCallback = asyncHandler(async (req: Request, res: Respo
   const requestId = crypto.randomBytes(4).toString("hex");
   const { code, state, error } = req.query;
   const storedState = req.cookies?.[config.cookie.oauthStateName];
+  const mobileRedirect = req.cookies?.[MOBILE_REDIRECT_COOKIE];
 
   console.info("[OAuth] Callback received", {
     requestId,
@@ -56,14 +94,20 @@ export const handleGoogleCallback = asyncHandler(async (req: Request, res: Respo
     hasStateQuery: typeof state === "string" && state.length > 0,
     hasStateCookie: typeof storedState === "string" && storedState.length > 0,
     hasErrorQuery: typeof error === "string" && error.length > 0,
+    hasMobileRedirect: isAllowedMobileRedirectUri(mobileRedirect),
     cookieNames: req.cookies ? Object.keys(req.cookies) : [],
     host: req.headers.host ?? null,
   });
 
   clearOAuthStateCookie(res);
+  res.clearCookie(MOBILE_REDIRECT_COOKIE, { path: "/" });
 
   if (typeof error === "string" && error.length > 0) {
     console.warn("[OAuth] Callback denied by user/provider", { requestId, error });
+    if (isAllowedMobileRedirectUri(mobileRedirect)) {
+      res.redirect(appendRedirectParam(mobileRedirect, "error", "oauth_denied"));
+      return;
+    }
     res.redirect(`${config.frontendUrl}/login?error=oauth_denied`);
     return;
   }
@@ -94,6 +138,11 @@ export const handleGoogleCallback = asyncHandler(async (req: Request, res: Respo
     const profile = await verifyGoogleCodeAndGetProfile(code);
     const { token } = await findOrCreateGoogleUser(profile);
 
+    if (isAllowedMobileRedirectUri(mobileRedirect)) {
+      res.redirect(appendRedirectParam(mobileRedirect, "token", token));
+      return;
+    }
+
     setAuthCookies(res, token);
 
     console.info("[OAuth] Callback succeeded, redirecting to frontend", {
@@ -120,6 +169,11 @@ export const handleGoogleCallback = asyncHandler(async (req: Request, res: Respo
       errorCode,
       message: err instanceof Error ? err.message : "Unknown error",
     });
+
+    if (isAllowedMobileRedirectUri(mobileRedirect)) {
+      res.redirect(appendRedirectParam(mobileRedirect, "error", errorCode));
+      return;
+    }
 
     res.redirect(`${config.frontendUrl}/login?error=${errorCode}`);
   }

@@ -3,20 +3,34 @@ import { authenticate } from "../../middleware/auth.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   deleteMessageHandler,
+  downloadAttachmentHandler,
   editMessageHandler,
+  forwardMessageHandler,
   getMessagesHandler,
+  listStarredMessagesHandler,
   markConversationReadHandler,
   markMessageReadHandler,
+  pinMessageHandler,
+  removeReactionHandler,
+  sendAttachmentMessageHandler,
   sendMessageHandler,
   sendVoiceMessageHandler,
+  starMessageHandler,
   streamVoiceMessageHandler,
+  toggleReactionHandler,
+  unstarMessageHandler,
 } from "./messages.controller";
 import {
+  attachmentIdParamSchema,
   conversationMessagesParamSchema,
   editMessageSchema,
+  forwardMessageBodySchema,
   listMessagesQuerySchema,
   messageIdParamSchema,
+  pinMessageBodySchema,
+  reactionBodySchema,
   sendMessageSchema,
+  uploadAttachmentQuerySchema,
   uploadVoiceQuerySchema,
   voiceIdParamSchema,
 } from "./messages.validation";
@@ -46,6 +60,19 @@ conversationMessagesRouter.post(
   sendVoiceMessageHandler
 );
 
+conversationMessagesRouter.post(
+  "/:conversationId/attachments",
+  express.raw({
+    type: ["image/*", "application/*", "text/*", "video/*", "audio/*"],
+    limit: "11mb",
+  }),
+  validate({
+    params: conversationMessagesParamSchema,
+    query: uploadAttachmentQuerySchema,
+  }),
+  sendAttachmentMessageHandler
+);
+
 conversationMessagesRouter.patch(
   "/:conversationId/read",
   validate({ params: conversationMessagesParamSchema }),
@@ -55,10 +82,54 @@ conversationMessagesRouter.patch(
 export const messagesRouter = Router();
 messagesRouter.use(authenticate);
 
+messagesRouter.get("/starred", listStarredMessagesHandler);
+
 messagesRouter.get(
   "/voice/:voiceId",
   validate({ params: voiceIdParamSchema }),
   streamVoiceMessageHandler
+);
+
+messagesRouter.get(
+  "/attachments/:attachmentId",
+  validate({ params: attachmentIdParamSchema }),
+  downloadAttachmentHandler
+);
+
+messagesRouter.post(
+  "/:messageId/reactions",
+  validate({ params: messageIdParamSchema, body: reactionBodySchema }),
+  toggleReactionHandler
+);
+
+messagesRouter.delete(
+  "/:messageId/reactions",
+  validate({ params: messageIdParamSchema, body: reactionBodySchema }),
+  removeReactionHandler
+);
+
+messagesRouter.patch(
+  "/:messageId/pin",
+  validate({ params: messageIdParamSchema, body: pinMessageBodySchema }),
+  pinMessageHandler
+);
+
+messagesRouter.post(
+  "/:messageId/star",
+  validate({ params: messageIdParamSchema }),
+  starMessageHandler
+);
+
+messagesRouter.delete(
+  "/:messageId/star",
+  validate({ params: messageIdParamSchema }),
+  unstarMessageHandler
+);
+
+messagesRouter.post(
+  "/:messageId/forward",
+  validate({ params: messageIdParamSchema, body: forwardMessageBodySchema }),
+  forwardMessageHandler
 );
 
 messagesRouter.patch(
