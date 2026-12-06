@@ -309,11 +309,19 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         file_name VARCHAR(255) NOT NULL,
         mime_type VARCHAR(120) NOT NULL,
         byte_size INTEGER NOT NULL,
-        attachment_data BYTEA NOT NULL,
+        attachment_data BYTEA,
+        cloudinary_public_id TEXT,
+        cloudinary_url TEXT,
+        cloudinary_resource_type VARCHAR(20),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE message_attachments ALTER COLUMN attachment_data DROP NOT NULL;
+      ALTER TABLE message_attachments ADD COLUMN IF NOT EXISTS cloudinary_public_id TEXT;
+      ALTER TABLE message_attachments ADD COLUMN IF NOT EXISTS cloudinary_url TEXT;
+      ALTER TABLE message_attachments ADD COLUMN IF NOT EXISTS cloudinary_resource_type VARCHAR(20);
       CREATE INDEX IF NOT EXISTS idx_message_attachments_message_id ON message_attachments (message_id);
       CREATE INDEX IF NOT EXISTS idx_message_attachments_conversation_id ON message_attachments (conversation_id);
+      CREATE INDEX IF NOT EXISTS idx_message_attachments_cloudinary_public_id ON message_attachments (cloudinary_public_id) WHERE cloudinary_public_id IS NOT NULL;
     `,
   },
   {

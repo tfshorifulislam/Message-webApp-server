@@ -1,5 +1,13 @@
 import type { PoolClient } from "pg";
+import crypto from "crypto";
 import { query, withTransaction } from "../../config/database";
+import {
+  createAttachmentUploadToken,
+  fetchAttachmentFromCloudinary,
+  isCloudinaryConfigured,
+  uploadAttachmentToCloudinary,
+  verifyAttachmentUploadToken,
+} from "./cloudinary.service";
 import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
@@ -23,7 +31,7 @@ import {
 export const MESSAGE_REQUEST_MAX_MESSAGES = 3;
 export const MESSAGE_REQUEST_MAX_CHARS = 50;
 export const MAX_VOICE_MESSAGE_BYTES = 5 * 1024 * 1024;
-export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 const BLOCKED_ATTACHMENT_MIMES = new Set([
   "text/html",
@@ -33,6 +41,7 @@ const BLOCKED_ATTACHMENT_MIMES = new Set([
   "application/x-executable",
   "application/x-sh",
   "application/x-bat",
+  "image/svg+xml",
 ]);
 
 export function normalizeAttachmentMimeType(rawContentType: string | undefined): string {
@@ -509,12 +518,21 @@ export async function sendMessage(
     encryptionVersion?: number;
     senderDeviceId?: number;
     encryptedEnvelopes?: EncryptedEnvelope[];
+    attachmentToken?: string;
   }
 ): Promise<MessageResponse> {
   await assertConversationParticipant(conversationId, senderId);
 
+  const verifiedAttachment = input.attachmentToken
+    ? verifyAttachmentUploadToken(input.attachmentToken, conversationId, senderId)
+    : null;
+
   const isEncrypted = Boolean(input.isEncrypted);
-  const trimmedContent = isEncrypted ? "[Encrypted message]" : input.content.trim();
+  const trimmedContent = isEncrypted
+    ? verifiedAttachment
+      ? "[Encrypted attachment]"
+      : "[Encrypted message]"
+    : input.content.trim();
 
   const { message, unhiddenRecipientIds, recipientIds } = await withTransaction(async (client) => {
     await assertMessageRequestAllowed(client, {
@@ -566,6 +584,46 @@ export async function sendMessage(
     );
 
     const createdMessage = inserted.rows[0];
+
+    if (verifiedAttachment) {
+      const attInserted = await client.query<{
+        id: string;
+        file_name: string;
+        mime_type: string;
+        byte_size: number;
+      }>(
+        `INSERT INTO message_attachments (
+           message_id,
+           conversation_id,
+           sender_id,
+           file_name,
+           mime_type,
+           byte_size,
+           attachment_data,
+           cloudinary_public_id,
+           cloudinary_url,
+           cloudinary_resource_type
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9)
+         RETURNING id, file_name, mime_type, byte_size`,
+        [
+          createdMessage.id,
+          conversationId,
+          senderId,
+          verifiedAttachment.fileName,
+          verifiedAttachment.mimeType,
+          verifiedAttachment.byteSize,
+          verifiedAttachment.cloudinaryPublicId,
+          verifiedAttachment.cloudinaryUrl,
+          verifiedAttachment.cloudinaryResourceType,
+        ]
+      );
+      const attRow = attInserted.rows[0];
+      createdMessage.attachment_id = attRow.id;
+      createdMessage.attachment_file_name = attRow.file_name;
+      createdMessage.attachment_mime_type = attRow.mime_type;
+      createdMessage.attachment_byte_size = attRow.byte_size;
+    }
 
     const unhiddenRes = await client.query<{ user_id: string }>(
       `UPDATE conversation_participants
@@ -1188,6 +1246,66 @@ export async function getVoiceRecordingForUser(
   };
 }
 
+export async function uploadAttachmentForMessage(
+  conversationId: string,
+  senderId: string,
+  input: {
+    fileBuffer: Buffer;
+    fileName: string;
+    mimeType: string;
+  }
+): Promise<{
+  attachmentToken: string;
+  fileName: string;
+  mimeType: string;
+  byteSize: number;
+}> {
+  await assertConversationParticipant(conversationId, senderId);
+
+  if (!Buffer.isBuffer(input.fileBuffer) || input.fileBuffer.length === 0) {
+    throw new AppError("Attachment file cannot be empty", 400, "EMPTY_ATTACHMENT");
+  }
+
+  if (input.fileBuffer.length > MAX_ATTACHMENT_BYTES) {
+    throw new AppError(
+      "Attachment exceeds maximum size of 25 MB",
+      413,
+      "ATTACHMENT_TOO_LARGE"
+    );
+  }
+
+  const normalizedMime = normalizeAttachmentMimeType(input.mimeType);
+  const safeFileName =
+    input.fileName.replace(/[\r\n"\\/]+/g, "_").trim().slice(0, 200) ||
+    "attachment";
+
+  const uploaded = await uploadAttachmentToCloudinary({
+    buffer: input.fileBuffer,
+    fileName: safeFileName,
+    mimeType: normalizedMime,
+    conversationId,
+    attachmentKey: crypto.randomUUID(),
+  });
+
+  const attachmentToken = createAttachmentUploadToken({
+    conversationId,
+    senderId,
+    fileName: safeFileName,
+    mimeType: normalizedMime,
+    byteSize: uploaded.bytes,
+    cloudinaryPublicId: uploaded.publicId,
+    cloudinaryUrl: uploaded.secureUrl,
+    cloudinaryResourceType: uploaded.resourceType,
+  });
+
+  return {
+    attachmentToken,
+    fileName: safeFileName,
+    mimeType: normalizedMime,
+    byteSize: uploaded.bytes,
+  };
+}
+
 export async function sendAttachmentMessage(
   conversationId: string,
   senderId: string,
@@ -1206,7 +1324,7 @@ export async function sendAttachmentMessage(
 
   if (input.fileBuffer.length > MAX_ATTACHMENT_BYTES) {
     throw new AppError(
-      "Attachment exceeds maximum size of 10 MB",
+      "Attachment exceeds maximum size of 25 MB",
       413,
       "ATTACHMENT_TOO_LARGE"
     );
@@ -1219,6 +1337,16 @@ export async function sendAttachmentMessage(
   const messageType: MessageContentType = normalizedMime.startsWith("image/")
     ? "image"
     : "file";
+
+  const cloudinaryUpload = isCloudinaryConfigured()
+    ? await uploadAttachmentToCloudinary({
+        buffer: input.fileBuffer,
+        fileName: safeFileName,
+        mimeType: normalizedMime,
+        conversationId,
+        attachmentKey: crypto.randomUUID(),
+      })
+    : null;
 
   const { message, unhiddenRecipientIds, recipientIds } = await withTransaction(
     async (client) => {
@@ -1261,9 +1389,18 @@ export async function sendAttachmentMessage(
         byte_size: number;
       }>(
         `INSERT INTO message_attachments (
-           message_id, conversation_id, sender_id, file_name, mime_type, byte_size, attachment_data
+           message_id,
+           conversation_id,
+           sender_id,
+           file_name,
+           mime_type,
+           byte_size,
+           attachment_data,
+           cloudinary_public_id,
+           cloudinary_url,
+           cloudinary_resource_type
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING id, file_name, mime_type, byte_size`,
         [
           createdMessage.id,
@@ -1271,8 +1408,11 @@ export async function sendAttachmentMessage(
           senderId,
           safeFileName,
           normalizedMime,
-          input.fileBuffer.length,
-          input.fileBuffer,
+          cloudinaryUpload ? cloudinaryUpload.bytes : input.fileBuffer.length,
+          cloudinaryUpload ? null : input.fileBuffer,
+          cloudinaryUpload?.publicId ?? null,
+          cloudinaryUpload?.secureUrl ?? null,
+          cloudinaryUpload?.resourceType ?? null,
         ]
       );
 
@@ -1364,7 +1504,9 @@ export async function getAttachmentForUser(
     file_name: string;
     mime_type: string;
     byte_size: number;
-    attachment_data: Buffer;
+    attachment_data: Buffer | null;
+    cloudinary_public_id: string | null;
+    cloudinary_resource_type: string | null;
     deleted_at: Date | null;
     is_hidden: boolean;
     history_cleared_at: Date | null;
@@ -1376,6 +1518,8 @@ export async function getAttachmentForUser(
        ma.mime_type,
        ma.byte_size,
        ma.attachment_data,
+       ma.cloudinary_public_id,
+       ma.cloudinary_resource_type,
        m.deleted_at,
        cp.is_hidden,
        cp.history_cleared_at,
@@ -1398,14 +1542,26 @@ export async function getAttachmentForUser(
     throw new AppError("Attachment not found", 404, "ATTACHMENT_NOT_FOUND");
   }
 
+  let data: Buffer;
+  if (row.cloudinary_public_id) {
+    data = await fetchAttachmentFromCloudinary({
+      publicId: row.cloudinary_public_id,
+      resourceType: row.cloudinary_resource_type,
+    });
+  } else if (row.attachment_data) {
+    data = Buffer.isBuffer(row.attachment_data)
+      ? row.attachment_data
+      : Buffer.from(row.attachment_data);
+  } else {
+    throw new AppError("Attachment data unavailable", 404, "ATTACHMENT_NOT_FOUND");
+  }
+
   return {
     id: row.id,
     fileName: row.file_name,
     mimeType: row.mime_type,
     byteSize: Number(row.byte_size),
-    data: Buffer.isBuffer(row.attachment_data)
-      ? row.attachment_data
-      : Buffer.from(row.attachment_data),
+    data,
   };
 }
 
@@ -1699,9 +1855,12 @@ export async function forwardMessage(
           file_name: string;
           mime_type: string;
           byte_size: number;
-          attachment_data: Buffer;
+          attachment_data: Buffer | null;
+          cloudinary_public_id: string | null;
+          cloudinary_url: string | null;
+          cloudinary_resource_type: string | null;
         }>(
-          `SELECT file_name, mime_type, byte_size, attachment_data
+          `SELECT file_name, mime_type, byte_size, attachment_data, cloudinary_public_id, cloudinary_url, cloudinary_resource_type
            FROM message_attachments WHERE message_id = $1`,
           [sourceMessageId]
         )
@@ -1782,9 +1941,18 @@ export async function forwardMessage(
             byte_size: number;
           }>(
             `INSERT INTO message_attachments (
-               message_id, conversation_id, sender_id, file_name, mime_type, byte_size, attachment_data
+               message_id,
+               conversation_id,
+               sender_id,
+               file_name,
+               mime_type,
+               byte_size,
+               attachment_data,
+               cloudinary_public_id,
+               cloudinary_url,
+               cloudinary_resource_type
              )
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              RETURNING id, file_name, mime_type, byte_size`,
             [
               created.id,
@@ -1794,6 +1962,9 @@ export async function forwardMessage(
               att.mime_type,
               att.byte_size,
               att.attachment_data,
+              att.cloudinary_public_id,
+              att.cloudinary_url,
+              att.cloudinary_resource_type,
             ]
           );
           const ar = aIns.rows[0];

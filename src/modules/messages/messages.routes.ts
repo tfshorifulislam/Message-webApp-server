@@ -19,6 +19,7 @@ import {
   streamVoiceMessageHandler,
   toggleReactionHandler,
   unstarMessageHandler,
+  uploadAttachmentHandler,
 } from "./messages.controller";
 import {
   attachmentIdParamSchema,
@@ -61,10 +62,23 @@ conversationMessagesRouter.post(
 );
 
 conversationMessagesRouter.post(
+  "/:conversationId/attachments/upload",
+  express.raw({
+    type: ["image/*", "application/*", "text/*", "video/*", "audio/*"],
+    limit: "26mb",
+  }),
+  validate({
+    params: conversationMessagesParamSchema,
+    query: uploadAttachmentQuerySchema,
+  }),
+  uploadAttachmentHandler
+);
+
+conversationMessagesRouter.post(
   "/:conversationId/attachments",
   express.raw({
     type: ["image/*", "application/*", "text/*", "video/*", "audio/*"],
-    limit: "11mb",
+    limit: "26mb",
   }),
   validate({
     params: conversationMessagesParamSchema,

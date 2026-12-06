@@ -51,6 +51,7 @@ export const sendMessageSchema = z.object({
   encryptionVersion: z.number().int().min(1).max(10).optional(),
   senderDeviceId: z.number().int().min(1).optional(),
   encryptedEnvelopes: z.array(encryptedEnvelopeSchema).max(200).optional(),
+  attachmentToken: z.string().min(1).max(4000).optional(),
 });
 
 export const editMessageSchema = z.object({
@@ -63,6 +64,7 @@ export const editMessageSchema = z.object({
   encryptionVersion: z.number().int().min(1).max(10).optional(),
   senderDeviceId: z.number().int().min(1).optional(),
   encryptedEnvelopes: z.array(encryptedEnvelopeSchema).max(200).optional(),
+  attachmentToken: z.string().min(1).max(4000).optional(),
 });
 
 export const reactionBodySchema = z.object({

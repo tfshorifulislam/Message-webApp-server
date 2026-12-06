@@ -19,6 +19,7 @@ import {
   setMessagePinned,
   starMessage,
   toggleMessageReaction,
+  uploadAttachmentForMessage,
 } from "./messages.service";
 
 export const getMessagesHandler = asyncHandler(async (req: Request, res: Response) => {
@@ -188,6 +189,26 @@ export const streamVoiceMessageHandler = asyncHandler(
   }
 );
 
+export const uploadAttachmentHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const conversationId = String(req.params.conversationId);
+    const fileBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const fileName = String(req.query.fileName || "attachment");
+
+    const result = await uploadAttachmentForMessage(conversationId, authUser.id, {
+      fileBuffer,
+      fileName,
+      mimeType: String(req.headers["content-type"] || "application/octet-stream"),
+    });
+
+    res.status(201).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
 export const sendAttachmentMessageHandler = asyncHandler(
   async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);
@@ -217,13 +238,17 @@ export const downloadAttachmentHandler = asyncHandler(
   async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);
     const attachmentId = String(req.params.attachmentId);
+    const forceDownload =
+      req.query.download === "1" || req.query.download === "true";
     const attachment = await getAttachmentForUser(attachmentId, authUser.id);
 
     res.setHeader("Content-Type", attachment.mimeType);
     res.setHeader("Content-Length", String(attachment.data.length));
     res.setHeader(
       "Content-Disposition",
-      `inline; filename="${encodeURIComponent(attachment.fileName)}"`
+      `${forceDownload ? "attachment" : "inline"}; filename="${encodeURIComponent(
+        attachment.fileName
+      )}"`
     );
     res.setHeader("Cache-Control", "private, max-age=86400");
     res.setHeader("X-Content-Type-Options", "nosniff");
