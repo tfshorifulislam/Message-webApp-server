@@ -1,0 +1,123 @@
+import { Request, Response } from "express";
+import { getAuthenticatedUser } from "../../types/auth";
+import { asyncHandler } from "../../utils/async-handler";
+import {
+  createImageStatus,
+  createTextStatus,
+  deleteOwnStatus,
+  getStatusById,
+  getStatusImageData,
+  listMyStatuses,
+  listPublicStatuses,
+} from "./statuses.service";
+
+export const createTextStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const status = await createTextStatus(authUser.id, req.body);
+
+    res.status(201).json({
+      success: true,
+      data: status,
+    });
+  }
+);
+
+export const createImageStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const fileBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const fileName = String(req.query.fileName || "status");
+    const caption =
+      typeof req.query.caption === "string" ? req.query.caption : undefined;
+
+    const status = await createImageStatus(authUser.id, {
+      fileBuffer,
+      fileName,
+      mimeType: String(req.headers["content-type"] || ""),
+      caption,
+    });
+
+    res.status(201).json({
+      success: true,
+      data: status,
+    });
+  }
+);
+
+export const listPublicStatusesHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    getAuthenticatedUser(req);
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 30);
+    const userId =
+      typeof req.query.userId === "string" && req.query.userId.length > 0
+        ? req.query.userId
+        : undefined;
+
+    const result = await listPublicStatuses({ page, limit, userId });
+
+    res.status(200).json({
+      success: true,
+      data: result.items,
+      pagination: result.pagination,
+    });
+  }
+);
+
+export const listMyStatusesHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const items = await listMyStatuses(authUser.id);
+
+    res.status(200).json({
+      success: true,
+      data: items,
+    });
+  }
+);
+
+export const getStatusByIdHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    getAuthenticatedUser(req);
+    const statusId = String(req.params.statusId);
+    const status = await getStatusById(statusId);
+
+    res.status(200).json({
+      success: true,
+      data: status,
+    });
+  }
+);
+
+export const getStatusImageHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    getAuthenticatedUser(req);
+    const statusId = String(req.params.statusId);
+    const image = await getStatusImageData(statusId);
+
+    if (image.redirectUrl) {
+      res.redirect(302, image.redirectUrl);
+      return;
+    }
+
+    res.setHeader("Content-Type", image.mimeType);
+    res.setHeader("Content-Length", String(image.data.length));
+    res.setHeader("Cache-Control", "public, max-age=3600");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.status(200).send(image.data);
+  }
+);
+
+export const deleteStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = String(req.params.statusId);
+    const result = await deleteOwnStatus(statusId, authUser.id);
+
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);

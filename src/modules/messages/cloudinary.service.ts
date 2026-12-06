@@ -273,3 +273,125 @@ export function verifyAttachmentUploadToken(
 
   return parsed;
 }
+
+export async function uploadPublicImageToCloudinary(input: {
+  buffer: Buffer;
+  fileName: string;
+  mimeType: string;
+  folder: string;
+  publicId: string;
+}): Promise<CloudinaryUploadResult> {
+  const { cloudName, apiKey, apiSecret } = config.cloudinary;
+  if (!cloudName || !apiKey || !apiSecret) {
+    throw new AppError(
+      "Cloudinary storage is not configured on the server",
+      500,
+      "CLOUDINARY_NOT_CONFIGURED"
+    );
+  }
+
+  const timestamp = Math.floor(Date.now() / 1000);
+  const deliveryType = "upload";
+
+  const signature = signCloudinaryParams(
+    {
+      folder: input.folder,
+      public_id: input.publicId,
+      timestamp,
+      type: deliveryType,
+    },
+    apiSecret
+  );
+
+  const form = new FormData();
+  const blob = new Blob([new Uint8Array(input.buffer)], {
+    type: input.mimeType || "image/jpeg",
+  });
+  form.append("file", blob, input.fileName || input.publicId);
+  form.append("api_key", apiKey);
+  form.append("timestamp", String(timestamp));
+  form.append("signature", signature);
+  form.append("folder", input.folder);
+  form.append("public_id", input.publicId);
+  form.append("type", deliveryType);
+
+  const endpoint = `https://api.cloudinary.com/v1_1/${encodeURIComponent(
+    cloudName
+  )}/image/upload`;
+
+  const response = await fetch(endpoint, {
+    method: "POST",
+    body: form,
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => "");
+    throw new AppError(
+      `Cloudinary upload failed (${response.status})${errText ? `: ${errText.slice(0, 160)}` : ""}`,
+      502,
+      "CLOUDINARY_UPLOAD_FAILED"
+    );
+  }
+
+  const payload = (await response.json()) as {
+    public_id?: string;
+    secure_url?: string;
+    bytes?: number;
+  };
+
+  if (!payload.public_id || !payload.secure_url) {
+    throw new AppError(
+      "Cloudinary returned an incomplete upload response",
+      502,
+      "CLOUDINARY_UPLOAD_FAILED"
+    );
+  }
+
+  return {
+    publicId: payload.public_id,
+    secureUrl: payload.secure_url,
+    resourceType: "image",
+    bytes: Number(payload.bytes ?? input.buffer.length),
+  };
+}
+
+export async function deleteCloudinaryAsset(
+  publicId: string,
+  resourceType: CloudinaryResourceType = "image",
+  deliveryType: "upload" | "authenticated" = "upload"
+): Promise<void> {
+  const { cloudName, apiKey, apiSecret } = config.cloudinary;
+  if (!cloudName || !apiKey || !apiSecret || !publicId) return;
+
+  try {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = signCloudinaryParams(
+      {
+        invalidate: "true",
+        public_id: publicId,
+        timestamp,
+        type: deliveryType,
+      },
+      apiSecret
+    );
+
+    const form = new FormData();
+    form.append("public_id", publicId);
+    form.append("api_key", apiKey);
+    form.append("timestamp", String(timestamp));
+    form.append("signature", signature);
+    form.append("type", deliveryType);
+    form.append("invalidate", "true");
+
+    const endpoint = `https://api.cloudinary.com/v1_1/${encodeURIComponent(
+      cloudName
+    )}/${resourceType}/destroy`;
+
+    await fetch(endpoint, {
+      method: "POST",
+      body: form,
+    });
+  } catch {
+    // Best-effort cleanup; status deletion in DB already succeeded
+  }
+}

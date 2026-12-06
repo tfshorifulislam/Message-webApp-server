@@ -7,6 +7,7 @@ import {
   conversationMessagesRouter,
   messagesRouter,
 } from "../modules/messages/messages.routes";
+import statusesRoutes from "../modules/statuses/statuses.routes";
 import usersRoutes from "../modules/users/users.routes";
 
 const router = Router();
@@ -19,5 +20,6 @@ router.use("/conversations", conversationCallsRouter);
 router.use("/messages", messagesRouter);
 router.use("/calls", callsRouter);
 router.use("/e2ee", e2eeRoutes);
+router.use("/statuses", statusesRoutes);
 
 export default router;
