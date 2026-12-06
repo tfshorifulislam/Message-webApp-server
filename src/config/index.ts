@@ -96,6 +96,11 @@ export const config = {
     apiSecret: (process.env.LIVEKIT_API_SECRET || "").trim(),
     url: (process.env.LIVEKIT_URL || "").trim().replace(/\/+$/, ""),
   },
+  livekitDirect: {
+    apiKey: (process.env.LIVEKIT_API_KEY_1 || "").trim(),
+    apiSecret: (process.env.LIVEKIT_API_SECRET_1 || "").trim(),
+    url: (process.env.LIVEKIT_URL_1 || "").trim().replace(/\/+$/, ""),
+  },
   cloudinary: {
     cloudName: (process.env.CLOUDINARY_CLOUD_NAME || "").trim(),
     apiKey: (process.env.CLOUDINARY_API_KEY || "").trim(),

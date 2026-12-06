@@ -56,6 +56,7 @@ export interface ActiveCallSession {
   receiverId: string;
   callType: CallType;
   status: "ringing" | "accepted";
+  roomName?: string;
   recipientDelivered: boolean;
   callerSocketId: string;
   receiverSocketId: string | null;

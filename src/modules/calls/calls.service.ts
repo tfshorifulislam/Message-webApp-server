@@ -8,6 +8,11 @@ import {
   registerConversationCleanupHook,
 } from "../conversations/conversations.service";
 import {
+  buildDirectCallRoomName,
+  createLiveKitRoomToken,
+  deleteLiveKitRoom,
+} from "./livekit.service";
+import {
   ActiveCallSession,
   CallParticipantProfile,
   CallRecord,
@@ -199,6 +204,9 @@ export function clearActiveCallsForConversation(conversationId: string): void {
   for (const [callId, session] of activeCallsById.entries()) {
     if (session.conversationId === conversationId) {
       clearActiveCallSession(callId);
+  if (session.roomName) {
+    void deleteLiveKitRoom(session.roomName, "direct");
+  }
     }
   }
 }
@@ -367,6 +375,7 @@ export async function initiateCall(input: {
   );
 
   const row = inserted.rows[0];
+  const roomName = buildDirectCallRoomName(input.conversationId, row.id);
   const session: ActiveCallSession = {
     id: row.id,
     conversationId: input.conversationId,
@@ -374,6 +383,7 @@ export async function initiateCall(input: {
     receiverId,
     callType: input.callType,
     status: "ringing",
+    roomName,
     recipientDelivered: false,
     callerSocketId: input.callerSocketId,
     receiverSocketId: null,
@@ -406,7 +416,14 @@ export async function acceptCall(
   callId: string,
   userId: string,
   socketId: string
-): Promise<{ session: ActiveCallSession; call: CallRecord }> {
+): Promise<{
+  session: ActiveCallSession;
+  call: CallRecord;
+  roomName: string;
+  callerToken: string;
+  receiverToken: string;
+  livekitUrl: string;
+}> {
   const session = activeCallsById.get(callId);
   if (!session) {
     throw new AppError("Call not found or already ended", 404, "CALL_NOT_FOUND");
@@ -430,6 +447,46 @@ export async function acceptCall(
     session.receiverId
   );
 
+  const roomName =
+    session.roomName || buildDirectCallRoomName(session.conversationId, session.id);
+  session.roomName = roomName;
+
+  const callerProfile = session.callerProfile ?? {
+    id: session.callerId,
+    name: "Caller",
+    username: session.callerId.slice(0, 8),
+    avatarUrl: null,
+  };
+  const receiverProfile = session.receiverProfile ?? {
+    id: session.receiverId,
+    name: "Recipient",
+    username: session.receiverId.slice(0, 8),
+    avatarUrl: null,
+  };
+
+  const [callerLk, receiverLk] = await Promise.all([
+    createLiveKitRoomToken(
+      {
+        roomName,
+        userId: callerProfile.id,
+        name: callerProfile.name,
+        username: callerProfile.username,
+        avatarUrl: callerProfile.avatarUrl,
+      },
+      "direct"
+    ),
+    createLiveKitRoomToken(
+      {
+        roomName,
+        userId: receiverProfile.id,
+        name: receiverProfile.name,
+        username: receiverProfile.username,
+        avatarUrl: receiverProfile.avatarUrl,
+      },
+      "direct"
+    ),
+  ]);
+
   if (session.ringTimeoutTimer) {
     clearTimeout(session.ringTimeoutTimer);
     session.ringTimeoutTimer = null;
@@ -437,8 +494,7 @@ export async function acceptCall(
   session.status = "accepted";
   session.recipientDelivered = true;
   session.receiverSocketId = socketId;
-  // Duration must not start when the receiver accepts. It starts once the
-  // peers report that the WebRTC connectionState is "connected".
+  // Duration starts once the LiveKit room connection is established.
   session.startedAt = null;
 
   const updated = await query<CallRow>(
@@ -452,6 +508,10 @@ export async function acceptCall(
   return {
     session,
     call: mapCallRow(updated.rows[0]),
+    roomName,
+    callerToken: callerLk.token,
+    receiverToken: receiverLk.token,
+    livekitUrl: receiverLk.livekitUrl,
   };
 }
 
@@ -527,6 +587,9 @@ export async function finalizeCall(
     : 0;
 
   clearActiveCallSession(callId);
+  if (session.roomName) {
+    void deleteLiveKitRoom(session.roomName, "direct");
+  }
 
   const updated = await query<CallRow>(
     `UPDATE calls

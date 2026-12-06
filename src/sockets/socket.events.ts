@@ -425,16 +425,34 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
     async (payload: { callId?: string }, ack) => {
       try {
         const { callId } = callIdPayloadSchema.parse(payload);
-        const { session, call } = await acceptCall(callId, user.id, socket.id);
+        const {
+          session,
+          call,
+          roomName,
+          callerToken,
+          receiverToken,
+          livekitUrl,
+        } = await acceptCall(callId, user.id, socket.id);
 
         io.to(`user:${session.callerId}`).emit(SOCKET_EVENTS.CALL_ACCEPTED, {
           callId,
           conversationId: session.conversationId,
           call,
           acceptedBy: user.id,
+          roomName,
+          token: callerToken,
+          livekitUrl,
         });
 
-        replyAck(ack, { ok: true, data: call });
+        replyAck(ack, {
+          ok: true,
+          data: {
+            call,
+            roomName,
+            token: receiverToken,
+            livekitUrl,
+          },
+        });
       } catch (error) {
         replyAck(ack, {
           ok: false,
