@@ -18,11 +18,7 @@ router.post("/push-token", validate({ body: registerPushTokenSchema }), register
 router.delete("/push-token", validate({ body: unregisterPushTokenSchema }), unregisterPushTokenHandler);
 router.post("/:userId/block", validate({ params: userIdParamSchema }), blockUserHandler);
 router.delete("/:userId/block", validate({ params: userIdParamSchema }), unblockUserHandler);
-router.post(
-  "/:userId/report",
-  validate({ params: userIdParamSchema, body: reportUserSchema }),
-  reportUserHandler
-);
+router.post( "/:userId/report", validate({ params: userIdParamSchema, body: reportUserSchema }), reportUserHandler);
 router.get("/:username", validate({ params: usernameParamSchema }), getUserByUsernameHandler);
 
 export default router;
