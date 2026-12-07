@@ -17,7 +17,7 @@ type MockUser = {
 type MockStatus = {
   id: string;
   user_id: string;
-  type: "text" | "image";
+  type: "text" | "image" | "video";
   text_content: string | null;
   background_color: string | null;
   image_public_id: string | null;
@@ -25,6 +25,13 @@ type MockStatus = {
   image_mime_type: string | null;
   image_byte_size: number | null;
   image_data: Buffer | null;
+  video_public_id?: string | null;
+  video_url?: string | null;
+  video_mime_type?: string | null;
+  video_byte_size?: number | null;
+  video_duration_seconds?: number | null;
+  video_width?: number | null;
+  video_height?: number | null;
   visibility: "public";
   expires_at: Date;
   created_at: Date;
@@ -280,7 +287,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: [s] };
     }
 
-    if (normalized.startsWith("SELECT id, user_id, image_public_id, deleted_at FROM user_statuses WHERE id = $1")) {
+    if (normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, deleted_at FROM user_statuses WHERE id = $1")) {
       const s = statuses.get(String(params[0]));
       return { rows: s ? [s] : [] };
     }
@@ -322,10 +329,82 @@ vi.mock("../src/config/database", () => ({
       return { rows: [getReactionMeta(statusId, userId)] };
     }
 
+    if (normalized.startsWith("SELECT COUNT(*)::int AS used FROM user_statuses WHERE user_id = $1 AND type = 'video'")) {
+      const uid = String(params[0]);
+      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+      const used = Array.from(statuses.values()).filter(
+        (s) => s.user_id === uid && s.type === "video" && s.created_at.getTime() >= cutoff
+      ).length;
+      return { rows: [{ used }] };
+    }
+
+    if (normalized.startsWith("SELECT id FROM users WHERE id = $1 FOR UPDATE")) {
+      return { rows: [{ id: String(params[0]) }] };
+    }
+
+    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, video_public_id,")) {
+      seq += 1;
+      const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
+      const now = new Date();
+      statuses.set(id, {
+        id,
+        user_id: String(params[0]),
+        type: "video",
+        text_content: params[1] ? String(params[1]) : null,
+        background_color: null,
+        image_public_id: null,
+        image_url: null,
+        image_mime_type: null,
+        image_byte_size: null,
+        image_data: null,
+        video_public_id: String(params[2]),
+        video_url: String(params[3]),
+        video_mime_type: String(params[4]),
+        video_byte_size: Number(params[5]),
+        video_duration_seconds: Number(params[6]),
+        video_width: Number(params[7]),
+        video_height: Number(params[8]),
+        visibility: "public",
+        expires_at: new Date(now.getTime() + 86_400_000),
+        created_at: now,
+        deleted_at: null,
+        music_track_id: params[9] ? String(params[9]) : null,
+        music_start_seconds: params[10] !== null && params[10] !== undefined ? Number(params[10]) : null,
+        music_end_seconds: params[11] !== null && params[11] !== undefined ? Number(params[11]) : null,
+      });
+      return { rows: [{ id }] };
+    }
+
     return { rows: [] };
   }),
-  withTransaction: vi.fn(),
+  withTransaction: vi.fn(async (cb: (client: { query: (sql: string, params?: unknown[]) => Promise<unknown> }) => Promise<unknown>) => {
+    const dbMod = await import("../src/config/database");
+    return cb({ query: dbMod.query as unknown as (sql: string, params?: unknown[]) => Promise<unknown> });
+  }),
 }));
+
+vi.mock("../src/config", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/config")>();
+  return {
+    ...actual,
+    default: {
+      ...actual.default,
+      cloudinary: {
+        cloudName: "demo-cloud",
+        apiKey: "demo-key",
+        apiSecret: "demo-secret",
+      },
+    },
+    config: {
+      ...actual.config,
+      cloudinary: {
+        cloudName: "demo-cloud",
+        apiKey: "demo-key",
+        apiSecret: "demo-secret",
+      },
+    },
+  };
+});
 
 vi.mock("../src/modules/messages/cloudinary.service", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/modules/messages/cloudinary.service")>();
@@ -657,5 +736,81 @@ describe("Callink Status API (unit)", () => {
     expect(okRes.body.data.music.startSeconds).toBe(15);
     expect(okRes.body.data.music.endSeconds).toBe(35);
     expect(okRes.body.data.music.track.artist).toBe("Hemanta Mukherjee");
+  });
+
+  it("authorizes direct Cloudinary video uploads, rejects >30s videos, and enforces 3 videos per 24h", async () => {
+    const quota0 = await request(app)
+      .get("/api/statuses/video/quota")
+      .set("Authorization", `Bearer ${aliceToken}`);
+    expect(quota0.status).toBe(200);
+    expect(quota0.body.data).toEqual({ limit: 3, used: 0, remaining: 3 });
+
+    const tooBig = await request(app)
+      .post("/api/statuses/video/authorize")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        fileName: "huge.mp4",
+        mimeType: "video/mp4",
+        byteSize: 55 * 1024 * 1024,
+        durationSeconds: 25,
+      });
+    expect(tooBig.status).toBe(400);
+
+    const tooLong = await request(app)
+      .post("/api/statuses/video/authorize")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        fileName: "long.mp4",
+        mimeType: "video/mp4",
+        byteSize: 5_000_000,
+        durationSeconds: 31,
+      });
+    expect(tooLong.status).toBe(400);
+
+    for (let i = 1; i <= 3; i += 1) {
+      const authRes = await request(app)
+        .post("/api/statuses/video/authorize")
+        .set("Authorization", `Bearer ${aliceToken}`)
+        .send({
+          fileName: `clip-${i}.mp4`,
+          mimeType: "video/mp4",
+          byteSize: 4_000_000,
+          durationSeconds: 25,
+        });
+      expect(authRes.status).toBe(200);
+      const { uploadToken, folder, publicId } = authRes.body.data;
+
+      const createRes = await request(app)
+        .post("/api/statuses/video")
+        .set("Authorization", `Bearer ${aliceToken}`)
+        .send({
+          uploadToken,
+          publicId: `${folder}/${publicId}`,
+          secureUrl: `https://res.cloudinary.com/demo-cloud/video/upload/v1/${folder}/${publicId}.mp4`,
+          bytes: 4_000_000,
+          durationSeconds: 25,
+          width: 1080,
+          height: 1920,
+          mimeType: "video/mp4",
+          caption: `Clip ${i}`,
+        });
+      expect(createRes.status).toBe(201);
+      expect(createRes.body.data.type).toBe("video");
+      expect(createRes.body.data.videoWidth).toBe(1080);
+      expect(createRes.body.data.videoHeight).toBe(1920);
+      expect(createRes.body.quota.remaining).toBe(3 - i);
+    }
+
+    // 4th upload within 24 hours is blocked
+    const auth4 = await request(app)
+      .post("/api/statuses/video/authorize")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        fileName: "clip-4.mp4",
+        mimeType: "video/mp4",
+        byteSize: 4_000_000,
+        durationSeconds: 30,
+      });
+    expect(auth4.status).toBe(429);
   });
 });

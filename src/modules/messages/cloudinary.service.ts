@@ -395,3 +395,142 @@ export async function deleteCloudinaryAsset(
     // Best-effort cleanup; status deletion in DB already succeeded
   }
 }
+
+export interface SignedVideoStatusUploadAuth {
+  uploadUrl: string;
+  cloudName: string;
+  apiKey: string;
+  timestamp: number;
+  signature: string;
+  folder: string;
+  publicId: string;
+  deliveryType: "upload";
+  uploadToken: string;
+}
+
+interface SignedVideoStatusTokenPayload {
+  userId: string;
+  publicId: string;
+  folder: string;
+  mimeType: string;
+  maxBytes: number;
+  exp: number;
+}
+
+export function createSignedVideoStatusUploadAuth(input: {
+  userId: string;
+  mimeType: string;
+  maxBytes: number;
+}): SignedVideoStatusUploadAuth {
+  const { cloudName, apiKey, apiSecret } = config.cloudinary;
+  if (!cloudName || !apiKey || !apiSecret) {
+    throw new AppError(
+      "Cloudinary storage is not configured on the server",
+      500,
+      "CLOUDINARY_NOT_CONFIGURED"
+    );
+  }
+
+  const timestamp = Math.floor(Date.now() / 1000);
+  const folder = `callink/statuses/${input.userId}`;
+  const publicId = crypto.randomUUID();
+  const deliveryType = "upload" as const;
+
+  const signature = signCloudinaryParams(
+    {
+      folder,
+      public_id: publicId,
+      timestamp,
+      type: deliveryType,
+    },
+    apiSecret
+  );
+
+  const tokenPayload: SignedVideoStatusTokenPayload = {
+    userId: input.userId,
+    publicId,
+    folder,
+    mimeType: input.mimeType,
+    maxBytes: input.maxBytes,
+    exp: timestamp + 15 * 60,
+  };
+  const encoded = Buffer.from(JSON.stringify(tokenPayload), "utf8").toString(
+    "base64url"
+  );
+  const tokenSig = crypto
+    .createHmac("sha256", config.jwt.secret)
+    .update(encoded)
+    .digest("base64url");
+
+  return {
+    uploadUrl: `https://api.cloudinary.com/v1_1/${encodeURIComponent(
+      cloudName
+    )}/video/upload`,
+    cloudName,
+    apiKey,
+    timestamp,
+    signature,
+    folder,
+    publicId,
+    deliveryType,
+    uploadToken: `${encoded}.${tokenSig}`,
+  };
+}
+
+export function verifySignedVideoStatusToken(
+  token: string,
+  expectedUserId: string
+): SignedVideoStatusTokenPayload {
+  const parts = token.split(".");
+  if (parts.length !== 2) {
+    throw new AppError(
+      "Invalid video upload authorization token",
+      400,
+      "INVALID_VIDEO_UPLOAD_TOKEN"
+    );
+  }
+
+  const [encoded, providedSig] = parts;
+  const expectedSig = crypto
+    .createHmac("sha256", config.jwt.secret)
+    .update(encoded)
+    .digest("base64url");
+
+  const bufA = Buffer.from(providedSig, "utf8");
+  const bufB = Buffer.from(expectedSig, "utf8");
+  if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+    throw new AppError(
+      "Invalid video upload authorization token",
+      400,
+      "INVALID_VIDEO_UPLOAD_TOKEN"
+    );
+  }
+
+  let parsed: SignedVideoStatusTokenPayload;
+  try {
+    parsed = JSON.parse(
+      Buffer.from(encoded, "base64url").toString("utf8")
+    ) as SignedVideoStatusTokenPayload;
+  } catch {
+    throw new AppError(
+      "Invalid video upload authorization token",
+      400,
+      "INVALID_VIDEO_UPLOAD_TOKEN"
+    );
+  }
+
+  if (
+    !parsed ||
+    parsed.userId !== expectedUserId ||
+    typeof parsed.exp !== "number" ||
+    parsed.exp < Math.floor(Date.now() / 1000)
+  ) {
+    throw new AppError(
+      "Video upload authorization expired or invalid",
+      400,
+      "INVALID_VIDEO_UPLOAD_TOKEN"
+    );
+  }
+
+  return parsed;
+}

@@ -2,18 +2,23 @@ import express, { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
+  authorizeVideoStatusHandler,
   createImageStatusHandler,
   createTextStatusHandler,
+  createVideoStatusHandler,
   deleteStatusHandler,
   getStatusByIdHandler,
   getStatusImageHandler,
+  getVideoStatusQuotaHandler,
   listMyStatusesHandler,
   listPublicStatusesHandler,
   shareStatusHandler,
   toggleStatusReactionHandler,
 } from "./statuses.controller";
 import {
+  authorizeVideoStatusSchema,
   createTextStatusSchema,
+  createVideoStatusSchema,
   listStatusesQuerySchema,
   shareStatusSchema,
   statusIdParamSchema,
@@ -31,6 +36,20 @@ router.get(
 );
 
 router.get("/me", listMyStatusesHandler);
+
+router.get("/video/quota", getVideoStatusQuotaHandler);
+
+router.post(
+  "/video/authorize",
+  validate({ body: authorizeVideoStatusSchema }),
+  authorizeVideoStatusHandler
+);
+
+router.post(
+  "/video",
+  validate({ body: createVideoStatusSchema }),
+  createVideoStatusHandler
+);
 
 router.post(
   "/",

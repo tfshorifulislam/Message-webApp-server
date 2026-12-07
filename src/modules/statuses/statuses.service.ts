@@ -1,5 +1,6 @@
 import crypto from "crypto";
-import { query } from "../../config/database";
+import { config } from "../../config";
+import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
 import { AppError } from "../../utils/app-error";
 import { assertConversationParticipant } from "../conversations/conversations.service";
@@ -9,18 +10,25 @@ import {
 } from "../music/music.service";
 import { MusicLanguage } from "../music/music.types";
 import {
+  createSignedVideoStatusUploadAuth,
   deleteCloudinaryAsset,
   isCloudinaryConfigured,
+  SignedVideoStatusUploadAuth,
   uploadPublicImageToCloudinary,
+  verifySignedVideoStatusToken,
 } from "../messages/cloudinary.service";
 import {
   PaginatedStatuses,
   StatusItem,
   StatusType,
   StatusVisibility,
+  VideoStatusQuota,
 } from "./statuses.types";
 
 export const MAX_STATUS_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_STATUS_VIDEO_BYTES = 50 * 1024 * 1024;
+export const MAX_STATUS_VIDEO_DURATION_SECONDS = 30;
+export const DAILY_VIDEO_STATUS_LIMIT = 3;
 const MAX_TEXT_STATUS_LENGTH = 500;
 const DEFAULT_STATUS_BG = "#1f2c34";
 
@@ -33,6 +41,32 @@ const ALLOWED_STATUS_IMAGE_MIMES = new Set([
   "image/heic",
   "image/heif",
 ]);
+
+const ALLOWED_STATUS_VIDEO_MIMES = new Set([
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+  "video/x-m4v",
+  "video/3gpp",
+]);
+
+export function normalizeStatusVideoMimeType(
+  rawContentType: string | undefined
+): string {
+  const base =
+    (rawContentType || "")
+      .split(";")[0]
+      ?.trim()
+      .toLowerCase() || "";
+  if (!ALLOWED_STATUS_VIDEO_MIMES.has(base)) {
+    throw new AppError(
+      "Unsupported video format. Allowed: MP4, WebM, MOV, M4V, 3GP",
+      400,
+      "UNSUPPORTED_STATUS_VIDEO"
+    );
+  }
+  return base;
+}
 
 export function normalizeStatusImageMimeType(
   rawContentType: string | undefined
@@ -63,6 +97,13 @@ interface StatusRow {
   image_url: string | null;
   image_mime_type: string | null;
   image_byte_size: number | null;
+  video_public_id?: string | null;
+  video_url?: string | null;
+  video_mime_type?: string | null;
+  video_byte_size?: number | null;
+  video_duration_seconds?: number | null;
+  video_width?: number | null;
+  video_height?: number | null;
   visibility: StatusVisibility;
   expires_at: Date;
   created_at: Date;
@@ -135,6 +176,25 @@ function mapStatusRow(row: StatusRow): StatusItem {
     imageMimeType: row.image_mime_type,
     imageByteSize:
       row.image_byte_size !== null ? Number(row.image_byte_size) : null,
+    videoUrl: row.video_url ?? null,
+    videoMimeType: row.video_mime_type ?? null,
+    videoByteSize:
+      row.video_byte_size !== null && row.video_byte_size !== undefined
+        ? Number(row.video_byte_size)
+        : null,
+    videoDurationSeconds:
+      row.video_duration_seconds !== null &&
+      row.video_duration_seconds !== undefined
+        ? Number(row.video_duration_seconds)
+        : null,
+    videoWidth:
+      row.video_width !== null && row.video_width !== undefined
+        ? Number(row.video_width)
+        : null,
+    videoHeight:
+      row.video_height !== null && row.video_height !== undefined
+        ? Number(row.video_height)
+        : null,
     visibility: row.visibility,
     expiresAt: row.expires_at.toISOString(),
     createdAt: row.created_at.toISOString(),
@@ -380,6 +440,13 @@ export async function listPublicStatuses(options: {
        s.image_url,
        s.image_mime_type,
        s.image_byte_size,
+       s.video_public_id,
+       s.video_url,
+       s.video_mime_type,
+       s.video_byte_size,
+       s.video_duration_seconds,
+       s.video_width,
+       s.video_height,
        s.visibility,
        s.expires_at,
        s.created_at,
@@ -435,6 +502,13 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
        s.image_url,
        s.image_mime_type,
        s.image_byte_size,
+       s.video_public_id,
+       s.video_url,
+       s.video_mime_type,
+       s.video_byte_size,
+       s.video_duration_seconds,
+       s.video_width,
+       s.video_height,
        s.visibility,
        s.expires_at,
        s.created_at,
@@ -491,6 +565,13 @@ export async function getStatusById(
        s.image_url,
        s.image_mime_type,
        s.image_byte_size,
+       s.video_public_id,
+       s.video_url,
+       s.video_mime_type,
+       s.video_byte_size,
+       s.video_duration_seconds,
+       s.video_width,
+       s.video_height,
        s.visibility,
        s.expires_at,
        s.created_at,
@@ -585,9 +666,10 @@ export async function deleteOwnStatus(
     id: string;
     user_id: string;
     image_public_id: string | null;
+    video_public_id: string | null;
     deleted_at: Date | null;
   }>(
-    `SELECT id, user_id, image_public_id, deleted_at
+    `SELECT id, user_id, image_public_id, video_public_id, deleted_at
      FROM user_statuses
      WHERE id = $1`,
     [statusId]
@@ -616,8 +698,223 @@ export async function deleteOwnStatus(
   if (row.image_public_id) {
     void deleteCloudinaryAsset(row.image_public_id, "image", "upload");
   }
+  if (row.video_public_id) {
+    void deleteCloudinaryAsset(row.video_public_id, "video", "upload");
+  }
 
   return { id: statusId, deleted: true };
+}
+
+export async function getVideoStatusQuota(
+  userId: string
+): Promise<VideoStatusQuota> {
+  const res = await query<{ used: number | string }>(
+    `SELECT COUNT(*)::int AS used
+     FROM user_statuses
+     WHERE user_id = $1
+       AND type = 'video'
+       AND created_at >= NOW() - INTERVAL '24 hours'`,
+    [userId]
+  );
+  const used = Number(res.rows[0]?.used ?? 0);
+  return {
+    limit: DAILY_VIDEO_STATUS_LIMIT,
+    used,
+    remaining: Math.max(0, DAILY_VIDEO_STATUS_LIMIT - used),
+  };
+}
+
+export async function authorizeVideoStatusUpload(
+  userId: string,
+  input: {
+    fileName: string;
+    mimeType: string;
+    byteSize: number;
+    durationSeconds: number;
+  }
+): Promise<SignedVideoStatusUploadAuth & { quota: VideoStatusQuota }> {
+  const normalizedMime = normalizeStatusVideoMimeType(input.mimeType);
+  if (input.byteSize <= 0 || input.byteSize > MAX_STATUS_VIDEO_BYTES) {
+    throw new AppError(
+      "Optimized video exceeds maximum size of 50 MB",
+      413,
+      "STATUS_VIDEO_TOO_LARGE"
+    );
+  }
+  if (
+    input.durationSeconds <= 0 ||
+    input.durationSeconds > MAX_STATUS_VIDEO_DURATION_SECONDS
+  ) {
+    throw new AppError(
+      "Video duration cannot exceed 30 seconds",
+      400,
+      "STATUS_VIDEO_TOO_LONG"
+    );
+  }
+
+  const quota = await getVideoStatusQuota(userId);
+  if (quota.remaining <= 0) {
+    throw new AppError(
+      "Daily limit reached: maximum 3 video statuses per 24 hours",
+      429,
+      "VIDEO_QUOTA_EXCEEDED"
+    );
+  }
+
+  const auth = createSignedVideoStatusUploadAuth({
+    userId,
+    mimeType: normalizedMime,
+    maxBytes: input.byteSize,
+  });
+
+  return {
+    ...auth,
+    quota,
+  };
+}
+
+export async function createVideoStatus(
+  userId: string,
+  input: {
+    uploadToken: string;
+    publicId: string;
+    secureUrl: string;
+    bytes: number;
+    durationSeconds: number;
+    width: number;
+    height: number;
+    mimeType: string;
+    caption?: string;
+    musicTrackId?: string;
+    musicStartSeconds?: number;
+    musicEndSeconds?: number;
+  }
+): Promise<{ status: StatusItem; quota: VideoStatusQuota }> {
+  const token = verifySignedVideoStatusToken(input.uploadToken, userId);
+  const expectedFullPublicId = `${token.folder}/${token.publicId}`;
+  if (
+    input.publicId !== expectedFullPublicId &&
+    input.publicId !== token.publicId
+  ) {
+    throw new AppError(
+      "Uploaded video public ID does not match authorization",
+      400,
+      "INVALID_VIDEO_UPLOAD_TOKEN"
+    );
+  }
+
+  const expectedCloudPrefix = config.cloudinary.cloudName
+    ? `https://res.cloudinary.com/${config.cloudinary.cloudName}/video/upload/`
+    : "https://res.cloudinary.com/";
+  if (!input.secureUrl.startsWith(expectedCloudPrefix)) {
+    throw new AppError(
+      "Video URL does not match configured Cloudinary account",
+      400,
+      "INVALID_VIDEO_URL"
+    );
+  }
+
+  const normalizedMime = normalizeStatusVideoMimeType(input.mimeType);
+  if (input.bytes <= 0 || input.bytes > MAX_STATUS_VIDEO_BYTES) {
+    throw new AppError(
+      "Optimized video exceeds maximum size of 50 MB",
+      413,
+      "STATUS_VIDEO_TOO_LARGE"
+    );
+  }
+  if (
+    input.durationSeconds <= 0 ||
+    input.durationSeconds > MAX_STATUS_VIDEO_DURATION_SECONDS
+  ) {
+    void deleteCloudinaryAsset(expectedFullPublicId, "video", "upload");
+    throw new AppError(
+      "Video duration cannot exceed 30 seconds",
+      400,
+      "STATUS_VIDEO_TOO_LONG"
+    );
+  }
+
+  const music = await resolveValidatedMusicSelection(
+    input.musicTrackId,
+    input.musicStartSeconds,
+    input.musicEndSeconds
+  );
+  const caption = input.caption?.trim() || null;
+
+  const { insertedId, usedAfter } = await withTransaction(async (client) => {
+    // Serialize concurrent video status creations per user to prevent bypassing 3/24h limit
+    await client.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [
+      userId,
+    ]);
+
+    const countRes = await client.query<{ used: number | string }>(
+      `SELECT COUNT(*)::int AS used
+       FROM user_statuses
+       WHERE user_id = $1
+         AND type = 'video'
+         AND created_at >= NOW() - INTERVAL '24 hours'`,
+      [userId]
+    );
+    const used = Number(countRes.rows[0]?.used ?? 0);
+    if (used >= DAILY_VIDEO_STATUS_LIMIT) {
+      throw new AppError(
+        "Daily limit reached: maximum 3 video statuses per 24 hours",
+        429,
+        "VIDEO_QUOTA_EXCEEDED"
+      );
+    }
+
+    const inserted = await client.query<{ id: string }>(
+      `INSERT INTO user_statuses (
+         user_id,
+         type,
+         text_content,
+         video_public_id,
+         video_url,
+         video_mime_type,
+         video_byte_size,
+         video_duration_seconds,
+         video_width,
+         video_height,
+         visibility,
+         music_track_id,
+         music_start_seconds,
+         music_end_seconds
+       )
+       VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', $10, $11, $12)
+       RETURNING id`,
+      [
+        userId,
+        caption,
+        expectedFullPublicId,
+        input.secureUrl,
+        normalizedMime,
+        input.bytes,
+        input.durationSeconds,
+        input.width,
+        input.height,
+        music?.trackId ?? null,
+        music?.startSeconds ?? null,
+        music?.endSeconds ?? null,
+      ]
+    );
+
+    return { insertedId: inserted.rows[0].id, usedAfter: used + 1 };
+  });
+
+  if (music) {
+    void incrementMusicTrackPlayCount(music.trackId).catch(() => {});
+  }
+
+  const status = await getStatusById(insertedId, userId);
+  return {
+    status,
+    quota: {
+      limit: DAILY_VIDEO_STATUS_LIMIT,
+      used: usedAfter,
+      remaining: Math.max(0, DAILY_VIDEO_STATUS_LIMIT - usedAfter),
+    },
+  };
 }
 
 export async function sharePublicStatus(

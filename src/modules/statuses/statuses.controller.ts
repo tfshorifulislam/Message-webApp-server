@@ -2,11 +2,14 @@ import { Request, Response } from "express";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import {
+  authorizeVideoStatusUpload,
   createImageStatus,
   createTextStatus,
+  createVideoStatus,
   deleteOwnStatus,
   getStatusById,
   getStatusImageData,
+  getVideoStatusQuota,
   listMyStatuses,
   listPublicStatuses,
   sharePublicStatus,
@@ -178,6 +181,40 @@ export const toggleStatusReactionHandler = asyncHandler(
     res.status(200).json({
       success: true,
       data: result,
+    });
+  }
+);
+
+export const getVideoStatusQuotaHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const quota = await getVideoStatusQuota(authUser.id);
+    res.status(200).json({
+      success: true,
+      data: quota,
+    });
+  }
+);
+
+export const authorizeVideoStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const result = await authorizeVideoStatusUpload(authUser.id, req.body);
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const createVideoStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const result = await createVideoStatus(authUser.id, req.body);
+    res.status(201).json({
+      success: true,
+      data: result.status,
+      quota: result.quota,
     });
   }
 );
