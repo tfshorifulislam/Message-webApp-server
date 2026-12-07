@@ -1,30 +1,8 @@
 import { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
 import { validate } from "../../middleware/validate.middleware";
-import {
-  blockUserHandler,
-  getBlockedUsersHandler,
-  getContactsHandler,
-  getMe,
-  getUserByUsernameHandler,
-  registerPushTokenHandler,
-  reportUserHandler,
-  searchUsersHandler,
-  unblockUserHandler,
-  unregisterPushTokenHandler,
-  updateMe,
-  updateMySettingsHandler,
-} from "./users.controller";
-import {
-  registerPushTokenSchema,
-  reportUserSchema,
-  searchUsersQuerySchema,
-  unregisterPushTokenSchema,
-  updateProfileSchema,
-  updateUserSettingsSchema,
-  userIdParamSchema,
-  usernameParamSchema,
-} from "./users.validation";
+import { blockUserHandler, getBlockedUsersHandler, getContactsHandler, getMe, getUserByUsernameHandler, registerPushTokenHandler, reportUserHandler, searchUsersHandler, unblockUserHandler, unregisterPushTokenHandler, updateMe, updateMySettingsHandler, } from "./users.controller";
+import { registerPushTokenSchema, reportUserSchema, searchUsersQuerySchema, unregisterPushTokenSchema, updateProfileSchema, updateUserSettingsSchema, userIdParamSchema, usernameParamSchema, } from "./users.validation";
 
 const router = Router();
 
