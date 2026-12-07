@@ -20,6 +20,7 @@ export const REQUIRED_TABLES = [
   "call_participants",
   "user_statuses",
   "status_reactions",
+  "music_tracks",
   "schema_migrations",
 ] as const;
 
@@ -449,6 +450,46 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         UNIQUE (status_id, user_id)
       );
       CREATE INDEX IF NOT EXISTS idx_status_reactions_status_id ON status_reactions (status_id);
+    `,
+  },
+  {
+    table: "music_tracks",
+    sql: `
+      CREATE TABLE IF NOT EXISTS music_tracks (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        title VARCHAR(200) NOT NULL,
+        artist VARCHAR(200) NOT NULL,
+        language VARCHAR(40) NOT NULL CHECK (language IN ('Bangla', 'Hindi', 'English')),
+        genre VARCHAR(60) NOT NULL,
+        mood VARCHAR(60) NOT NULL,
+        duration_seconds INTEGER NOT NULL CHECK (duration_seconds > 0),
+        audio_url TEXT NOT NULL,
+        cover_image_url TEXT,
+        license_type VARCHAR(80) NOT NULL,
+        source VARCHAR(160) NOT NULL,
+        is_trending BOOLEAN NOT NULL DEFAULT FALSE,
+        play_count INTEGER NOT NULL DEFAULT 0,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (title, artist)
+      );
+      CREATE INDEX IF NOT EXISTS idx_music_tracks_filter ON music_tracks (is_active, language, is_trending DESC, play_count DESC);
+      ALTER TABLE user_statuses
+        ADD COLUMN IF NOT EXISTS music_track_id UUID REFERENCES music_tracks(id) ON DELETE SET NULL,
+        ADD COLUMN IF NOT EXISTS music_start_seconds INTEGER,
+        ADD COLUMN IF NOT EXISTS music_end_seconds INTEGER;
+      INSERT INTO music_tracks (title, artist, language, genre, mood, duration_seconds, audio_url, cover_image_url, license_type, source, is_trending)
+      VALUES
+        ('Akash Prodeep Jole', 'Hemanta Mukherjee', 'Bangla', 'Classic', 'Nostalgic', 180, 'https://upload.wikimedia.org/wikipedia/commons/9/90/%E0%A6%86%E0%A6%95%E0%A6%BE%E0%A6%B6_%E0%A6%AA%E0%A7%8D%E0%A6%B0%E0%A6%A6%E0%A7%80%E0%A6%AA_%E0%A6%9C%E0%A7%8D%E0%A6%AC%E0%A6%B2%E0%A7%87.mp3', NULL, 'Public Domain', 'Wikimedia Commons', TRUE),
+        ('Ami Eto Je Tomay Bhalobeshechi', 'Manabendra Mukhopadhyay', 'Bangla', 'Classic', 'Romantic', 185, 'https://upload.wikimedia.org/wikipedia/commons/3/3d/%E0%A6%86%E0%A6%AE%E0%A6%BF_%E0%A6%8F%E0%A6%A4_%E0%A6%AF%E0%A7%87_%E0%A6%A4%E0%A7%8B%E0%A6%AE%E0%A6%BE%E0%A6%AF%E0%A6%BC_%E0%A6%AD%E0%A6%BE%E0%A6%B2%E0%A6%AC%E0%A7%87%E0%A6%B8%E0%A7%87%E0%A6%9B%E0%A6%BF.mp3', NULL, 'Public Domain', 'Wikimedia Commons', TRUE),
+        ('Ei Poth Jodi Na Shesh Hoy', 'Hemanta & Sandhya Mukherjee', 'Bangla', 'Classic', 'Romantic', 195, 'https://upload.wikimedia.org/wikipedia/commons/1/16/%E0%A6%8F%E0%A6%87_%E0%A6%AA%E0%A6%A5_%E0%A6%AF%E0%A6%A6%E0%A6%BF_%E0%A6%A8%E0%A6%BE_%E0%A6%B6%E0%A7%87%E0%A6%B7_%E0%A6%B9%E0%A6%AF%E0%A6%BC_%28%E0%A6%A6%E0%A7%8D%E0%A6%AC%E0%A7%88%E0%A6%A4%29.mp3', NULL, 'Public Domain', 'Wikimedia Commons', FALSE),
+        ('Aan Baan Jiya Mein Lago', 'Gauhar Jaan', 'Hindi', 'Classical', 'Calm', 167, 'https://upload.wikimedia.org/wikipedia/commons/7/7e/Aan_Baan_Jiya_Mein_Lago.ogg', NULL, 'Public Domain', 'Wikimedia Commons', TRUE),
+        ('Hai Gokul Ghar Ke Chora', 'Gauhar Jaan', 'Hindi', 'Classical', 'Soulful', 175, 'https://upload.wikimedia.org/wikipedia/commons/8/86/Hai_Gokul_Ghar_Ke_Chora_-_Khyal_Multani.ogg', NULL, 'Public Domain', 'Wikimedia Commons', FALSE),
+        ('Chalo Bhaiya Ekta Banaake', 'Ekta Kala Manch', 'Hindi', 'Folk', 'Uplifting', 450, 'https://upload.wikimedia.org/wikipedia/commons/2/27/Chalo_Bhaiya_Ekta_Banaake.ogg', NULL, 'CC BY-SA 3.0', 'Wikimedia Commons', TRUE),
+        ('Impromptu in Quarter Comma Meantone', 'Kevin MacLeod', 'English', 'Instrumental', 'Chill', 153, 'https://upload.wikimedia.org/wikipedia/commons/b/b8/Kevin_MacLeod_-_Impromptu_in_Quarter_Comma_Meantone.ogg', NULL, 'CC BY 3.0', 'Wikimedia Commons / Incompetech', TRUE),
+        ('Also Sprach Zarathustra - Einleitung', 'Kevin MacLeod', 'English', 'Cinematic', 'Epic', 86, 'https://upload.wikimedia.org/wikipedia/commons/0/0b/Also_Sprach_Zarathustra_-_Einleitung.ogg', NULL, 'CC BY 3.0', 'Wikimedia Commons / Incompetech', FALSE),
+        ('News Theme', 'Kevin MacLeod', 'English', 'Electronic', 'Upbeat', 60, 'https://upload.wikimedia.org/wikipedia/commons/1/19/News_Theme.wav', NULL, 'CC BY-SA 4.0', 'Wikimedia Commons / Incompetech', TRUE)
+      ON CONFLICT (title, artist) DO NOTHING;
     `,
   },
   {

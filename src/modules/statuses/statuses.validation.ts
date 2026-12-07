@@ -17,6 +17,9 @@ export const createTextStatusSchema = z.object({
     .trim()
     .regex(/^#[0-9a-fA-F]{3,8}$/, "Invalid background color hex")
     .optional(),
+  musicTrackId: z.string().uuid("Invalid music track ID").optional(),
+  musicStartSeconds: z.coerce.number().int().min(0).optional(),
+  musicEndSeconds: z.coerce.number().int().min(1).optional(),
 });
 
 export const uploadImageStatusQuerySchema = z.object({
@@ -26,6 +29,9 @@ export const uploadImageStatusQuerySchema = z.object({
     .max(700, "Caption cannot exceed 700 characters")
     .optional(),
   fileName: z.string().trim().min(1).max(255).optional().default("status"),
+  musicTrackId: z.string().uuid("Invalid music track ID").optional(),
+  musicStartSeconds: z.coerce.number().int().min(0).optional(),
+  musicEndSeconds: z.coerce.number().int().min(1).optional(),
 });
 
 export const listStatusesQuerySchema = z.object({

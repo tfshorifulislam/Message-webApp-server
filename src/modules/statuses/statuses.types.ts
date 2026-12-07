@@ -1,3 +1,5 @@
+import { MusicTrack } from "../music/music.types";
+
 export type StatusType = "text" | "image";
 
 export type StatusVisibility = "public";
@@ -7,6 +9,13 @@ export interface StatusAuthor {
   name: string;
   username: string;
   avatarUrl: string | null;
+}
+
+export interface StatusMusicSelection {
+  trackId: string;
+  startSeconds: number;
+  endSeconds: number;
+  track: MusicTrack;
 }
 
 export interface StatusItem {
@@ -23,6 +32,7 @@ export interface StatusItem {
   createdAt: string;
   reactionCount: number;
   reactedByMe: boolean;
+  music: StatusMusicSelection | null;
   author: StatusAuthor;
 }
 

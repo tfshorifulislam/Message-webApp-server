@@ -32,12 +32,27 @@ export const createImageStatusHandler = asyncHandler(
     const fileName = String(req.query.fileName || "status");
     const caption =
       typeof req.query.caption === "string" ? req.query.caption : undefined;
+    const musicTrackId =
+      typeof req.query.musicTrackId === "string" && req.query.musicTrackId
+        ? req.query.musicTrackId
+        : undefined;
+    const musicStartSeconds =
+      req.query.musicStartSeconds !== undefined
+        ? Number(req.query.musicStartSeconds)
+        : undefined;
+    const musicEndSeconds =
+      req.query.musicEndSeconds !== undefined
+        ? Number(req.query.musicEndSeconds)
+        : undefined;
 
     const status = await createImageStatus(authUser.id, {
       fileBuffer,
       fileName,
       mimeType: String(req.headers["content-type"] || ""),
       caption,
+      musicTrackId,
+      musicStartSeconds,
+      musicEndSeconds,
     });
 
     res.status(201).json({

@@ -32,10 +32,48 @@ type MockStatus = {
 };
 
 const users = new Map<string, MockUser>();
-const statuses = new Map<string, MockStatus>();
+const statuses = new Map<string, MockStatus & { music_track_id?: string | null; music_start_seconds?: number | null; music_end_seconds?: number | null }>();
 const statusReactions = new Map<string, Set<string>>();
 const allowedParticipantConvs = new Set<string>();
+const MOCK_TRACK_ID = "33333333-3333-4333-8333-333333333333";
+const mockTracks = [
+  {
+    id: MOCK_TRACK_ID,
+    title: "Akash Prodeep Jole",
+    artist: "Hemanta Mukherjee",
+    language: "Bangla",
+    genre: "Classic",
+    mood: "Nostalgic",
+    duration_seconds: 180,
+    audio_url: "https://upload.wikimedia.org/wikipedia/commons/9/90/%E0%A6%86%E0%A6%95%E0%A6%BE%E0%A6%B6_%E0%A6%AA%E0%A7%8D%E0%A6%B0%E0%A6%A6%E0%A7%80%E0%A6%AA_%E0%A6%9C%E0%A7%8D%E0%A6%AC%E0%A6%B2%E0%A7%87.mp3",
+    cover_image_url: null,
+    license_type: "Public Domain",
+    source: "Wikimedia Commons",
+    is_trending: true,
+    play_count: 5,
+    is_active: true,
+  },
+];
 let seq = 0;
+
+function getTrackJoinMeta(s: { music_track_id?: string | null }) {
+  const t = s.music_track_id ? mockTracks.find((m) => m.id === s.music_track_id) : null;
+  if (!t) return {};
+  return {
+    mt_title: t.title,
+    mt_artist: t.artist,
+    mt_language: t.language,
+    mt_genre: t.genre,
+    mt_mood: t.mood,
+    mt_duration_seconds: t.duration_seconds,
+    mt_audio_url: t.audio_url,
+    mt_cover_image_url: t.cover_image_url,
+    mt_license_type: t.license_type,
+    mt_source: t.source,
+    mt_is_trending: t.is_trending,
+    mt_play_count: t.play_count,
+  };
+}
 
 function getReactionMeta(statusId: string, viewerUserId?: string) {
   const reactors = statusReactions.get(statusId) ?? new Set<string>();
@@ -69,7 +107,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: u ? [u] : [] };
     }
 
-    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, background_color, visibility )")) {
+    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, background_color, visibility, music_track_id, music_start_seconds, music_end_seconds )")) {
       seq += 1;
       const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
       const now = new Date();
@@ -88,11 +126,14 @@ vi.mock("../src/config/database", () => ({
         expires_at: new Date(now.getTime() + 86_400_000),
         created_at: now,
         deleted_at: null,
+        music_track_id: params[3] ? String(params[3]) : null,
+        music_start_seconds: params[4] !== null && params[4] !== undefined ? Number(params[4]) : null,
+        music_end_seconds: params[5] !== null && params[5] !== undefined ? Number(params[5]) : null,
       });
       return { rows: [{ id }] };
     }
 
-    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, image_public_id, image_url, image_mime_type, image_byte_size, image_data, visibility )")) {
+    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, image_public_id, image_url, image_mime_type, image_byte_size, image_data, visibility, music_track_id, music_start_seconds, music_end_seconds )")) {
       seq += 1;
       const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
       const now = new Date();
@@ -111,11 +152,35 @@ vi.mock("../src/config/database", () => ({
         expires_at: new Date(now.getTime() + 86_400_000),
         created_at: now,
         deleted_at: null,
+        music_track_id: params[7] ? String(params[7]) : null,
+        music_start_seconds: params[8] !== null && params[8] !== undefined ? Number(params[8]) : null,
+        music_end_seconds: params[9] !== null && params[9] !== undefined ? Number(params[9]) : null,
       });
       return { rows: [{ id }] };
     }
 
-    if (normalized.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id AND u.is_active = TRUE WHERE s.id = $1")) {
+    if (normalized.includes("FROM music_tracks WHERE id = $1 AND is_active = TRUE")) {
+      const t = mockTracks.find((m) => m.id === String(params[0]) && m.is_active);
+      return { rows: t ? [t] : [] };
+    }
+
+    if (normalized.startsWith("SELECT COUNT(*)::text AS total FROM music_tracks")) {
+      return { rows: [{ total: String(mockTracks.length) }] };
+    }
+
+    if (normalized.includes("FROM music_tracks WHERE")) {
+      return { rows: mockTracks };
+    }
+
+    if (normalized.includes("SELECT ARRAY(SELECT DISTINCT genre FROM music_tracks")) {
+      return { rows: [{ genres: ["Classic"], moods: ["Nostalgic"] }] };
+    }
+
+    if (normalized.startsWith("UPDATE music_tracks SET play_count = play_count + 1")) {
+      return { rows: [] };
+    }
+
+    if (normalized.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id") && normalized.includes("WHERE s.id = $1")) {
       const s = statuses.get(String(params[0]));
       if (!s || s.deleted_at || s.expires_at.getTime() <= Date.now()) {
         return { rows: [] };
@@ -127,6 +192,7 @@ vi.mock("../src/config/database", () => ({
         rows: [
           {
             ...s,
+            ...getTrackJoinMeta(s),
             author_name: u.name,
             author_username: u.username,
             author_avatar_url: u.avatar_url,
@@ -151,7 +217,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: [{ total: String(active.length) }] };
     }
 
-    if (normalized.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id AND u.is_active = TRUE WHERE")) {
+    if (normalized.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id AND u.is_active = TRUE") && normalized.includes("ORDER BY s.created_at DESC")) {
       const hasUserFilter = normalized.includes("AND s.user_id = $1");
       const hasExcludeFilter = normalized.includes("AND s.user_id != $1");
       const filterUserId = hasUserFilter ? String(params[0]) : null;
@@ -183,7 +249,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: active };
     }
 
-    if (normalized.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id WHERE s.user_id = $1")) {
+    if (normalized.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id") && normalized.includes("WHERE s.user_id = $1 AND s.deleted_at IS NULL")) {
       const uid = String(params[0]);
       const mine = Array.from(statuses.values())
         .filter(
@@ -554,5 +620,42 @@ describe("Callink Status API (unit)", () => {
     expect(aliceMine.status).toBe(200);
     expect(aliceMine.body.data).toHaveLength(1);
     expect(aliceMine.body.data[0].userId).toBe(ALICE_ID);
+  });
+
+  it("lists verified music tracks and attaches validated 15-30s music segments to statuses", async () => {
+    const musicRes = await request(app)
+      .get("/api/music?language=Bangla&trending=true")
+      .set("Authorization", `Bearer ${aliceToken}`);
+    expect(musicRes.status).toBe(200);
+    expect(musicRes.body.data).toHaveLength(1);
+    expect(musicRes.body.data[0].title).toBe("Akash Prodeep Jole");
+
+    // Reject segment shorter than 15s
+    const badSeg = await request(app)
+      .post("/api/statuses")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        textContent: "Too short segment",
+        musicTrackId: MOCK_TRACK_ID,
+        musicStartSeconds: 10,
+        musicEndSeconds: 18,
+      });
+    expect(badSeg.status).toBe(400);
+
+    // Accept valid 20s segment
+    const okRes = await request(app)
+      .post("/api/statuses")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        textContent: "Evening vibes",
+        musicTrackId: MOCK_TRACK_ID,
+        musicStartSeconds: 15,
+        musicEndSeconds: 35,
+      });
+    expect(okRes.status).toBe(201);
+    expect(okRes.body.data.music.trackId).toBe(MOCK_TRACK_ID);
+    expect(okRes.body.data.music.startSeconds).toBe(15);
+    expect(okRes.body.data.music.endSeconds).toBe(35);
+    expect(okRes.body.data.music.track.artist).toBe("Hemanta Mukherjee");
   });
 });
