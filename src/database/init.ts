@@ -19,6 +19,7 @@ export const REQUIRED_TABLES = [
   "calls",
   "call_participants",
   "user_statuses",
+  "status_reactions",
   "schema_migrations",
 ] as const;
 
@@ -434,6 +435,20 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       );
       CREATE INDEX IF NOT EXISTS idx_user_statuses_active_feed ON user_statuses (expires_at DESC, created_at DESC) WHERE deleted_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx_user_statuses_user_id ON user_statuses (user_id, created_at DESC) WHERE deleted_at IS NULL;
+    `,
+  },
+  {
+    table: "status_reactions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS status_reactions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        reaction VARCHAR(20) NOT NULL DEFAULT 'love' CHECK (reaction = 'love'),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (status_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_status_reactions_status_id ON status_reactions (status_id);
     `,
   },
   {

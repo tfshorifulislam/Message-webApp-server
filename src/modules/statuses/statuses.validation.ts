@@ -32,6 +32,10 @@ export const listStatusesQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: z.coerce.number().int().min(1).max(100).optional().default(30),
   userId: z.string().uuid("Invalid user ID").optional(),
+  excludeMine: z
+    .union([z.boolean(), z.enum(["true", "false"])])
+    .optional()
+    .transform((val) => val === true || val === "true"),
 });
 
 export const shareStatusSchema = z.object({
@@ -39,4 +43,8 @@ export const shareStatusSchema = z.object({
     .array(z.string().uuid("Invalid conversation ID"))
     .min(1, "Select at least one conversation")
     .max(10, "Cannot share to more than 10 conversations at once"),
+});
+
+export const toggleStatusReactionSchema = z.object({
+  reacted: z.boolean().optional(),
 });

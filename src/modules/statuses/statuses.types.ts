@@ -21,6 +21,8 @@ export interface StatusItem {
   visibility: StatusVisibility;
   expiresAt: string;
   createdAt: string;
+  reactionCount: number;
+  reactedByMe: boolean;
   author: StatusAuthor;
 }
 

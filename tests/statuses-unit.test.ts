@@ -33,8 +33,17 @@ type MockStatus = {
 
 const users = new Map<string, MockUser>();
 const statuses = new Map<string, MockStatus>();
+const statusReactions = new Map<string, Set<string>>();
 const allowedParticipantConvs = new Set<string>();
 let seq = 0;
+
+function getReactionMeta(statusId: string, viewerUserId?: string) {
+  const reactors = statusReactions.get(statusId) ?? new Set<string>();
+  return {
+    reaction_count: reactors.size,
+    reacted_by_me: viewerUserId ? reactors.has(viewerUserId) : false,
+  };
+}
 
 vi.mock("../src/modules/conversations/conversations.service", async (importOriginal) => {
   const actual = await importOriginal<
@@ -113,6 +122,7 @@ vi.mock("../src/config/database", () => ({
       }
       const u = users.get(s.user_id);
       if (!u || !u.is_active) return { rows: [] };
+      const viewerId = params.length >= 2 ? String(params[1]) : undefined;
       return {
         rows: [
           {
@@ -120,30 +130,44 @@ vi.mock("../src/config/database", () => ({
             author_name: u.name,
             author_username: u.username,
             author_avatar_url: u.avatar_url,
+            ...getReactionMeta(s.id, viewerId),
           },
         ],
       };
     }
 
     if (normalized.startsWith("SELECT COUNT(*)::text AS total FROM user_statuses s")) {
-      const filterUserId = params.length === 1 ? String(params[0]) : null;
+      const hasUserFilter = normalized.includes("AND s.user_id = $1");
+      const hasExcludeFilter = normalized.includes("AND s.user_id != $1");
+      const filterUserId = hasUserFilter ? String(params[0]) : null;
+      const excludeUserId = hasExcludeFilter ? String(params[0]) : null;
       const active = Array.from(statuses.values()).filter(
         (s) =>
           !s.deleted_at &&
           s.expires_at.getTime() > Date.now() &&
-          (!filterUserId || s.user_id === filterUserId)
+          (!filterUserId || s.user_id === filterUserId) &&
+          (!excludeUserId || s.user_id !== excludeUserId)
       );
       return { rows: [{ total: String(active.length) }] };
     }
 
     if (normalized.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id AND u.is_active = TRUE WHERE")) {
-      const filterUserId = params.length === 3 ? String(params[0]) : null;
+      const hasUserFilter = normalized.includes("AND s.user_id = $1");
+      const hasExcludeFilter = normalized.includes("AND s.user_id != $1");
+      const filterUserId = hasUserFilter ? String(params[0]) : null;
+      const excludeUserId = hasExcludeFilter ? String(params[0]) : null;
+      const hasFilter = hasUserFilter || hasExcludeFilter;
+      const viewerId =
+        params.length >= (hasFilter ? 4 : 3)
+          ? String(params[hasFilter ? 3 : 2])
+          : undefined;
       const active = Array.from(statuses.values())
         .filter(
           (s) =>
             !s.deleted_at &&
             s.expires_at.getTime() > Date.now() &&
-            (!filterUserId || s.user_id === filterUserId)
+            (!filterUserId || s.user_id === filterUserId) &&
+            (!excludeUserId || s.user_id !== excludeUserId)
         )
         .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
         .map((s) => {
@@ -153,6 +177,7 @@ vi.mock("../src/config/database", () => ({
             author_name: u.name,
             author_username: u.username,
             author_avatar_url: u.avatar_url,
+            ...getReactionMeta(s.id, viewerId),
           };
         });
       return { rows: active };
@@ -175,6 +200,7 @@ vi.mock("../src/config/database", () => ({
             author_name: u.name,
             author_username: u.username,
             author_avatar_url: u.avatar_url,
+            ...getReactionMeta(s.id, uid),
           };
         });
       return { rows: mine };
@@ -199,6 +225,35 @@ vi.mock("../src/config/database", () => ({
         s.deleted_at = new Date();
       }
       return { rows: [] };
+    }
+
+    if (normalized.startsWith("INSERT INTO status_reactions")) {
+      const statusId = String(params[0]);
+      const userId = String(params[1]);
+      let set = statusReactions.get(statusId);
+      if (!set) {
+        set = new Set<string>();
+        statusReactions.set(statusId, set);
+      }
+      set.add(userId);
+      return { rows: [] };
+    }
+
+    if (normalized.startsWith("DELETE FROM status_reactions")) {
+      const statusId = String(params[0]);
+      const userId = String(params[1]);
+      const set = statusReactions.get(statusId);
+      const existed = set ? set.delete(userId) : false;
+      return {
+        rows: existed ? [{ id: `${statusId}:${userId}` }] : [],
+        rowCount: existed ? 1 : 0,
+      };
+    }
+
+    if (normalized.includes("AS reaction_count") && normalized.includes("FROM status_reactions WHERE status_id = $1")) {
+      const statusId = String(params[0]);
+      const userId = String(params[1]);
+      return { rows: [getReactionMeta(statusId, userId)] };
     }
 
     return { rows: [] };
@@ -228,6 +283,8 @@ describe("Callink Status API (unit)", () => {
   beforeEach(() => {
     users.clear();
     statuses.clear();
+    statusReactions.clear();
+    allowedParticipantConvs.clear();
     seq = 0;
 
     users.set(ALICE_ID, {
@@ -377,12 +434,15 @@ describe("Callink Status API (unit)", () => {
     allowedParticipantConvs.add(`${conv1}:${BOB_ID}`);
     allowedParticipantConvs.add(`${conv2}:${BOB_ID}`);
 
-    // Author cannot share their own status
+    // Author can also share their own public status to their conversations
     const selfShare = await request(app)
       .post(`/api/statuses/${statusId}/share`)
       .set("Authorization", `Bearer ${aliceToken}`)
       .send({ conversationIds: [conv1] });
-    expect(selfShare.status).toBe(403);
+    expect(selfShare.status).toBe(200);
+    expect(selfShare.body.data.status.id).toBe(statusId);
+    expect(selfShare.body.data.status.author.id).toBe(ALICE_ID);
+    expect(selfShare.body.data.conversationIds).toEqual([conv1]);
 
     // Non-participant conversation is rejected
     const notParticipantShare = await request(app)
@@ -400,5 +460,99 @@ describe("Callink Status API (unit)", () => {
     expect(okShare.body.data.status.id).toBe(statusId);
     expect(okShare.body.data.status.author.id).toBe(ALICE_ID);
     expect(okShare.body.data.conversationIds).toEqual([conv1, conv2]);
+  });
+
+  it("supports love reactions with toggle, duplicate prevention, and multi-user counts", async () => {
+    const createRes = await request(app)
+      .post("/api/statuses")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({ textContent: "Love reaction test" });
+    expect(createRes.status).toBe(201);
+    const statusId = createRes.body.data.id as string;
+    expect(createRes.body.data.reactionCount).toBe(0);
+    expect(createRes.body.data.reactedByMe).toBe(false);
+
+    // Alice likes her own status
+    const aliceLike = await request(app)
+      .post(`/api/statuses/${statusId}/reaction`)
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({ reacted: true });
+    expect(aliceLike.status).toBe(200);
+    expect(aliceLike.body.data).toEqual({
+      statusId,
+      reactionCount: 1,
+      reactedByMe: true,
+    });
+
+    // Duplicate like from Alice does not increment count
+    const aliceDup = await request(app)
+      .post(`/api/statuses/${statusId}/reaction`)
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({ reacted: true });
+    expect(aliceDup.status).toBe(200);
+    expect(aliceDup.body.data.reactionCount).toBe(1);
+    expect(aliceDup.body.data.reactedByMe).toBe(true);
+
+    // Bob also likes Alice's status -> count is 2
+    const bobLike = await request(app)
+      .post(`/api/statuses/${statusId}/reaction`)
+      .set("Authorization", `Bearer ${bobToken}`)
+      .send({});
+    expect(bobLike.status).toBe(200);
+    expect(bobLike.body.data).toEqual({
+      statusId,
+      reactionCount: 2,
+      reactedByMe: true,
+    });
+
+    // Feed reflects persisted count and viewer-specific reactedByMe
+    const feedForBob = await request(app)
+      .get("/api/statuses")
+      .set("Authorization", `Bearer ${bobToken}`);
+    expect(feedForBob.status).toBe(200);
+    expect(feedForBob.body.data[0].reactionCount).toBe(2);
+    expect(feedForBob.body.data[0].reactedByMe).toBe(true);
+
+    // Alice unlikes -> count drops to 1, Alice sees reactedByMe: false
+    const aliceUnlike = await request(app)
+      .post(`/api/statuses/${statusId}/reaction`)
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({ reacted: false });
+    expect(aliceUnlike.status).toBe(200);
+    expect(aliceUnlike.body.data).toEqual({
+      statusId,
+      reactionCount: 1,
+      reactedByMe: false,
+    });
+  });
+
+  it("excludes own statuses in Discover (excludeMine=true) and shows only own in My Status", async () => {
+    const alicePost = await request(app)
+      .post("/api/statuses")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({ textContent: "Alice post" });
+    expect(alicePost.status).toBe(201);
+
+    const bobPost = await request(app)
+      .post("/api/statuses")
+      .set("Authorization", `Bearer ${bobToken}`)
+      .send({ textContent: "Bob post" });
+    expect(bobPost.status).toBe(201);
+
+    // Discover for Alice -> only Bob's post
+    const aliceDiscover = await request(app)
+      .get("/api/statuses?excludeMine=true")
+      .set("Authorization", `Bearer ${aliceToken}`);
+    expect(aliceDiscover.status).toBe(200);
+    expect(aliceDiscover.body.data).toHaveLength(1);
+    expect(aliceDiscover.body.data[0].userId).toBe(BOB_ID);
+
+    // My Status for Alice -> only Alice's post
+    const aliceMine = await request(app)
+      .get(`/api/statuses?userId=${ALICE_ID}`)
+      .set("Authorization", `Bearer ${aliceToken}`);
+    expect(aliceMine.status).toBe(200);
+    expect(aliceMine.body.data).toHaveLength(1);
+    expect(aliceMine.body.data[0].userId).toBe(ALICE_ID);
   });
 });

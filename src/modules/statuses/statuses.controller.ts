@@ -10,6 +10,7 @@ import {
   listMyStatuses,
   listPublicStatuses,
   sharePublicStatus,
+  toggleStatusLoveReaction,
 } from "./statuses.service";
 
 export const createTextStatusHandler = asyncHandler(
@@ -48,15 +49,22 @@ export const createImageStatusHandler = asyncHandler(
 
 export const listPublicStatusesHandler = asyncHandler(
   async (req: Request, res: Response) => {
-    getAuthenticatedUser(req);
+    const authUser = getAuthenticatedUser(req);
     const page = Number(req.query.page || 1);
     const limit = Number(req.query.limit || 30);
     const userId =
       typeof req.query.userId === "string" && req.query.userId.length > 0
         ? req.query.userId
         : undefined;
+    const excludeMine = String(req.query.excludeMine) === "true";
 
-    const result = await listPublicStatuses({ page, limit, userId });
+    const result = await listPublicStatuses({
+      page,
+      limit,
+      userId,
+      excludeUserId: !userId && excludeMine ? authUser.id : undefined,
+      viewerUserId: authUser.id,
+    });
 
     res.status(200).json({
       success: true,
@@ -80,9 +88,9 @@ export const listMyStatusesHandler = asyncHandler(
 
 export const getStatusByIdHandler = asyncHandler(
   async (req: Request, res: Response) => {
-    getAuthenticatedUser(req);
+    const authUser = getAuthenticatedUser(req);
     const statusId = String(req.params.statusId);
-    const status = await getStatusById(statusId);
+    const status = await getStatusById(statusId, authUser.id);
 
     res.status(200).json({
       success: true,
@@ -131,6 +139,25 @@ export const shareStatusHandler = asyncHandler(
       statusId,
       authUser.id,
       req.body.conversationIds
+    );
+
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const toggleStatusReactionHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = String(req.params.statusId);
+    const desiredReacted =
+      typeof req.body?.reacted === "boolean" ? req.body.reacted : undefined;
+    const result = await toggleStatusLoveReaction(
+      statusId,
+      authUser.id,
+      desiredReacted
     );
 
     res.status(200).json({

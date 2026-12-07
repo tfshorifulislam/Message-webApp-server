@@ -10,12 +10,14 @@ import {
   listMyStatusesHandler,
   listPublicStatusesHandler,
   shareStatusHandler,
+  toggleStatusReactionHandler,
 } from "./statuses.controller";
 import {
   createTextStatusSchema,
   listStatusesQuerySchema,
   shareStatusSchema,
   statusIdParamSchema,
+  toggleStatusReactionSchema,
   uploadImageStatusQuerySchema,
 } from "./statuses.validation";
 
@@ -68,6 +70,12 @@ router.post(
   "/:statusId/share",
   validate({ params: statusIdParamSchema, body: shareStatusSchema }),
   shareStatusHandler
+);
+
+router.post(
+  "/:statusId/reaction",
+  validate({ params: statusIdParamSchema, body: toggleStatusReactionSchema }),
+  toggleStatusReactionHandler
 );
 
 export default router;

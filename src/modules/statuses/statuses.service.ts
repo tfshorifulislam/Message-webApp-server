@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { query } from "../../config/database";
+import { getSocketIO } from "../../sockets/io";
 import { AppError } from "../../utils/app-error";
 import { assertConversationParticipant } from "../conversations/conversations.service";
 import {
@@ -63,6 +64,8 @@ interface StatusRow {
   author_name: string;
   author_username: string;
   author_avatar_url: string | null;
+  reaction_count?: number | string;
+  reacted_by_me?: boolean;
 }
 
 function mapStatusRow(row: StatusRow): StatusItem {
@@ -84,6 +87,8 @@ function mapStatusRow(row: StatusRow): StatusItem {
     visibility: row.visibility,
     expiresAt: row.expires_at.toISOString(),
     createdAt: row.created_at.toISOString(),
+    reactionCount: Number(row.reaction_count ?? 0),
+    reactedByMe: Boolean(row.reacted_by_me),
     author: {
       id: row.user_id,
       name: row.author_name,
@@ -197,29 +202,43 @@ export async function listPublicStatuses(options: {
   page: number;
   limit: number;
   userId?: string;
+  excludeUserId?: string;
+  viewerUserId?: string;
 }): Promise<PaginatedStatuses> {
-  const { page, limit, userId } = options;
+  const { page, limit, userId, excludeUserId, viewerUserId } = options;
   const offset = (page - 1) * limit;
 
-  const whereClause = userId
-    ? `s.deleted_at IS NULL AND s.expires_at > NOW() AND s.visibility = 'public' AND s.user_id = $1`
-    : `s.deleted_at IS NULL AND s.expires_at > NOW() AND s.visibility = 'public'`;
+  const conditions = [
+    "s.deleted_at IS NULL",
+    "s.expires_at > NOW()",
+    "s.visibility = 'public'",
+  ];
+  const filterParams: unknown[] = [];
 
-  const countParams = userId ? [userId] : [];
+  if (userId) {
+    conditions.push(`s.user_id = $${filterParams.push(userId)}`);
+  } else if (excludeUserId) {
+    conditions.push(`s.user_id != $${filterParams.push(excludeUserId)}`);
+  }
+
+  const whereClause = conditions.join(" AND ");
   const countRes = await query<{ total: string }>(
     `SELECT COUNT(*)::text AS total
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      WHERE ${whereClause}`,
-    countParams
+    filterParams
   );
 
   const total = Number(countRes.rows[0]?.total || 0);
   const totalPages = Math.max(1, Math.ceil(total / limit));
 
-  const listParams = userId ? [userId, limit, offset] : [limit, offset];
-  const limitParam = userId ? "$2" : "$1";
-  const offsetParam = userId ? "$3" : "$2";
+  const listParams: unknown[] = [...filterParams];
+  const limitParam = `$${listParams.push(limit)}`;
+  const offsetParam = `$${listParams.push(offset)}`;
+  const reactedExpr = viewerUserId
+    ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $${listParams.push(viewerUserId)})`
+    : "FALSE";
 
   const rowsRes = await query<StatusRow>(
     `SELECT
@@ -237,7 +256,9 @@ export async function listPublicStatuses(options: {
        s.created_at,
        u.name AS author_name,
        u.username AS author_username,
-       u.avatar_url AS author_avatar_url
+       u.avatar_url AS author_avatar_url,
+       (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+       ${reactedExpr} AS reacted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      WHERE ${whereClause}
@@ -274,7 +295,9 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
        s.created_at,
        u.name AS author_name,
        u.username AS author_username,
-       u.avatar_url AS author_avatar_url
+       u.avatar_url AS author_avatar_url,
+       (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+       EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
      WHERE s.user_id = $1
@@ -287,7 +310,15 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
   return rowsRes.rows.map(mapStatusRow);
 }
 
-export async function getStatusById(statusId: string): Promise<StatusItem> {
+export async function getStatusById(
+  statusId: string,
+  viewerUserId?: string
+): Promise<StatusItem> {
+  const params: unknown[] = [statusId];
+  const reactedExpr = viewerUserId
+    ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $${params.push(viewerUserId)})`
+    : "FALSE";
+
   const res = await query<StatusRow>(
     `SELECT
        s.id,
@@ -304,14 +335,16 @@ export async function getStatusById(statusId: string): Promise<StatusItem> {
        s.created_at,
        u.name AS author_name,
        u.username AS author_username,
-       u.avatar_url AS author_avatar_url
+       u.avatar_url AS author_avatar_url,
+       (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+       ${reactedExpr} AS reacted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      WHERE s.id = $1
        AND s.deleted_at IS NULL
        AND s.expires_at > NOW()
        AND s.visibility = 'public'`,
-    [statusId]
+    params
   );
 
   if (!res.rows[0]) {
@@ -415,15 +448,7 @@ export async function sharePublicStatus(
   requesterId: string,
   conversationIds: string[]
 ): Promise<{ status: StatusItem; conversationIds: string[] }> {
-  const status = await getStatusById(statusId);
-
-  if (status.author.id === requesterId) {
-    throw new AppError(
-      "You can only share other users' public status posts",
-      403,
-      "FORBIDDEN_STATUS_ACTION"
-    );
-  }
+  const status = await getStatusById(statusId, requesterId);
 
   const uniqueTargets = Array.from(new Set(conversationIds));
   for (const targetConvId of uniqueTargets) {
@@ -433,5 +458,78 @@ export async function sharePublicStatus(
   return {
     status,
     conversationIds: uniqueTargets,
+  };
+}
+
+export async function toggleStatusLoveReaction(
+  statusId: string,
+  userId: string,
+  desiredReacted?: boolean
+): Promise<{
+  statusId: string;
+  reactionCount: number;
+  reactedByMe: boolean;
+}> {
+  await getStatusById(statusId, userId);
+
+  if (desiredReacted === true) {
+    await query(
+      `INSERT INTO status_reactions (status_id, user_id, reaction)
+       VALUES ($1, $2, 'love')
+       ON CONFLICT (status_id, user_id) DO NOTHING`,
+      [statusId, userId]
+    );
+  } else if (desiredReacted === false) {
+    await query(
+      `DELETE FROM status_reactions
+       WHERE status_id = $1 AND user_id = $2`,
+      [statusId, userId]
+    );
+  } else {
+    const deleted = await query<{ id: string }>(
+      `DELETE FROM status_reactions
+       WHERE status_id = $1 AND user_id = $2
+       RETURNING id`,
+      [statusId, userId]
+    );
+    if (!deleted.rowCount || deleted.rowCount === 0) {
+      await query(
+        `INSERT INTO status_reactions (status_id, user_id, reaction)
+         VALUES ($1, $2, 'love')
+         ON CONFLICT (status_id, user_id) DO NOTHING`,
+        [statusId, userId]
+      );
+    }
+  }
+
+  const summary = await query<{
+    reaction_count: number | string;
+    reacted_by_me: boolean;
+  }>(
+    `SELECT
+       COUNT(*)::int AS reaction_count,
+       EXISTS (
+         SELECT 1 FROM status_reactions
+         WHERE status_id = $1 AND user_id = $2
+       ) AS reacted_by_me
+     FROM status_reactions
+     WHERE status_id = $1`,
+    [statusId, userId]
+  );
+
+  const reactionCount = Number(summary.rows[0]?.reaction_count ?? 0);
+  const reactedByMe = Boolean(summary.rows[0]?.reacted_by_me);
+
+  getSocketIO()?.emit("status:reaction:updated", {
+    statusId,
+    reactionCount,
+    userId,
+    reacted: reactedByMe,
+  });
+
+  return {
+    statusId,
+    reactionCount,
+    reactedByMe,
   };
 }
