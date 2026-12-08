@@ -137,6 +137,35 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
     clearTimeout(activeCallOnConnect.disconnectTimer);
     activeCallOnConnect.disconnectTimer = null;
   }
+  if (
+    activeCallOnConnect &&
+    activeCallOnConnect.receiverId === user.id &&
+    activeCallOnConnect.status === "ringing" &&
+    activeCallOnConnect.callerProfile
+  ) {
+    activeCallOnConnect.receiverSocketId = socket.id;
+    activeCallOnConnect.recipientDelivered = true;
+    socket.emit(SOCKET_EVENTS.CALL_INCOMING, {
+      call: {
+        id: activeCallOnConnect.id,
+        conversationId: activeCallOnConnect.conversationId,
+        callerId: activeCallOnConnect.callerId,
+        receiverId: activeCallOnConnect.receiverId,
+        callType: activeCallOnConnect.callType,
+        status: activeCallOnConnect.status,
+        isGroup: false,
+        startedAt: activeCallOnConnect.startedAt
+          ? activeCallOnConnect.startedAt.toISOString()
+          : null,
+        endedAt: null,
+        durationSeconds: 0,
+        createdAt: new Date().toISOString(),
+        caller: activeCallOnConnect.callerProfile,
+        receiver: activeCallOnConnect.receiverProfile,
+      },
+      caller: activeCallOnConnect.callerProfile,
+    });
+  }
 
   const activeGroupCallOnConnect = getActiveGroupCallForUser(user.id);
   const groupSelfOnConnect = activeGroupCallOnConnect?.participants.get(user.id);
@@ -354,9 +383,15 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
               callId: result.call.id,
               conversationId: validated.conversationId,
               callType: validated.callType,
+              callerId: user.id,
+              callerName: user.name,
+              callerUsername: user.username,
+              callerAvatarUrl: result.caller.avatarUrl ?? null,
             },
             channelId: "calls",
             priority: "high",
+            categoryId: "incoming_call",
+            ttl: 45,
           },
           { conversationId: validated.conversationId, excludeMuted: true }
         );

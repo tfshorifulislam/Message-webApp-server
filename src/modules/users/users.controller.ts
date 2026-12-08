@@ -6,6 +6,7 @@ import {
   listBlockedUsers,
   unblockUser,
 } from "../relationships/relationships.service";
+import { createSignedAvatarUploadAuth } from "../messages/cloudinary.service";
 import {
   removeDevicePushToken,
   upsertDevicePushToken,
@@ -37,6 +38,17 @@ export const updateMe = asyncHandler(async (req: Request, res: Response) => {
     data: updated,
   });
 });
+
+export const authorizeAvatarUploadHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const auth = createSignedAvatarUploadAuth(authUser.id);
+    res.status(200).json({
+      success: true,
+      data: auth,
+    });
+  }
+);
 
 export const searchUsersHandler = asyncHandler(async (req: Request, res: Response) => {
   const authUser = getAuthenticatedUser(req);

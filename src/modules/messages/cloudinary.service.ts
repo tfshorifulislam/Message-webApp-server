@@ -396,6 +396,58 @@ export async function deleteCloudinaryAsset(
   }
 }
 
+export interface SignedAvatarUploadAuth {
+  uploadUrl: string;
+  cloudName: string;
+  apiKey: string;
+  timestamp: number;
+  signature: string;
+  folder: string;
+  publicId: string;
+  deliveryType: "upload";
+}
+
+export function createSignedAvatarUploadAuth(
+  userId: string
+): SignedAvatarUploadAuth {
+  const { cloudName, apiKey, apiSecret } = config.cloudinary;
+  if (!cloudName || !apiKey || !apiSecret) {
+    throw new AppError(
+      "Cloudinary storage is not configured on the server",
+      500,
+      "CLOUDINARY_NOT_CONFIGURED"
+    );
+  }
+
+  const timestamp = Math.floor(Date.now() / 1000);
+  const deliveryType = "upload" as const;
+  const folder = `callink/avatars/${userId}`;
+  const publicId = crypto.randomUUID();
+
+  const signature = signCloudinaryParams(
+    {
+      folder,
+      public_id: publicId,
+      timestamp,
+      type: deliveryType,
+    },
+    apiSecret
+  );
+
+  return {
+    uploadUrl: `https://api.cloudinary.com/v1_1/${encodeURIComponent(
+      cloudName
+    )}/image/upload`,
+    cloudName,
+    apiKey,
+    timestamp,
+    signature,
+    folder,
+    publicId,
+    deliveryType,
+  };
+}
+
 export interface SignedVideoStatusUploadAuth {
   uploadUrl: string;
   cloudName: string;

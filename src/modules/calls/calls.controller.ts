@@ -33,6 +33,8 @@ export const getActiveCallHandler = asyncHandler( async (req: Request, res: Resp
             callType: session.callType,
             status: session.status,
             startedAt: session.startedAt ? session.startedAt.toISOString() : null,
+            caller: session.callerProfile ?? null,
+            receiver: session.receiverProfile ?? null,
           }
         : null,
     });

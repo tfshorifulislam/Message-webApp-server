@@ -12,7 +12,7 @@ import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import { assertConversationParticipant } from "../conversations/conversations.service";
-import { sendPushToUsers } from "../notifications/push.service";
+import { sendMessagePushNotification } from "../notifications/push.service";
 import type {
   MessageRequestStatus,
   RelationshipStatus,
@@ -678,16 +678,14 @@ export async function sendMessage(
     io.to(`conversation:${conversationId}`).emit("message:new", message);
   }
 
-  void sendPushToUsers(
-    recipientIds,
-    {
-      title: "New message on Callink",
-      body: "You have a new message",
-      data: { type: "message", conversationId, messageId: message.id },
-      channelId: "messages",
-    },
-    { conversationId, excludeMuted: true }
-  );
+  void sendMessagePushNotification({
+    conversationId,
+    senderId,
+    messageId: message.id,
+    messageType: message.messageType,
+    content: message.content,
+    isEncrypted: message.isEncrypted,
+  });
 
   return message;
 }
@@ -1172,16 +1170,14 @@ export async function sendVoiceMessage(
     io.to(`conversation:${conversationId}`).emit("message:new", message);
   }
 
-  void sendPushToUsers(
-    recipientIds,
-    {
-      title: "New message on Callink",
-      body: "You have a new message",
-      data: { type: "message", conversationId, messageId: message.id },
-      channelId: "messages",
-    },
-    { conversationId, excludeMuted: true }
-  );
+  void sendMessagePushNotification({
+    conversationId,
+    senderId,
+    messageId: message.id,
+    messageType: "voice",
+    content: "",
+    isEncrypted: message.isEncrypted,
+  });
 
   return message;
 }
@@ -1475,16 +1471,14 @@ export async function sendAttachmentMessage(
     io.to(`conversation:${conversationId}`).emit("message:new", message);
   }
 
-  void sendPushToUsers(
-    recipientIds,
-    {
-      title: "New message on Callink",
-      body: messageType === "image" ? "Sent an image" : "Sent a file",
-      data: { type: "message", conversationId, messageId: message.id },
-      channelId: "messages",
-    },
-    { conversationId, excludeMuted: true }
-  );
+  void sendMessagePushNotification({
+    conversationId,
+    senderId,
+    messageId: message.id,
+    messageType,
+    content: "",
+    isEncrypted: message.isEncrypted,
+  });
 
   return message;
 }
