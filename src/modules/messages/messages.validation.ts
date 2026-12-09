@@ -105,9 +105,7 @@ export const reactionBodySchema = z.object({
     .max(16, "Emoji is too long"),
 });
 
-export const pinMessageBodySchema = z.object({
-  pinned: z.boolean(),
-});
+export const pinMessageBodySchema = z.object({   pinned: z.boolean(),});
 
 export const forwardMessageBodySchema = z.object({
   conversationIds: z
