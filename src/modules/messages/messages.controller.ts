@@ -1,9 +1,12 @@
 import { Request, Response } from "express";
+import { pipeline } from "stream/promises";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import {
+  authorizeDirectAttachmentUpload,
   deleteMessage,
   editMessage,
+  finalizeDirectAttachmentUpload,
   forwardMessage,
   getAttachmentForUser,
   getConversationMessages,
@@ -209,6 +212,45 @@ export const uploadAttachmentHandler = asyncHandler(
   }
 );
 
+export const authorizeDirectAttachmentHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const conversationId = String(req.params.conversationId);
+
+    const result = await authorizeDirectAttachmentUpload(conversationId, authUser.id, {
+      fileName: String(req.body.fileName),
+      mimeType: String(req.body.mimeType),
+      byteSize: Number(req.body.byteSize),
+    });
+
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const finalizeDirectAttachmentHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const conversationId = String(req.params.conversationId);
+
+    const result = await finalizeDirectAttachmentUpload(conversationId, authUser.id, {
+      uploadToken: String(req.body.uploadToken),
+      publicId: String(req.body.publicId),
+      secureUrl: String(req.body.secureUrl),
+      bytes: Number(req.body.bytes),
+      fileName: String(req.body.fileName),
+      mimeType: String(req.body.mimeType),
+    });
+
+    res.status(201).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
 export const sendAttachmentMessageHandler = asyncHandler(
   async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);
@@ -243,7 +285,9 @@ export const downloadAttachmentHandler = asyncHandler(
     const attachment = await getAttachmentForUser(attachmentId, authUser.id);
 
     res.setHeader("Content-Type", attachment.mimeType);
-    res.setHeader("Content-Length", String(attachment.data.length));
+    if (attachment.contentLength) {
+      res.setHeader("Content-Length", String(attachment.contentLength));
+    }
     res.setHeader(
       "Content-Disposition",
       `${forceDownload ? "attachment" : "inline"}; filename="${encodeURIComponent(
@@ -252,7 +296,14 @@ export const downloadAttachmentHandler = asyncHandler(
     );
     res.setHeader("Cache-Control", "private, max-age=86400");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.status(200).send(attachment.data);
+    res.status(200);
+    try {
+      // Streamed (not buffered) so large attachments stay under platform
+      // response-size limits and are not held fully in memory.
+      await pipeline(attachment.body, res);
+    } catch {
+      res.destroy();
+    }
   }
 );
 

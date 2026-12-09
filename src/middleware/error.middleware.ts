@@ -45,6 +45,21 @@ export function errorHandler(
     return;
   }
 
+  // body-parser (express.raw/json) rejects oversized bodies with
+  // `entity.too.large` (status 413); surface that as JSON instead of a
+  // masked 500, so upload clients can show a meaningful message.
+  const bodyParserError = err as { type?: string; status?: number };
+  if (bodyParserError?.type === "entity.too.large" || bodyParserError?.status === 413) {
+    res.status(413).json({
+      success: false,
+      error: {
+        code: "PAYLOAD_TOO_LARGE",
+        message: "Request payload exceeds the maximum allowed size",
+      },
+    });
+    return;
+  }
+
   const pgError = err as PostgresErrorLike;
   if (pgError && typeof pgError.code === "string") {
     if (pgError.code === "22P02") {

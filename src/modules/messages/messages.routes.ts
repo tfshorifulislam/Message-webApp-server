@@ -2,9 +2,11 @@ import express, { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
+  authorizeDirectAttachmentHandler,
   deleteMessageHandler,
   downloadAttachmentHandler,
   editMessageHandler,
+  finalizeDirectAttachmentHandler,
   forwardMessageHandler,
   getMessagesHandler,
   listStarredMessagesHandler,
@@ -23,8 +25,10 @@ import {
 } from "./messages.controller";
 import {
   attachmentIdParamSchema,
+  authorizeDirectAttachmentSchema,
   conversationMessagesParamSchema,
   editMessageSchema,
+  finalizeDirectAttachmentSchema,
   forwardMessageBodySchema,
   listMessagesQuerySchema,
   messageIdParamSchema,
@@ -59,6 +63,24 @@ conversationMessagesRouter.post(
   }),
   validate({ params: conversationMessagesParamSchema, query: uploadVoiceQuerySchema }),
   sendVoiceMessageHandler
+);
+
+conversationMessagesRouter.post(
+  "/:conversationId/attachments/authorize",
+  validate({
+    params: conversationMessagesParamSchema,
+    body: authorizeDirectAttachmentSchema,
+  }),
+  authorizeDirectAttachmentHandler
+);
+
+conversationMessagesRouter.post(
+  "/:conversationId/attachments/finalize",
+  validate({
+    params: conversationMessagesParamSchema,
+    body: finalizeDirectAttachmentSchema,
+  }),
+  finalizeDirectAttachmentHandler
 );
 
 conversationMessagesRouter.post(

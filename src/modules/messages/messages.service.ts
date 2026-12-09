@@ -1,12 +1,18 @@
 import type { PoolClient } from "pg";
 import crypto from "crypto";
+import { Readable } from "stream";
+import config from "../../config";
 import { query, withTransaction } from "../../config/database";
 import {
   createAttachmentUploadToken,
-  fetchAttachmentFromCloudinary,
+  createSignedDirectAttachmentUploadAuth,
   isCloudinaryConfigured,
+  MAX_DIRECT_ATTACHMENT_BYTES,
+  openAttachmentFromCloudinary,
+  SignedDirectAttachmentUploadAuth,
   uploadAttachmentToCloudinary,
   verifyAttachmentUploadToken,
+  verifySignedDirectAttachmentToken,
 } from "./cloudinary.service";
 import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
@@ -32,6 +38,14 @@ export const MESSAGE_REQUEST_MAX_MESSAGES = 3;
 export const MESSAGE_REQUEST_MAX_CHARS = 50;
 export const MAX_VOICE_MESSAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+/** Direct-to-Cloudinary raw uploads (E2EE ciphertext) — Cloudinary Free raw cap. */
+export { MAX_DIRECT_ATTACHMENT_BYTES };
+
+function sanitizeAttachmentFileName(fileName: string): string {
+  return (
+    fileName.replace(/[\r\n"\\/]+/g, "_").trim().slice(0, 200) || "attachment"
+  );
+}
 
 const BLOCKED_ATTACHMENT_MIMES = new Set([
   "text/html",
@@ -1302,6 +1316,142 @@ export async function uploadAttachmentForMessage(
   };
 }
 
+export async function authorizeDirectAttachmentUpload(
+  conversationId: string,
+  senderId: string,
+  input: {
+    fileName: string;
+    mimeType: string;
+    byteSize: number;
+  }
+): Promise<SignedDirectAttachmentUploadAuth> {
+  await assertConversationParticipant(conversationId, senderId);
+
+  if (input.byteSize <= 0 || input.byteSize > MAX_DIRECT_ATTACHMENT_BYTES) {
+    throw new AppError(
+      "Attachment exceeds maximum size of 10 MB",
+      413,
+      "ATTACHMENT_TOO_LARGE"
+    );
+  }
+
+  const normalizedMime = normalizeAttachmentMimeType(input.mimeType);
+
+  return createSignedDirectAttachmentUploadAuth({
+    conversationId,
+    senderId,
+    fileName: sanitizeAttachmentFileName(input.fileName),
+    mimeType: normalizedMime,
+    maxBytes: input.byteSize,
+  });
+}
+
+export async function finalizeDirectAttachmentUpload(
+  conversationId: string,
+  senderId: string,
+  input: {
+    uploadToken: string;
+    publicId: string;
+    secureUrl: string;
+    bytes: number;
+    fileName: string;
+    mimeType: string;
+  }
+): Promise<{
+  attachmentToken: string;
+  fileName: string;
+  mimeType: string;
+  byteSize: number;
+}> {
+  await assertConversationParticipant(conversationId, senderId);
+
+  const token = verifySignedDirectAttachmentToken(
+    input.uploadToken,
+    conversationId,
+    senderId
+  );
+
+  const expectedFullPublicId = `${token.folder}/${token.publicId}`;
+  if (
+    input.publicId !== expectedFullPublicId &&
+    input.publicId !== token.publicId
+  ) {
+    throw new AppError(
+      "Uploaded attachment public ID does not match authorization",
+      400,
+      "INVALID_ATTACHMENT_UPLOAD_TOKEN"
+    );
+  }
+
+  // Authenticated delivery URLs do not use a fixed `/upload/` segment
+  // (unlike the public status-video URLs), so validate account +
+  // resource type and that the URL addresses this upload's public ID.
+  const expectedCloudPrefix = config.cloudinary.cloudName
+    ? `https://res.cloudinary.com/${config.cloudinary.cloudName}/raw/`
+    : "https://res.cloudinary.com/";
+  if (
+    !input.secureUrl.startsWith(expectedCloudPrefix) ||
+    !input.secureUrl.includes(token.publicId)
+  ) {
+    throw new AppError(
+      "Attachment URL does not match configured Cloudinary account",
+      400,
+      "INVALID_ATTACHMENT_URL"
+    );
+  }
+
+  const normalizedMime = normalizeAttachmentMimeType(input.mimeType);
+  if (normalizedMime !== token.mimeType) {
+    throw new AppError(
+      "Attachment MIME type does not match authorization",
+      400,
+      "INVALID_ATTACHMENT_UPLOAD_TOKEN"
+    );
+  }
+
+  if (sanitizeAttachmentFileName(input.fileName) !== token.fileName) {
+    throw new AppError(
+      "Attachment file name does not match authorization",
+      400,
+      "INVALID_ATTACHMENT_UPLOAD_TOKEN"
+    );
+  }
+
+  if (input.bytes <= 0 || input.bytes > MAX_DIRECT_ATTACHMENT_BYTES) {
+    throw new AppError(
+      "Attachment exceeds maximum size of 10 MB",
+      413,
+      "ATTACHMENT_TOO_LARGE"
+    );
+  }
+
+  if (input.bytes > token.maxBytes) {
+    throw new AppError(
+      "Uploaded attachment exceeds the authorized size",
+      400,
+      "INVALID_ATTACHMENT_UPLOAD_TOKEN"
+    );
+  }
+
+  const attachmentToken = createAttachmentUploadToken({
+    conversationId,
+    senderId,
+    fileName: token.fileName,
+    mimeType: token.mimeType,
+    byteSize: input.bytes,
+    cloudinaryPublicId: expectedFullPublicId,
+    cloudinaryUrl: input.secureUrl,
+    cloudinaryResourceType: "raw",
+  });
+
+  return {
+    attachmentToken,
+    fileName: token.fileName,
+    mimeType: token.mimeType,
+    byteSize: input.bytes,
+  };
+}
+
 export async function sendAttachmentMessage(
   conversationId: string,
   senderId: string,
@@ -1491,7 +1641,8 @@ export async function getAttachmentForUser(
   fileName: string;
   mimeType: string;
   byteSize: number;
-  data: Buffer;
+  body: Readable;
+  contentLength: number | null;
 }> {
   const result = await query<{
     id: string;
@@ -1536,16 +1687,38 @@ export async function getAttachmentForUser(
     throw new AppError("Attachment not found", 404, "ATTACHMENT_NOT_FOUND");
   }
 
-  let data: Buffer;
+  let body: Readable;
+  let contentLength: number | null = null;
   if (row.cloudinary_public_id) {
-    data = await fetchAttachmentFromCloudinary({
+    // Stream the Cloudinary download through instead of buffering the whole
+    // file in memory (also avoids Vercel's buffered-response size limit).
+    const upstream = await openAttachmentFromCloudinary({
       publicId: row.cloudinary_public_id,
       resourceType: row.cloudinary_resource_type,
     });
+    if (!upstream.body) {
+      throw new AppError(
+        "Attachment data unavailable",
+        502,
+        "CLOUDINARY_DOWNLOAD_FAILED"
+      );
+    }
+    body = Readable.fromWeb(
+      upstream.body as Parameters<typeof Readable.fromWeb>[0]
+    );
+    const upstreamLength = Number(upstream.headers.get("content-length"));
+    contentLength =
+      Number.isFinite(upstreamLength) && upstreamLength > 0
+        ? upstreamLength
+        : Number(row.byte_size) > 0
+          ? Number(row.byte_size)
+          : null;
   } else if (row.attachment_data) {
-    data = Buffer.isBuffer(row.attachment_data)
+    const data = Buffer.isBuffer(row.attachment_data)
       ? row.attachment_data
       : Buffer.from(row.attachment_data);
+    body = Readable.from([data]);
+    contentLength = data.length;
   } else {
     throw new AppError("Attachment data unavailable", 404, "ATTACHMENT_NOT_FOUND");
   }
@@ -1555,7 +1728,8 @@ export async function getAttachmentForUser(
     fileName: row.file_name,
     mimeType: row.mime_type,
     byteSize: Number(row.byte_size),
-    data,
+    body,
+    contentLength,
   };
 }
 

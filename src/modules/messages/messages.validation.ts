@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_DIRECT_ATTACHMENT_BYTES } from "./cloudinary.service";
 
 export const conversationMessagesParamSchema = z.object({
   conversationId: z.string().uuid("Invalid conversation ID"),
@@ -25,6 +26,35 @@ export const uploadVoiceQuerySchema = z.object({
 export const uploadAttachmentQuerySchema = z.object({
   fileName: z.string().trim().min(1).max(255).optional().default("attachment"),
   replyToId: z.string().uuid("Invalid reply message ID").optional(),
+});
+
+export const authorizeDirectAttachmentSchema = z.object({
+  fileName: z.string().trim().min(1).max(255),
+  mimeType: z.string().trim().min(1).max(120),
+  byteSize: z.coerce
+    .number()
+    .int()
+    .min(1, "Attachment file cannot be empty")
+    .max(MAX_DIRECT_ATTACHMENT_BYTES, "Attachment exceeds maximum size of 10 MB"),
+});
+
+export const finalizeDirectAttachmentSchema = z.object({
+  uploadToken: z.string().min(10, "Missing attachment upload authorization token"),
+  publicId: z.string().trim().min(1).max(300),
+  secureUrl: z
+    .string()
+    .url("Invalid attachment URL")
+    .refine(
+      (url) => url.startsWith("https://res.cloudinary.com/"),
+      "Attachment URL must be a valid Cloudinary HTTPS URL"
+    ),
+  bytes: z.coerce
+    .number()
+    .int()
+    .min(1, "Attachment file cannot be empty")
+    .max(MAX_DIRECT_ATTACHMENT_BYTES, "Attachment exceeds maximum size of 10 MB"),
+  fileName: z.string().trim().min(1).max(255),
+  mimeType: z.string().trim().min(1).max(120),
 });
 
 export const listMessagesQuerySchema = z.object({
