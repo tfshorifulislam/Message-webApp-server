@@ -89,7 +89,7 @@ export function normalizeStatusImageMimeType(
   return base;
 }
 
-interface StatusRow {
+export interface StatusRow {
   id: string;
   user_id: string;
   type: StatusType;
@@ -131,7 +131,7 @@ interface StatusRow {
   mt_play_count?: number | null;
 }
 
-function mapStatusRow(row: StatusRow): StatusItem {
+export function mapStatusRow(row: StatusRow): StatusItem {
   const imageUrl =
     row.type === "image"
       ? row.image_url || `/statuses/${row.id}/image`

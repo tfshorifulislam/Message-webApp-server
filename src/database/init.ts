@@ -25,6 +25,9 @@ export const REQUIRED_TABLES = [
   "mutual_friendships",
   "rate_limit_counters",
   "notifications",
+  "feed_preferences",
+  "feed_impressions",
+  "feed_hidden_posts",
   "schema_migrations",
 ] as const;
 
@@ -589,6 +592,43 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         WHERE type = 'status_like' AND read_at IS NULL AND status_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_notifications_status_id
         ON notifications (status_id);
+    `,
+  },
+  {
+    table: "feed_preferences",
+    sql: `
+      CREATE TABLE IF NOT EXISTS feed_preferences (
+        user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        interests TEXT[] NOT NULL DEFAULT '{}',
+        excluded_topics TEXT[] NOT NULL DEFAULT '{}',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `,
+  },
+  {
+    table: "feed_impressions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS feed_impressions (
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+        impressed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, status_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_feed_impressions_user_impressed_at
+        ON feed_impressions (user_id, impressed_at DESC);
+    `,
+  },
+  {
+    table: "feed_hidden_posts",
+    sql: `
+      CREATE TABLE IF NOT EXISTS feed_hidden_posts (
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+        hidden_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, status_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_feed_hidden_posts_user_hidden_at
+        ON feed_hidden_posts (user_id, hidden_at DESC);
     `,
   },
   {

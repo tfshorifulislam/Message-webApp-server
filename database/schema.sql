@@ -236,3 +236,31 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_status_like_unread_unique
 
 CREATE INDEX IF NOT EXISTS idx_notifications_status_id
   ON notifications (status_id);
+
+-- Personalized feed support (see migration 021)
+CREATE TABLE IF NOT EXISTS feed_preferences (
+  user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  interests TEXT[] NOT NULL DEFAULT '{}',
+  excluded_topics TEXT[] NOT NULL DEFAULT '{}',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS feed_impressions (
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+  impressed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, status_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_feed_impressions_user_impressed_at
+  ON feed_impressions (user_id, impressed_at DESC);
+
+CREATE TABLE IF NOT EXISTS feed_hidden_posts (
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+  hidden_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, status_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_feed_hidden_posts_user_hidden_at
+  ON feed_hidden_posts (user_id, hidden_at DESC);
