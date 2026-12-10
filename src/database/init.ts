@@ -21,6 +21,9 @@ export const REQUIRED_TABLES = [
   "user_statuses",
   "status_reactions",
   "music_tracks",
+  "friendship_requests",
+  "mutual_friendships",
+  "rate_limit_counters",
   "schema_migrations",
 ] as const;
 
@@ -501,6 +504,63 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ('Also Sprach Zarathustra - Einleitung', 'Kevin MacLeod', 'English', 'Cinematic', 'Epic', 86, 'https://upload.wikimedia.org/wikipedia/commons/0/0b/Also_Sprach_Zarathustra_-_Einleitung.ogg', NULL, 'CC BY 3.0', 'Wikimedia Commons / Incompetech', FALSE),
         ('News Theme', 'Kevin MacLeod', 'English', 'Electronic', 'Upbeat', 60, 'https://upload.wikimedia.org/wikipedia/commons/1/19/News_Theme.wav', NULL, 'CC BY-SA 4.0', 'Wikimedia Commons / Incompetech', TRUE)
       ON CONFLICT (title, artist) DO NOTHING;
+    `,
+  },
+  {
+    table: "friendship_requests",
+    sql: `
+      CREATE TABLE IF NOT EXISTS friendship_requests (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        sender_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        recipient_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status VARCHAR(20) NOT NULL DEFAULT 'pending'
+          CHECK (status IN ('pending', 'accepted', 'rejected', 'cancelled')),
+        responded_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT friendship_requests_not_self CHECK (sender_id <> recipient_id)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_friendship_requests_pending_pair
+        ON friendship_requests (
+          LEAST(sender_id::text, recipient_id::text),
+          GREATEST(sender_id::text, recipient_id::text)
+        )
+        WHERE status = 'pending';
+      CREATE INDEX IF NOT EXISTS idx_friendship_requests_recipient_status
+        ON friendship_requests (recipient_id, status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_friendship_requests_sender_status
+        ON friendship_requests (sender_id, status, created_at DESC);
+    `,
+  },
+  {
+    table: "mutual_friendships",
+    sql: `
+      CREATE TABLE IF NOT EXISTS mutual_friendships (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_one_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        user_two_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        accepted_request_id UUID REFERENCES friendship_requests(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT mutual_friendships_canonical_pair CHECK (user_one_id < user_two_id),
+        CONSTRAINT mutual_friendships_unique_pair UNIQUE (user_one_id, user_two_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_mutual_friendships_user_one
+        ON mutual_friendships (user_one_id);
+      CREATE INDEX IF NOT EXISTS idx_mutual_friendships_user_two
+        ON mutual_friendships (user_two_id);
+    `,
+  },
+  {
+    table: "rate_limit_counters",
+    sql: `
+      CREATE TABLE IF NOT EXISTS rate_limit_counters (
+        key TEXT PRIMARY KEY,
+        total_hits INTEGER NOT NULL,
+        reset_time TIMESTAMPTZ NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_rate_limit_counters_reset_time
+        ON rate_limit_counters (reset_time);
     `,
   },
   {
