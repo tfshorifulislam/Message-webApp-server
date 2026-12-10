@@ -1,0 +1,234 @@
+import type { PoolClient } from "pg";
+import { query } from "../../config/database";
+import { AppError } from "../../utils/app-error";
+import type {
+  ListNotificationsParams,
+  NotificationItem,
+  NotificationStatusSummary,
+  PaginatedNotifications,
+} from "./notifications.types";
+
+interface NotificationRow {
+  id: string;
+  type: NotificationItem["type"];
+  read_at: Date | null;
+  created_at: Date;
+  actor_id: string | null;
+  actor_name: string | null;
+  actor_username: string | null;
+  actor_avatar_url: string | null;
+  actor_is_active: boolean | null;
+  status_pk: string | null;
+  status_type: string | null;
+  status_text: string | null;
+  status_image_url: string | null;
+  status_video_url: string | null;
+  status_deleted_at: Date | null;
+  status_expires_at: Date | null;
+}
+
+const NOTIFICATION_SELECT = `
+  SELECT
+    n.id,
+    n.type,
+    n.read_at,
+    n.created_at,
+    a.id AS actor_id,
+    a.name AS actor_name,
+    a.username AS actor_username,
+    a.avatar_url AS actor_avatar_url,
+    a.is_active AS actor_is_active,
+    s.id AS status_pk,
+    s.type AS status_type,
+    s.text_content AS status_text,
+    s.image_url AS status_image_url,
+    s.video_url AS status_video_url,
+    s.deleted_at AS status_deleted_at,
+    s.expires_at AS status_expires_at
+  FROM notifications n
+  LEFT JOIN users a ON a.id = n.actor_id
+  LEFT JOIN user_statuses s ON s.id = n.status_id
+`;
+
+function mapNotificationRow(row: NotificationRow): NotificationItem {
+  const actor =
+    row.actor_id && row.actor_is_active
+      ? {
+          id: row.actor_id,
+          name: row.actor_name ?? "",
+          username: row.actor_username ?? "",
+          avatarUrl: row.actor_avatar_url,
+        }
+      : null;
+
+  const statusAvailable =
+    row.status_pk !== null &&
+    row.status_deleted_at === null &&
+    row.status_expires_at !== null &&
+    new Date(row.status_expires_at).getTime() > Date.now();
+
+  let status: NotificationStatusSummary | null = null;
+  if (statusAvailable) {
+    const mediaUrl =
+      row.status_type === "image"
+        ? row.status_image_url
+        : row.status_type === "video"
+          ? row.status_video_url
+          : null;
+    status = {
+      id: row.status_pk as string,
+      type: row.status_type ?? "text",
+      text: row.status_text,
+      mediaUrl,
+      thumbnailUrl: row.status_type === "image" ? row.status_image_url : null,
+    };
+  }
+
+  return {
+    id: row.id,
+    type: row.type,
+    readAt: row.read_at ? new Date(row.read_at).toISOString() : null,
+    createdAt: new Date(row.created_at).toISOString(),
+    actor,
+    status,
+  };
+}
+
+/**
+ * Creates a status_like notification inside the caller's transaction.
+ * No-ops for self-likes; duplicate unread notifications for the same
+ * actor + status are suppressed by the partial unique index
+ * (idx_notifications_status_like_unread_unique).
+ */
+export async function createStatusLikeNotification(
+  client: PoolClient,
+  input: {
+    recipientId: string;
+    actorId: string;
+    statusId: string;
+  }
+): Promise<{ id: string; createdAt: Date } | null> {
+  if (input.recipientId === input.actorId) {
+    return null;
+  }
+
+  const result = await client.query<{ id: string; created_at: Date }>(
+    `INSERT INTO notifications (recipient_id, actor_id, type, status_id)
+     VALUES ($1, $2, 'status_like', $3)
+     ON CONFLICT DO NOTHING
+     RETURNING id, created_at`,
+    [input.recipientId, input.actorId, input.statusId]
+  );
+
+  const row = result.rows[0];
+  return row ? { id: row.id, createdAt: row.created_at } : null;
+}
+
+export async function listNotifications(
+  recipientId: string,
+  { page, limit }: ListNotificationsParams
+): Promise<PaginatedNotifications> {
+  const offset = (page - 1) * limit;
+
+  const countRes = await query<{ total: string }>(
+    `SELECT COUNT(*)::text AS total
+     FROM notifications
+     WHERE recipient_id = $1`,
+    [recipientId]
+  );
+  const total = Number(countRes.rows[0]?.total ?? 0);
+
+  const result = await query<NotificationRow>(
+    `${NOTIFICATION_SELECT}
+     WHERE n.recipient_id = $1
+     ORDER BY n.created_at DESC
+     LIMIT $2 OFFSET $3`,
+    [recipientId, limit, offset]
+  );
+
+  return {
+    items: result.rows.map(mapNotificationRow),
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    },
+  };
+}
+
+export async function getUnreadNotificationCount(
+  recipientId: string
+): Promise<{ unreadCount: number }> {
+  const result = await query<{ unread_count: string }>(
+    `SELECT COUNT(*)::text AS unread_count
+     FROM notifications
+     WHERE recipient_id = $1 AND read_at IS NULL`,
+    [recipientId]
+  );
+  return { unreadCount: Number(result.rows[0]?.unread_count ?? 0) };
+}
+
+export async function markNotificationAsRead(
+  notificationId: string,
+  recipientId: string
+): Promise<{
+  id: string;
+  type: NotificationItem["type"];
+  actorId: string;
+  statusId: string | null;
+  readAt: string;
+  createdAt: string;
+}> {
+  const result = await query<{
+    id: string;
+    type: NotificationItem["type"];
+    actor_id: string;
+    status_id: string | null;
+    read_at: Date;
+    created_at: Date;
+  }>(
+    `UPDATE notifications
+     SET read_at = COALESCE(read_at, NOW()),
+         updated_at = NOW()
+     WHERE id = $1 AND recipient_id = $2
+     RETURNING id, type, actor_id, status_id, read_at, created_at`,
+    [notificationId, recipientId]
+  );
+
+  const row = result.rows[0];
+  if (!row) {
+    // Includes notifications owned by someone else: never leak existence.
+    throw new AppError("Notification not found", 404, "NOTIFICATION_NOT_FOUND");
+  }
+
+  return {
+    id: row.id,
+    type: row.type,
+    actorId: row.actor_id,
+    statusId: row.status_id,
+    readAt: new Date(row.read_at).toISOString(),
+    createdAt: new Date(row.created_at).toISOString(),
+  };
+}
+
+export async function markAllNotificationsAsRead(recipientId: string): Promise<{
+  updatedCount: number;
+  unreadCount: number;
+}> {
+  const result = await query<{ updated_count: number }>(
+    `WITH updated AS (
+       UPDATE notifications
+       SET read_at = NOW(), updated_at = NOW()
+       WHERE recipient_id = $1 AND read_at IS NULL
+       RETURNING id
+     )
+     SELECT COUNT(*)::int AS updated_count FROM updated`,
+    [recipientId]
+  );
+
+  return {
+    updatedCount: Number(result.rows[0]?.updated_count ?? 0),
+    unreadCount: 0,
+  };
+}

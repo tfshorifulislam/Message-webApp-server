@@ -9,6 +9,7 @@ import {
   deleteStatusHandler,
   getStatusByIdHandler,
   getStatusImageHandler,
+  getStatusReactionsHandler,
   getVideoStatusQuotaHandler,
   listMyStatusesHandler,
   listPublicStatusesHandler,
@@ -19,6 +20,7 @@ import {
   authorizeVideoStatusSchema,
   createTextStatusSchema,
   createVideoStatusSchema,
+  listStatusReactionsQuerySchema,
   listStatusesQuerySchema,
   shareStatusSchema,
   statusIdParamSchema,
@@ -95,6 +97,16 @@ router.post(
   "/:statusId/reaction",
   validate({ params: statusIdParamSchema, body: toggleStatusReactionSchema }),
   toggleStatusReactionHandler
+);
+
+// Owner-only paginated list of users who liked ("love"-reacted to) a status
+router.get(
+  "/:statusId/reactions",
+  validate({
+    params: statusIdParamSchema,
+    query: listStatusReactionsQuerySchema,
+  }),
+  getStatusReactionsHandler
 );
 
 export default router;

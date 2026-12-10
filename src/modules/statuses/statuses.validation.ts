@@ -55,6 +55,11 @@ export const toggleStatusReactionSchema = z.object({
   reacted: z.boolean().optional(),
 });
 
+export const listStatusReactionsQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).optional().default(1),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(30),
+});
+
 export const MAX_STATUS_VIDEO_BYTES = 50 * 1024 * 1024;
 export const MAX_STATUS_VIDEO_DURATION_SECONDS = 30;
 

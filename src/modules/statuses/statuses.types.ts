@@ -57,3 +57,24 @@ export interface PaginatedStatuses {
     totalPages: number;
   };
 }
+
+export interface StatusLiker {
+  user: {
+    id: string;
+    name: string;
+    username: string;
+    avatarUrl: string | null;
+  };
+  reaction: string;
+  reactedAt: string;
+}
+
+export interface PaginatedStatusLikers {
+  items: StatusLiker[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}

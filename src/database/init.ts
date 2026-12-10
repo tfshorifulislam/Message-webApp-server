@@ -24,6 +24,7 @@ export const REQUIRED_TABLES = [
   "friendship_requests",
   "mutual_friendships",
   "rate_limit_counters",
+  "notifications",
   "schema_migrations",
 ] as const;
 
@@ -561,6 +562,33 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       );
       CREATE INDEX IF NOT EXISTS idx_rate_limit_counters_reset_time
         ON rate_limit_counters (reset_time);
+    `,
+  },
+  {
+    table: "notifications",
+    sql: `
+      CREATE TABLE IF NOT EXISTS notifications (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        recipient_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        actor_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        type VARCHAR(40) NOT NULL DEFAULT 'status_like'
+          CHECK (type IN ('status_like')),
+        status_id UUID REFERENCES user_statuses(id) ON DELETE CASCADE,
+        read_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT notifications_not_self CHECK (recipient_id <> actor_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_notifications_recipient_unread_created
+        ON notifications (recipient_id, created_at DESC)
+        WHERE read_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_notifications_recipient_created
+        ON notifications (recipient_id, created_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_status_like_unread_unique
+        ON notifications (actor_id, status_id, type)
+        WHERE type = 'status_like' AND read_at IS NULL AND status_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_notifications_status_id
+        ON notifications (status_id);
     `,
   },
   {
