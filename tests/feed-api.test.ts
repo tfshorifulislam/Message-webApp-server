@@ -431,12 +431,40 @@ describe("Feed impressions", () => {
     expect(repeat.body.data.recordedCount).toBe(0);
   });
 
-  it("excludes seen posts from the viewer's feed only", async () => {
+  it("previously seen posts reappear on refresh, demoted below unseen posts", async () => {
     const feedA = await getFeed(users.viewerA);
-    expect(findItem(feedA, posts.PA1)).toBeUndefined();
+    const idsA = feedA.body.data.items.map((i: { id: string }) => i.id);
 
+    // PA1 was impressed above: a fresh feed request still returns it...
+    expect(idsA).toContain(posts.PA1);
+    expect(findItem(feedA, posts.PA1)?.feedSource).toBe("recommended");
+    // ...but the seen demotion drops it below the unseen PA2 for A.
+    expect(idsA.indexOf(posts.PA2)).toBeLessThan(idsA.indexOf(posts.PA1));
+
+    // For B (never impressed PA1), recency keeps PA1 ahead of PA2.
     const feedB = await getFeed(users.viewerB);
-    expect(findItem(feedB, posts.PA1)).toBeTruthy();
+    const idsB = feedB.body.data.items.map((i: { id: string }) => i.id);
+    expect(idsB.indexOf(posts.PA1)).toBeLessThan(idsB.indexOf(posts.PA2));
+  });
+
+  it("refresh does not return an empty feed after every post was impressed", async () => {
+    // Regression: mobile records an impression for every post that becomes
+    // 60% visible. Previously those posts were permanently excluded, so a
+    // refresh after viewing everything returned an empty feed.
+    const allFixturePosts = [posts.M1, posts.H2, posts.PA1, posts.PA2, posts.PA3, posts.H1];
+    const recorded = await request(app)
+      .post("/api/feed/impressions")
+      .set(auth(users.viewerB))
+      .send({ postIds: allFixturePosts });
+    expect(recorded.status).toBe(200);
+    expect(recorded.body.data.recordedCount).toBe(6);
+
+    const refreshed = await getFeed(users.viewerB);
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.body.data.items.length).toBeGreaterThan(0);
+    for (const postId of allFixturePosts) {
+      expect(findItem(refreshed, postId), postId).toBeTruthy();
+    }
   });
 });
 

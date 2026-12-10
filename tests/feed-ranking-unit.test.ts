@@ -22,6 +22,7 @@ const baseSignals: FeedCandidateSignals = {
   authorInteractionCount: 0,
   reactionCount: 0,
   ageHours: 1,
+  previouslySeen: false,
 };
 
 describe("scoreFeedCandidate", () => {
@@ -94,6 +95,22 @@ describe("scoreFeedCandidate", () => {
       FEED_RANKING_WEIGHTS.engagementQuality + 1e-9
     );
   });
+
+  it("demotes previously seen posts by the seen penalty without excluding them", () => {
+    const unseen = scoreFeedCandidate({
+      ...baseSignals,
+      explicitInterestMatch: "gardening",
+      explicitInterestMatchCount: 1,
+    });
+    const seen = scoreFeedCandidate({
+      ...baseSignals,
+      explicitInterestMatch: "gardening",
+      explicitInterestMatchCount: 1,
+      previouslySeen: true,
+    });
+    expect(seen).toBeLessThan(unseen);
+    expect(unseen - seen).toBeCloseTo(FEED_RANKING_WEIGHTS.seenPenalty, 5);
+  });
 });
 
 describe("classifyFeedCandidate", () => {
@@ -129,6 +146,12 @@ describe("classifyFeedCandidate", () => {
       authorInteractionCount: 1,
     });
     expect(plain).toEqual({ feedSource: "public" });
+
+    // Being previously seen does not change a post's source classification.
+    expect(
+      classifyFeedCandidate({ ...baseSignals, isMutual: true, previouslySeen: true })
+        .feedSource
+    ).toBe("mutual");
   });
 });
 

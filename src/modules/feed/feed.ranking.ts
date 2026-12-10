@@ -24,6 +24,12 @@ export const FEED_RANKING_WEIGHTS = {
   /** Decays exponentially with post age. */
   recency: 20,
   recencyHalfLifeHours: 8,
+  /**
+   * Flat penalty for posts the viewer has already been shown (impressions).
+   * Seen posts are demoted, not excluded, so a feed refresh can still
+   * return them when they remain eligible.
+   */
+  seenPenalty: 30,
 } as const;
 
 export interface FeedCandidateSignals {
@@ -37,6 +43,8 @@ export interface FeedCandidateSignals {
   authorInteractionCount: number;
   reactionCount: number;
   ageHours: number;
+  /** True when the viewer was already shown this post (feed impression). */
+  previouslySeen: boolean;
 }
 
 export type FeedSource = "mutual" | "public" | "recommended";
@@ -82,6 +90,10 @@ export function scoreFeedCandidate(signals: FeedCandidateSignals): number {
   // and reappear on later pages.
   const age = Math.floor(Math.max(0, signals.ageHours));
   score += w.recency * Math.exp(-age / w.recencyHalfLifeHours);
+
+  if (signals.previouslySeen) {
+    score -= w.seenPenalty;
+  }
 
   return round6(score);
 }

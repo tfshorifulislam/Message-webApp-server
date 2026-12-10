@@ -269,9 +269,6 @@ async function fetchFeedCandidates(userId: string): Promise<FeedCandidateRow[]> 
           AND NOT EXISTS (
             SELECT 1 FROM feed_hidden_posts fh WHERE fh.user_id = $1 AND fh.status_id = s.id
           )
-          AND NOT EXISTS (
-            SELECT 1 FROM feed_impressions fi WHERE fi.user_id = $1 AND fi.status_id = s.id
-          )
         ORDER BY s.created_at DESC
         LIMIT $2
       )
@@ -287,9 +284,6 @@ async function fetchFeedCandidates(userId: string): Promise<FeedCandidateRow[]> 
           AND NOT EXISTS (
             SELECT 1 FROM feed_hidden_posts fh WHERE fh.user_id = $1 AND fh.status_id = s.id
           )
-          AND NOT EXISTS (
-            SELECT 1 FROM feed_impressions fi WHERE fi.user_id = $1 AND fi.status_id = s.id
-          )
         ORDER BY s.created_at DESC
         LIMIT $3
       )
@@ -297,6 +291,26 @@ async function fetchFeedCandidates(userId: string): Promise<FeedCandidateRow[]> 
     [userId, MUTUAL_CANDIDATE_LIMIT, PUBLIC_CANDIDATE_LIMIT]
   );
   return res.rows;
+}
+
+/**
+ * Status ids from the candidate set that the viewer has already been
+ * shown. Impressions are a ranking signal (demotion), never an exclusion:
+ * excluding them permanently would empty the feed on every refresh once
+ * the client records impressions for everything it displayed.
+ */
+async function fetchPreviouslySeenStatusIds(
+  userId: string,
+  candidateIds: string[]
+): Promise<Set<string>> {
+  if (candidateIds.length === 0) return new Set();
+  const res = await query<{ status_id: string }>(
+    `SELECT status_id
+     FROM feed_impressions
+     WHERE user_id = $1 AND status_id = ANY($2::uuid[])`,
+    [userId, candidateIds]
+  );
+  return new Set(res.rows.map((row) => row.status_id));
 }
 
 interface ViewerHistoryRow {
@@ -373,6 +387,10 @@ export async function getPersonalizedFeed(
     fetchFeedCandidates(userId),
     fetchViewerHistory(userId),
   ]);
+  const previouslySeenIds = await fetchPreviouslySeenStatusIds(
+    userId,
+    candidates.map((row) => row.id)
+  );
 
   const nowMs = Date.now();
   const ranked: RankedEntry[] = [];
@@ -405,6 +423,7 @@ export async function getPersonalizedFeed(
       authorInteractionCount: history.authorAffinity.get(row.user_id) ?? 0,
       reactionCount: Number(row.reaction_count ?? 0),
       ageHours: Math.max(0, (nowMs - createdAtMs) / 3_600_000),
+      previouslySeen: previouslySeenIds.has(row.id),
     };
 
     const score = scoreFeedCandidate(signals);
