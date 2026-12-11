@@ -105,7 +105,7 @@ export interface StatusRow {
   video_width?: number | null;
   video_height?: number | null;
   visibility: StatusVisibility;
-  expires_at: Date;
+  expires_at: Date | null;
   created_at: Date;
   author_name: string;
   author_username: string;
@@ -196,7 +196,7 @@ export function mapStatusRow(row: StatusRow): StatusItem {
         ? Number(row.video_height)
         : null,
     visibility: row.visibility,
-    expiresAt: row.expires_at.toISOString(),
+    expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
     createdAt: row.created_at.toISOString(),
     reactionCount: Number(row.reaction_count ?? 0),
     reactedByMe: Boolean(row.reacted_by_me),
@@ -235,16 +235,6 @@ async function resolveValidatedMusicSelection(
   }
 
   return { trackId: track.id, startSeconds: start, endSeconds: end };
-}
-
-export async function cleanupExpiredStatuses(): Promise<number> {
-  const res = await query<{ id: string }>(
-    `DELETE FROM user_statuses
-     WHERE expires_at < NOW() - INTERVAL '1 hour'
-        OR (deleted_at IS NOT NULL AND deleted_at < NOW() - INTERVAL '1 hour')
-     RETURNING id`
-  );
-  return res.rowCount ?? 0;
 }
 
 export async function createTextStatus(
@@ -399,7 +389,6 @@ export async function listPublicStatuses(options: {
 
   const conditions = [
     "s.deleted_at IS NULL",
-    "s.expires_at > NOW()",
     "s.visibility = 'public'",
   ];
   const filterParams: unknown[] = [];
@@ -535,10 +524,9 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
      LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
-     WHERE s.user_id = $1
-       AND s.deleted_at IS NULL
-       AND s.expires_at > NOW()
-     ORDER BY s.created_at DESC`,
+      WHERE s.user_id = $1
+        AND s.deleted_at IS NULL
+      ORDER BY s.created_at DESC`,
     [userId]
   );
 
@@ -595,13 +583,12 @@ export async function getStatusById(
        u.avatar_url AS author_avatar_url,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        ${reactedExpr} AS reacted_by_me
-     FROM user_statuses s
-     JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
-     LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
-     WHERE s.id = $1
-       AND s.deleted_at IS NULL
-       AND s.expires_at > NOW()
-       AND s.visibility = 'public'`,
+      FROM user_statuses s
+      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+      LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
+      WHERE s.id = $1
+        AND s.deleted_at IS NULL
+        AND s.visibility = 'public'`,
     params
   );
 
@@ -628,7 +615,6 @@ export async function getStatusImageData(statusId: string): Promise<{
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      WHERE s.id = $1
        AND s.deleted_at IS NULL
-       AND s.expires_at > NOW()
        AND s.visibility = 'public'`,
     [statusId]
   );

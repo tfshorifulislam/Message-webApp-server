@@ -34,7 +34,7 @@ export interface StatusItem {
   videoWidth: number | null;
   videoHeight: number | null;
   visibility: StatusVisibility;
-  expiresAt: string;
+  expiresAt: string | null;
   createdAt: string;
   reactionCount: number;
   reactedByMe: boolean;

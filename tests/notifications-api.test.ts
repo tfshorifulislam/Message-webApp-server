@@ -20,7 +20,7 @@ const createdUserIds: string[] = [];
 const createdStatusIds: string[] = [];
 let mainStatusId = "";
 let imageStatusId = "";
-let expiredStatusId = "";
+let deletedStatusId = "";
 let notifLiker1Main = "";
 let notifLiker2Main = "";
 
@@ -55,11 +55,12 @@ async function createStatus(
     text?: string;
     imageUrl?: string;
     expiresInMs?: number;
+    deleted?: boolean;
   } = {}
 ): Promise<string> {
   const res = await pool.query<{ id: string }>(
-    `INSERT INTO user_statuses (user_id, type, text_content, image_url, expires_at)
-     VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO user_statuses (user_id, type, text_content, image_url, expires_at, deleted_at)
+     VALUES ($1, $2, $3, $4, $5, $6)
      RETURNING id`,
     [
       ownerId,
@@ -67,6 +68,7 @@ async function createStatus(
       overrides.text ?? "hello notifications",
       overrides.imageUrl ?? null,
       new Date(Date.now() + (overrides.expiresInMs ?? 60 * 60_000)),
+      overrides.deleted ? new Date() : null,
     ]
   );
   createdStatusIds.push(res.rows[0].id);
@@ -109,8 +111,8 @@ beforeAll(async () => {
     text: "pic status",
     imageUrl: "https://example.com/status-pic.jpg",
   });
-  expiredStatusId = await createStatus(users.owner.id, {
-    expiresInMs: -60_000,
+  deletedStatusId = await createStatus(users.owner.id, {
+    deleted: true,
   });
 });
 
@@ -324,21 +326,20 @@ describe("Notifications API", () => {
     expect(afterRelike.body.pagination.total).toBe(totalBefore + 1);
   });
 
-  it("handles expired-status and inactive-actor notifications safely", async () => {
+  it("handles deleted-status and inactive-actor notifications safely", async () => {
     await pool.query(
       `INSERT INTO notifications (recipient_id, actor_id, type, status_id)
        VALUES ($1, $2, 'status_like', $3)`,
-      [users.owner.id, users.liker.id, expiredStatusId]
+      [users.owner.id, users.liker.id, deletedStatusId]
     );
 
     const list = await listFor(users.owner, "?limit=100");
-    const expiredNotif = list.body.data.find(
+    const deletedNotif = list.body.data.find(
       (n: { status: { id: string } | null; actor: { id: string } | null }) =>
         n.actor?.id === users.liker.id && n.status === null
     );
-    // The expired-status notification is present with status: null
-    // (newest such notification from liker, ahead of older ones).
-    expect(expiredNotif).toBeTruthy();
+    // The deleted-status notification is present with status: null
+    expect(deletedNotif).toBeTruthy();
 
     await pool.query("UPDATE users SET is_active = FALSE WHERE id = $1", [
       users.liker.id,

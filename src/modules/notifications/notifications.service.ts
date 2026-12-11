@@ -24,7 +24,6 @@ interface NotificationRow {
   status_image_url: string | null;
   status_video_url: string | null;
   status_deleted_at: Date | null;
-  status_expires_at: Date | null;
 }
 
 const NOTIFICATION_SELECT = `
@@ -43,8 +42,7 @@ const NOTIFICATION_SELECT = `
     s.text_content AS status_text,
     s.image_url AS status_image_url,
     s.video_url AS status_video_url,
-    s.deleted_at AS status_deleted_at,
-    s.expires_at AS status_expires_at
+    s.deleted_at AS status_deleted_at
   FROM notifications n
   LEFT JOIN users a ON a.id = n.actor_id
   LEFT JOIN user_statuses s ON s.id = n.status_id
@@ -63,9 +61,7 @@ function mapNotificationRow(row: NotificationRow): NotificationItem {
 
   const statusAvailable =
     row.status_pk !== null &&
-    row.status_deleted_at === null &&
-    row.status_expires_at !== null &&
-    new Date(row.status_expires_at).getTime() > Date.now();
+    row.status_deleted_at === null;
 
   let status: NotificationStatusSummary | null = null;
   if (statusAvailable) {

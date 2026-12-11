@@ -207,7 +207,6 @@ const STATUS_SELECT_COLUMNS = `
   s.video_width,
   s.video_height,
   s.visibility,
-  s.expires_at,
   s.created_at,
   s.music_track_id,
   s.music_start_seconds,
@@ -236,7 +235,6 @@ const STATUS_SELECT_COLUMNS = `
 /** Eligibility shared by feed candidates, impressions and hide checks. */
 const FEED_ELIGIBILITY = `
   s.deleted_at IS NULL
-  AND s.expires_at > NOW()
   AND s.visibility = 'public'
   AND u.is_active = TRUE
   AND NOT EXISTS (
@@ -477,7 +475,6 @@ const ACCESSIBLE_POSTS_CTE = `
   JOIN users u ON u.id = s.user_id
   WHERE s.id = ANY($2::uuid[])
     AND s.deleted_at IS NULL
-    AND s.expires_at > NOW()
     AND s.visibility = 'public'
     AND u.is_active = TRUE
     AND s.user_id <> $1

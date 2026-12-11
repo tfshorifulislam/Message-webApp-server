@@ -211,6 +211,37 @@ CREATE INDEX IF NOT EXISTS idx_mutual_friendships_user_one
 CREATE INDEX IF NOT EXISTS idx_mutual_friendships_user_two
   ON mutual_friendships (user_two_id);
 
+-- User statuses (posts with optional media, no auto-expiration)
+-- See migrations 014, 017, 022
+CREATE TABLE IF NOT EXISTS user_statuses (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  type VARCHAR(20) NOT NULL CHECK (type IN ('text', 'image', 'video')),
+  text_content TEXT,
+  background_color VARCHAR(32),
+  image_public_id TEXT,
+  image_url TEXT,
+  image_mime_type VARCHAR(120),
+  image_byte_size INTEGER,
+  image_data BYTEA,
+  visibility VARCHAR(20) NOT NULL DEFAULT 'public' CHECK (visibility = 'public'),
+  expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  deleted_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_statuses_active_feed
+  ON user_statuses (created_at DESC)
+  WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_user_statuses_user_id
+  ON user_statuses (user_id, created_at DESC)
+  WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_user_statuses_video_quota
+  ON user_statuses (user_id, created_at DESC)
+  WHERE type = 'video';
+
 -- In-app notifications (see migration 020)
 CREATE TABLE IF NOT EXISTS notifications (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

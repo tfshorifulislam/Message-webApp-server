@@ -437,11 +437,11 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         image_byte_size INTEGER,
         image_data BYTEA,
         visibility VARCHAR(20) NOT NULL DEFAULT 'public' CHECK (visibility = 'public'),
-        expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '24 hours'),
+        expires_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         deleted_at TIMESTAMPTZ
       );
-      CREATE INDEX IF NOT EXISTS idx_user_statuses_active_feed ON user_statuses (expires_at DESC, created_at DESC) WHERE deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_user_statuses_active_feed ON user_statuses (created_at DESC) WHERE deleted_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx_user_statuses_user_id ON user_statuses (user_id, created_at DESC) WHERE deleted_at IS NULL;
       ALTER TABLE user_statuses DROP CONSTRAINT IF EXISTS user_statuses_type_check;
       ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_type_check CHECK (type IN ('text', 'image', 'video'));

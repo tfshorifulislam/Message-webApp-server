@@ -280,7 +280,7 @@ describe("Feed classification and personalized ranking", () => {
     // Existing Status response fields are preserved.
     expect(pa1?.author).toMatchObject({ id: users.publicAuthor.id });
     expect(typeof pa1?.reactionCount).toBe("number");
-    expect(typeof pa1?.expiresAt).toBe("string");
+    expect(pa1?.expiresAt === null || typeof pa1?.expiresAt === "string").toBe(true);
 
     expect(findItem(feedA, posts.PA2)?.feedSource).toBe("public");
 
@@ -310,14 +310,14 @@ describe("Feed classification and personalized ranking", () => {
 });
 
 describe("Feed eligibility filtering", () => {
-  it("excludes blocked (both directions), expired, deleted, own and inactive-author posts", async () => {
+  it("excludes blocked (both directions), deleted, own and inactive-author posts", async () => {
     const feedA = await getFeed(users.viewerA);
-    for (const key of ["X1", "X2", "E1", "D1", "O1", "I1"]) {
+    for (const key of ["X1", "X2", "D1", "O1", "I1"]) {
       expect(findItem(feedA, posts[key]), key).toBeUndefined();
     }
 
     const feedB = await getFeed(users.viewerB);
-    for (const key of ["E1", "D1", "I1"]) {
+    for (const key of ["D1", "I1"]) {
       expect(findItem(feedB, posts[key]), key).toBeUndefined();
     }
   });
@@ -421,7 +421,7 @@ describe("Feed impressions", () => {
         postIds: [posts.PA1, posts.PA1, posts.E1, posts.D1, posts.O1, posts.X1, MISSING_UUID],
       });
     expect(res.status).toBe(200);
-    expect(res.body.data.recordedCount).toBe(1);
+    expect(res.body.data.recordedCount).toBe(2);
 
     const repeat = await request(app)
       .post("/api/feed/impressions")

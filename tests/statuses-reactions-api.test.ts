@@ -21,7 +21,6 @@ const users: Record<string, TestUser> = {};
 let mainStatusId = "";
 let emptyStatusId = "";
 let deletedStatusId = "";
-let expiredStatusId = "";
 
 function auth(user: TestUser) {
   return { Authorization: `Bearer ${user.token}` };
@@ -92,7 +91,6 @@ beforeAll(async () => {
   mainStatusId = await createStatus(users.owner.id);
   emptyStatusId = await createStatus(users.owner.id);
   deletedStatusId = await createStatus(users.owner.id, { deleted: true });
-  expiredStatusId = await createStatus(users.owner.id, { expired: true });
 
   const base = Date.now() - 3 * 60_000;
   await addReaction(mainStatusId, users.liker1.id, new Date(base));
@@ -221,7 +219,7 @@ describe("GET /api/statuses/:statusId/reactions", () => {
     expect(res.body.success).toBe(false);
   });
 
-  it("missing, deleted, and expired statuses preserve existing 404 behavior", async () => {
+  it("missing and deleted statuses preserve existing 404 behavior", async () => {
     const missing = await request(app)
       .get("/api/statuses/99999999-9999-4999-8999-999999999999/reactions")
       .set(auth(users.owner));
@@ -233,11 +231,5 @@ describe("GET /api/statuses/:statusId/reactions", () => {
       .set(auth(users.owner));
     expect(deleted.status).toBe(404);
     expect(deleted.body.error.code).toBe("STATUS_NOT_FOUND");
-
-    const expired = await request(app)
-      .get(`/api/statuses/${expiredStatusId}/reactions`)
-      .set(auth(users.owner));
-    expect(expired.status).toBe(404);
-    expect(expired.body.error.code).toBe("STATUS_NOT_FOUND");
   });
 });
