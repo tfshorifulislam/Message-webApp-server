@@ -10,7 +10,6 @@ import {
   getStatusByIdHandler,
   getStatusImageHandler,
   getStatusReactionsHandler,
-  getVideoStatusQuotaHandler,
   listMyStatusesHandler,
   listPublicStatusesHandler,
   shareStatusHandler,
@@ -38,8 +37,6 @@ router.get(
 );
 
 router.get("/me", listMyStatusesHandler);
-
-router.get("/video/quota", getVideoStatusQuotaHandler);
 
 router.post(
   "/video/authorize",

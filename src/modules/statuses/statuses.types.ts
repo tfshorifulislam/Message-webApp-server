@@ -4,12 +4,6 @@ export type StatusType = "text" | "image" | "video";
 
 export type StatusVisibility = "public";
 
-export interface VideoStatusQuota {
-  limit: number;
-  used: number;
-  remaining: number;
-}
-
 export interface StatusAuthor {
   id: string;
   name: string;

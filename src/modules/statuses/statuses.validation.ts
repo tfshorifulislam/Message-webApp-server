@@ -60,8 +60,8 @@ export const listStatusReactionsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional().default(30),
 });
 
-export const MAX_STATUS_VIDEO_BYTES = 50 * 1024 * 1024;
-export const MAX_STATUS_VIDEO_DURATION_SECONDS = 30;
+export const MAX_STATUS_VIDEO_BYTES = 100 * 1024 * 1024;
+export const MAX_STATUS_VIDEO_DURATION_SECONDS = 60;
 
 export const authorizeVideoStatusSchema = z.object({
   fileName: z.string().trim().min(1).max(255),
@@ -70,13 +70,13 @@ export const authorizeVideoStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Video file cannot be empty")
-    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 50 MB"),
+    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 100 MB"),
   durationSeconds: z.coerce
     .number()
     .positive("Video duration must be greater than 0")
     .max(
       MAX_STATUS_VIDEO_DURATION_SECONDS,
-      "Video duration cannot exceed 30 seconds"
+      "Video duration cannot exceed 60 seconds"
     ),
 });
 
@@ -94,13 +94,13 @@ export const createVideoStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Video file cannot be empty")
-    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 50 MB"),
+    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 100 MB"),
   durationSeconds: z.coerce
     .number()
     .positive("Video duration must be greater than 0")
     .max(
       MAX_STATUS_VIDEO_DURATION_SECONDS,
-      "Video duration cannot exceed 30 seconds"
+      "Video duration cannot exceed 60 seconds"
     ),
   width: z.coerce.number().int().min(1).max(10000),
   height: z.coerce.number().int().min(1).max(10000),

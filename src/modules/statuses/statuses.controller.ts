@@ -9,7 +9,6 @@ import {
   deleteOwnStatus,
   getStatusById,
   getStatusImageData,
-  getVideoStatusQuota,
   listMyStatuses,
   listPublicStatuses,
   listStatusReactions,
@@ -206,17 +205,6 @@ export const toggleStatusReactionHandler = asyncHandler(
   }
 );
 
-export const getVideoStatusQuotaHandler = asyncHandler(
-  async (req: Request, res: Response) => {
-    const authUser = getAuthenticatedUser(req);
-    const quota = await getVideoStatusQuota(authUser.id);
-    res.status(200).json({
-      success: true,
-      data: quota,
-    });
-  }
-);
-
 export const authorizeVideoStatusHandler = asyncHandler(
   async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);
@@ -231,11 +219,10 @@ export const authorizeVideoStatusHandler = asyncHandler(
 export const createVideoStatusHandler = asyncHandler(
   async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);
-    const result = await createVideoStatus(authUser.id, req.body);
+    const status = await createVideoStatus(authUser.id, req.body);
     res.status(201).json({
       success: true,
-      data: result.status,
-      quota: result.quota,
+      data: status,
     });
   }
 );

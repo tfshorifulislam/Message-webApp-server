@@ -738,20 +738,14 @@ describe("Callink Status API (unit)", () => {
     expect(okRes.body.data.music.track.artist).toBe("Hemanta Mukherjee");
   });
 
-  it("authorizes direct Cloudinary video uploads, rejects >30s videos, and enforces 3 videos per 24h", async () => {
-    const quota0 = await request(app)
-      .get("/api/statuses/video/quota")
-      .set("Authorization", `Bearer ${aliceToken}`);
-    expect(quota0.status).toBe(200);
-    expect(quota0.body.data).toEqual({ limit: 3, used: 0, remaining: 3 });
-
+  it("authorizes direct Cloudinary video uploads, rejects >60s videos, and allows unlimited daily uploads", async () => {
     const tooBig = await request(app)
       .post("/api/statuses/video/authorize")
       .set("Authorization", `Bearer ${aliceToken}`)
       .send({
         fileName: "huge.mp4",
         mimeType: "video/mp4",
-        byteSize: 55 * 1024 * 1024,
+        byteSize: 110 * 1024 * 1024,
         durationSeconds: 25,
       });
     expect(tooBig.status).toBe(400);
@@ -763,11 +757,12 @@ describe("Callink Status API (unit)", () => {
         fileName: "long.mp4",
         mimeType: "video/mp4",
         byteSize: 5_000_000,
-        durationSeconds: 31,
+        durationSeconds: 61,
       });
     expect(tooLong.status).toBe(400);
 
-    for (let i = 1; i <= 3; i += 1) {
+    // No daily limit - can upload multiple videos
+    for (let i = 1; i <= 5; i += 1) {
       const authRes = await request(app)
         .post("/api/statuses/video/authorize")
         .set("Authorization", `Bearer ${aliceToken}`)
@@ -798,19 +793,7 @@ describe("Callink Status API (unit)", () => {
       expect(createRes.body.data.type).toBe("video");
       expect(createRes.body.data.videoWidth).toBe(1080);
       expect(createRes.body.data.videoHeight).toBe(1920);
-      expect(createRes.body.quota.remaining).toBe(3 - i);
+      expect(createRes.body.data.quota).toBeUndefined();
     }
-
-    // 4th upload within 24 hours is blocked
-    const auth4 = await request(app)
-      .post("/api/statuses/video/authorize")
-      .set("Authorization", `Bearer ${aliceToken}`)
-      .send({
-        fileName: "clip-4.mp4",
-        mimeType: "video/mp4",
-        byteSize: 4_000_000,
-        durationSeconds: 30,
-      });
-    expect(auth4.status).toBe(429);
   });
 });
