@@ -6,9 +6,11 @@ import {
   acceptFriendshipRequestHandler,
   cancelFriendshipRequestHandler,
   getFriendshipStatusHandler,
+  getUnreadIncomingFriendshipRequestsCountHandler,
   listIncomingFriendshipRequestsHandler,
   listMutualFriendsHandler,
   listOutgoingFriendshipRequestsHandler,
+  markFriendshipRequestAsReadHandler,
   rejectFriendshipRequestHandler,
   sendFriendshipRequestHandler,
   unmutualFriendshipHandler,
@@ -47,6 +49,17 @@ router.get(
   "/requests/incoming",
   validate({ query: listFriendshipsQuerySchema }),
   listIncomingFriendshipRequestsHandler
+);
+// Authoritative unread incoming count (bottom-nav Mutual badge) and the
+// per-request read stamp (recipient_read_at, migration 022).
+router.get(
+  "/requests/incoming/unread-count",
+  getUnreadIncomingFriendshipRequestsCountHandler
+);
+router.post(
+  "/requests/:requestId/read",
+  validate({ params: friendshipRequestIdParamSchema }),
+  markFriendshipRequestAsReadHandler
 );
 router.get(
   "/requests/outgoing",

@@ -389,4 +389,108 @@ describe("Mutual friendship API", () => {
     );
     expect(friendshipCount.rows[0].count).toBe("1");
   });
+
+  it("tracks unread incoming requests and marks them read per recipient (migration 022)", async () => {
+    const sender = await createUser("e");
+    const recipient = await createUser("f");
+
+    const send = await request(app)
+      .post("/api/friendships/requests")
+      .set(auth(sender))
+      .send({ recipientId: recipient.id });
+    expect(send.status).toBe(201);
+    expect(send.body.data.recipientReadAt).toBeNull();
+    const requestId = send.body.data.id;
+
+    const unreadBefore = await request(app)
+      .get("/api/friendships/requests/incoming/unread-count")
+      .set(auth(recipient));
+    expect(unreadBefore.status).toBe(200);
+    expect(unreadBefore.body.data).toMatchObject({ unreadCount: 1 });
+
+    // The sender (not the recipient) cannot mark it read.
+    const forbidden = await request(app)
+      .post(`/api/friendships/requests/${requestId}/read`)
+      .set(auth(sender));
+    expect(forbidden.status).toBe(404);
+
+    const markRead = await request(app)
+      .post(`/api/friendships/requests/${requestId}/read`)
+      .set(auth(recipient));
+    expect(markRead.status).toBe(200);
+    expect(markRead.body.data.unreadCount).toBe(0);
+    expect(markRead.body.data.request.recipientReadAt).not.toBeNull();
+
+    // Idempotent: a second mark-read keeps the count at zero and does not
+    // move recipientReadAt.
+    const again = await request(app)
+      .post(`/api/friendships/requests/${requestId}/read`)
+      .set(auth(recipient));
+    expect(again.status).toBe(200);
+    expect(again.body.data.unreadCount).toBe(0);
+    expect(again.body.data.request.recipientReadAt).toBe(
+      markRead.body.data.request.recipientReadAt
+    );
+
+    const unreadAfter = await request(app)
+      .get("/api/friendships/requests/incoming/unread-count")
+      .set(auth(recipient));
+    expect(unreadAfter.body.data).toMatchObject({ unreadCount: 0 });
+  });
+
+  it("profile mutualCount belongs to the owner and is identical for every viewer", async () => {
+    const owner = await createUser("g");
+    const viewer = await createUser("h");
+    const bystander = await createUser("i");
+
+    // Pending requests must not count: viewer -> owner stays pending.
+    const send = await request(app)
+      .post("/api/friendships/requests")
+      .set(auth(viewer))
+      .send({ recipientId: owner.id });
+    expect(send.status).toBe(201);
+    const requestId = send.body.data.id;
+
+    const pendingView = await request(app)
+      .get(`/api/users/${owner.username}`)
+      .set(auth(bystander));
+    expect(pendingView.status).toBe(200);
+    expect(pendingView.body.data.mutualCount).toBe(0);
+
+    // Accept: owner now has exactly one Mutual (the viewer).
+    const accept = await request(app)
+      .post(`/api/friendships/requests/${requestId}/accept`)
+      .set(auth(owner));
+    expect(accept.status).toBe(200);
+
+    const allMutual = await request(app)
+      .get("/api/friendships?limit=50")
+      .set(auth(owner));
+    expect(allMutual.status).toBe(200);
+    expect(allMutual.body.pagination.total).toBe(1);
+
+    // Same owner count from every angle: own /users/me, the friend who
+    // is viewing, and an unrelated account — always the owner's 1.
+    const ownProfile = await request(app)
+      .get("/api/users/me")
+      .set(auth(owner));
+    expect(ownProfile.body.data.mutualCount).toBe(1);
+
+    const friendView = await request(app)
+      .get(`/api/users/${owner.username}`)
+      .set(auth(viewer));
+    expect(friendView.body.data.mutualCount).toBe(1);
+
+    const bystanderView = await request(app)
+      .get(`/api/users/${owner.username}`)
+      .set(auth(bystander));
+    expect(bystanderView.body.data.mutualCount).toBe(1);
+
+    // Zero is preserved as the owner's own 0 — never the viewer's total:
+    // owner viewing the bystander (0 mutuals) sees 0, not owner's 1.
+    const zeroView = await request(app)
+      .get(`/api/users/${bystander.username}`)
+      .set(auth(owner));
+    expect(zeroView.body.data.mutualCount).toBe(0);
+  });
 });

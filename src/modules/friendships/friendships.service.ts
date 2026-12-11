@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 import { query, withTransaction } from "../../config/database";
+import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import type { PublicUser } from "../users/users.types";
@@ -30,6 +31,7 @@ interface FriendshipRequestRow {
   created_at: Date;
   updated_at: Date;
   responded_at: Date | null;
+  recipient_read_at: Date | null;
 }
 
 interface RequestWithUserRow extends FriendshipRequestRow {
@@ -72,6 +74,9 @@ function mapRequestRow(row: FriendshipRequestRow): FriendshipRequestRecord {
     updatedAt: new Date(row.updated_at).toISOString(),
     respondedAt: row.responded_at
       ? new Date(row.responded_at).toISOString()
+      : null,
+    recipientReadAt: row.recipient_read_at
+      ? new Date(row.recipient_read_at).toISOString()
       : null,
   };
 }
@@ -134,7 +139,7 @@ export async function sendFriendshipRequest(
   }
 
   try {
-    return await withTransaction(async (client) => {
+    const record = await withTransaction(async (client) => {
       const users = await lockUsers(client, [senderId, recipientId]);
       assertActiveTarget(users, recipientId);
 
@@ -176,12 +181,25 @@ export async function sendFriendshipRequest(
       const insertRes = await client.query<FriendshipRequestRow>(
         `INSERT INTO friendship_requests (sender_id, recipient_id)
          VALUES ($1, $2)
-         RETURNING id, sender_id, recipient_id, status, created_at, updated_at, responded_at`,
+         RETURNING id, sender_id, recipient_id, status, created_at, updated_at, responded_at, recipient_read_at`,
         [senderId, recipientId]
       );
 
       return mapRequestRow(insertRes.rows[0]);
     });
+
+    // Notify the recipient in realtime (user:<id> room, same pattern as
+    // notification:new) so their unread Mutual badge updates instantly.
+    getSocketIO()
+      ?.to(`user:${record.recipientId}`)
+      .emit("friendship:request_new", {
+        requestId: record.id,
+        senderId: record.senderId,
+        recipientId: record.recipientId,
+        createdAt: record.createdAt,
+      });
+
+    return record;
   } catch (error) {
     if (isUniqueViolation(error)) {
       throw new AppError(
@@ -270,7 +288,7 @@ async function respondToFriendshipRequest(
       `UPDATE friendship_requests
        SET status = $2, responded_at = NOW(), updated_at = NOW()
        WHERE id = $1
-       RETURNING id, sender_id, recipient_id, status, created_at, updated_at, responded_at`,
+       RETURNING id, sender_id, recipient_id, status, created_at, updated_at, responded_at, recipient_read_at`,
       [request.id, action]
     );
 
@@ -309,7 +327,7 @@ export async function cancelFriendshipRequest(
     `UPDATE friendship_requests
      SET status = 'cancelled', responded_at = NOW(), updated_at = NOW()
      WHERE id = $1 AND sender_id = $2 AND status = 'pending'
-     RETURNING id, sender_id, recipient_id, status, created_at, updated_at, responded_at`,
+     RETURNING id, sender_id, recipient_id, status, created_at, updated_at, responded_at, recipient_read_at`,
     [requestId, actorId]
   );
   const updated = updateRes.rows[0];
@@ -486,6 +504,7 @@ async function listPendingRequests(
        fr.created_at,
        fr.updated_at,
        fr.responded_at,
+       fr.recipient_read_at,
        u.id AS user_id,
        u.name,
        u.username,
@@ -523,6 +542,52 @@ export async function listOutgoingFriendshipRequests(
   params: ListFriendshipsParams
 ): Promise<PaginatedFriendships<FriendshipRequestWithUser>> {
   return listPendingRequests(userId, "outgoing", params);
+}
+
+/**
+ * Authoritative unread count for the recipient's pending incoming
+ * requests (recipient_read_at IS NULL, migration 022). Drives the
+ * bottom-navigation Mutual badge; never derived from list totals.
+ */
+export async function getUnreadIncomingFriendshipRequestsCount(
+  userId: string
+): Promise<{ unreadCount: number }> {
+  const countRes = await query<{ total: string }>(
+    `SELECT COUNT(*)::text AS total
+     FROM friendship_requests
+     WHERE recipient_id = $1 AND status = 'pending' AND recipient_read_at IS NULL`,
+    [userId]
+  );
+  return { unreadCount: Number(countRes.rows[0]?.total ?? 0) };
+}
+
+/**
+ * Stamp recipient_read_at the first time the recipient views a request
+ * (idempotent via COALESCE). Scoped to the recipient, so marking another
+ * user's request read is indistinguishable from not-found. Returns the
+ * updated record plus the fresh authoritative unread count.
+ */
+export async function markFriendshipRequestAsRead(
+  requestId: string,
+  actorId: string
+): Promise<{ request: FriendshipRequestRecord; unreadCount: number }> {
+  const updateRes = await query<FriendshipRequestRow>(
+    `UPDATE friendship_requests
+     SET recipient_read_at = COALESCE(recipient_read_at, NOW()), updated_at = NOW()
+     WHERE id = $1 AND recipient_id = $2
+     RETURNING id, sender_id, recipient_id, status, created_at, updated_at, responded_at, recipient_read_at`,
+    [requestId, actorId]
+  );
+  const updated = updateRes.rows[0];
+  if (!updated) {
+    throw new AppError(
+      "Friendship request not found",
+      404,
+      "FRIENDSHIP_REQUEST_NOT_FOUND"
+    );
+  }
+  const { unreadCount } = await getUnreadIncomingFriendshipRequestsCount(actorId);
+  return { request: mapRequestRow(updated), unreadCount };
 }
 
 export async function getFriendshipStatus(

@@ -93,6 +93,21 @@ function mapOwnProfile(row: UserRow): OwnUserProfile {
   };
 }
 
+/** Accepted-Mutual total for a profile owner, using the same rule as
+ * the All Mutual list total (`listMutualFriends`): rows in
+ * `mutual_friendships` only — pending/cancelled requests live in
+ * `friendship_requests` and are never counted. Viewer-independent:
+ * the count always belongs to `userId`, whoever is asking. */
+async function getMutualCountForUser(userId: string): Promise<number> {
+  const result = await query<{ total: string }>(
+    `SELECT COUNT(*)::text AS total
+     FROM mutual_friendships
+     WHERE user_one_id = $1 OR user_two_id = $1`,
+    [userId]
+  );
+  return Number(result.rows[0]?.total ?? 0);
+}
+
 export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
   const result = await query<UserRow>(
     `SELECT id, name, email, username, avatar_url, bio, privacy_settings, last_seen, created_at
@@ -106,7 +121,10 @@ export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
     throw new AppError("User not found", 404, "USER_NOT_FOUND");
   }
 
-  return mapOwnProfile(user);
+  return {
+    ...mapOwnProfile(user),
+    mutualCount: await getMutualCountForUser(user.id),
+  };
 }
 
 export async function updateOwnProfile(
@@ -157,7 +175,10 @@ export async function updateOwnProfile(
     throw new AppError("User not found", 404, "USER_NOT_FOUND");
   }
 
-  return mapOwnProfile(updated);
+  return {
+    ...mapOwnProfile(updated),
+    mutualCount: await getMutualCountForUser(updated.id),
+  };
 }
 
 export async function searchUsers(
@@ -222,7 +243,10 @@ export async function getUserByUsername(
       ? await getBlockedStatusMapForUser(currentUserId)
       : undefined;
 
-  return mapPublicUser(user, blockMap?.get(user.id), currentUserId);
+  return {
+    ...mapPublicUser(user, blockMap?.get(user.id), currentUserId),
+    mutualCount: await getMutualCountForUser(user.id),
+  };
 }
 
 export async function getRecentContacts(currentUserId: string): Promise<PublicUser[]> {

@@ -5,9 +5,11 @@ import {
   acceptFriendshipRequest,
   cancelFriendshipRequest,
   getFriendshipStatus,
+  getUnreadIncomingFriendshipRequestsCount,
   listIncomingFriendshipRequests,
   listMutualFriends,
   listOutgoingFriendshipRequests,
+  markFriendshipRequestAsRead,
   rejectFriendshipRequest,
   sendFriendshipRequest,
   unmutualFriendship,
@@ -123,6 +125,25 @@ export const getFriendshipStatusHandler = asyncHandler(
     const result = await getFriendshipStatus(
       authUser.id,
       String(req.params.userId)
+    );
+    res.status(200).json({ success: true, data: result });
+  }
+);
+
+export const getUnreadIncomingFriendshipRequestsCountHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const result = await getUnreadIncomingFriendshipRequestsCount(authUser.id);
+    res.status(200).json({ success: true, data: result });
+  }
+);
+
+export const markFriendshipRequestAsReadHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const result = await markFriendshipRequestAsRead(
+      String(req.params.requestId),
+      authUser.id
     );
     res.status(200).json({ success: true, data: result });
   }

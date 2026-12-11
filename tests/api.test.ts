@@ -257,6 +257,9 @@ describe("Callink Backend Integration Tests", () => {
 
       expect(updateRes.status).toBe(200);
       expect(updateRes.body.data.bio).toBe("Hello from Callink!");
+      // Fresh accounts have no accepted Mutuals yet: owner count is 0,
+      // present on both own-profile and public-profile payloads.
+      expect(updateRes.body.data.mutualCount).toBe(0);
 
       const lookupRes = await request(app)
         .get(`/api/users/${userA.username}`)
@@ -264,6 +267,16 @@ describe("Callink Backend Integration Tests", () => {
 
       expect(lookupRes.status).toBe(200);
       expect(lookupRes.body.data.id).toBe(userA.id);
+      expect(lookupRes.body.data.mutualCount).toBe(0);
+
+      // The count belongs to the profile owner (userA), whoever asks:
+      // userB viewing userA sees the same 0, not userB's own total.
+      const lookupByOther = await request(app)
+        .get(`/api/users/${userA.username}`)
+        .set("Cookie", userB.cookieHeader);
+
+      expect(lookupByOther.status).toBe(200);
+      expect(lookupByOther.body.data.mutualCount).toBe(0);
     });
   });
 

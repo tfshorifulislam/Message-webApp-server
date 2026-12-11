@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS friendship_requests (
   status VARCHAR(20) NOT NULL DEFAULT 'pending'
     CHECK (status IN ('pending', 'accepted', 'rejected', 'cancelled')),
   responded_at TIMESTAMPTZ,
+  recipient_read_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT friendship_requests_not_self CHECK (sender_id <> recipient_id)

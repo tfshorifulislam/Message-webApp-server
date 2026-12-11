@@ -21,6 +21,8 @@ export interface FriendshipRequestRecord {
   createdAt: string;
   updatedAt: string;
   respondedAt: string | null;
+  /** When the recipient viewed this request; null while unread (migration 022). */
+  recipientReadAt: string | null;
 }
 
 export interface FriendshipRequestWithUser extends FriendshipRequestRecord {
