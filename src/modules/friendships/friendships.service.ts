@@ -121,21 +121,6 @@ function assertActiveTarget(
   return target;
 }
 
-async function getFriendshipRow(
-  client: PoolClient,
-  userAId: string,
-  userBId: string
-): Promise<{ id: string; created_at: Date } | null> {
-  const [userOneId, userTwoId] = canonicalPair(userAId, userBId);
-  const result = await client.query<{ id: string; created_at: Date }>(
-    `SELECT id, created_at
-     FROM mutual_friendships
-     WHERE user_one_id = $1 AND user_two_id = $2`,
-    [userOneId, userTwoId]
-  );
-  return result.rows[0] ?? null;
-}
-
 export async function sendFriendshipRequest(
   senderId: string,
   recipientId: string
@@ -153,31 +138,34 @@ export async function sendFriendshipRequest(
       const users = await lockUsers(client, [senderId, recipientId]);
       assertActiveTarget(users, recipientId);
 
-      const existingFriendship = await getFriendshipRow(
-        client,
-        senderId,
-        recipientId
+      const [userOneId, userTwoId] = canonicalPair(senderId, recipientId);
+      const checkRes = await client.query<{
+        already_friends: boolean;
+        has_pending: boolean;
+      }>(
+        `SELECT
+           EXISTS (
+             SELECT 1 FROM mutual_friendships
+             WHERE user_one_id = $3 AND user_two_id = $4
+           ) AS already_friends,
+           EXISTS (
+             SELECT 1 FROM friendship_requests
+             WHERE status = 'pending'
+               AND (
+                 (sender_id = $1 AND recipient_id = $2)
+                 OR (sender_id = $2 AND recipient_id = $1)
+               )
+           ) AS has_pending`,
+        [senderId, recipientId, userOneId, userTwoId]
       );
-      if (existingFriendship) {
+      if (checkRes.rows[0].already_friends) {
         throw new AppError(
           "You are already mutual friends with this user",
           409,
           "ALREADY_MUTUAL_FRIENDS"
         );
       }
-
-      const pendingRes = await client.query<{ id: string }>(
-        `SELECT id
-         FROM friendship_requests
-         WHERE status = 'pending'
-           AND (
-             (sender_id = $1 AND recipient_id = $2)
-             OR (sender_id = $2 AND recipient_id = $1)
-           )
-         LIMIT 1`,
-        [senderId, recipientId]
-      );
-      if (pendingRes.rows[0]) {
+      if (checkRes.rows[0].has_pending) {
         throw new AppError(
           "A mutual request is already pending between you and this user",
           409,
@@ -312,48 +300,47 @@ export async function cancelFriendshipRequest(
   requestId: string,
   actorId: string
 ): Promise<FriendshipRequestRecord> {
-  return withTransaction(async (client) => {
-    const requestRes = await client.query<FriendshipRequestRow>(
-      `SELECT id, sender_id, recipient_id, status, created_at, updated_at, responded_at
-       FROM friendship_requests
-       WHERE id = $1
-       FOR UPDATE`,
-      [requestId]
+  // Single atomic UPDATE: the row lock taken by UPDATE serializes
+  // concurrent cancels, and the sender/status predicates make the
+  // operation race-safe without an explicit transaction. On no row
+  // updated, one follow-up SELECT classifies the error (404/403/409)
+  // with the same precedence as before.
+  const updateRes = await query<FriendshipRequestRow>(
+    `UPDATE friendship_requests
+     SET status = 'cancelled', responded_at = NOW(), updated_at = NOW()
+     WHERE id = $1 AND sender_id = $2 AND status = 'pending'
+     RETURNING id, sender_id, recipient_id, status, created_at, updated_at, responded_at`,
+    [requestId, actorId]
+  );
+  const updated = updateRes.rows[0];
+  if (updated) {
+    return mapRequestRow(updated);
+  }
+
+  const existingRes = await query<{ sender_id: string; status: string }>(
+    `SELECT sender_id, status FROM friendship_requests WHERE id = $1`,
+    [requestId]
+  );
+  const existing = existingRes.rows[0];
+  if (!existing) {
+    throw new AppError(
+      "Friendship request not found",
+      404,
+      "FRIENDSHIP_REQUEST_NOT_FOUND"
     );
-    const request = requestRes.rows[0];
-    if (!request) {
-      throw new AppError(
-        "Friendship request not found",
-        404,
-        "FRIENDSHIP_REQUEST_NOT_FOUND"
-      );
-    }
-
-    if (request.sender_id !== actorId) {
-      throw new AppError(
-        "Only the sender can cancel this mutual request",
-        403,
-        "FORBIDDEN_FRIENDSHIP_CANCEL"
-      );
-    }
-
-    if (request.status !== "pending") {
-      throw new AppError(
-        "This mutual request is no longer pending",
-        409,
-        "FRIENDSHIP_REQUEST_NOT_PENDING"
-      );
-    }
-
-    const updateRes = await client.query<FriendshipRequestRow>(
-      `UPDATE friendship_requests
-       SET status = 'cancelled', responded_at = NOW(), updated_at = NOW()
-       WHERE id = $1
-       RETURNING id, sender_id, recipient_id, status, created_at, updated_at, responded_at`,
-      [request.id]
+  }
+  if (existing.sender_id !== actorId) {
+    throw new AppError(
+      "Only the sender can cancel this mutual request",
+      403,
+      "FORBIDDEN_FRIENDSHIP_CANCEL"
     );
-    return mapRequestRow(updateRes.rows[0]);
-  });
+  }
+  throw new AppError(
+    "This mutual request is no longer pending",
+    409,
+    "FRIENDSHIP_REQUEST_NOT_PENDING"
+  );
 }
 
 export async function unmutualFriendship(
@@ -554,22 +541,40 @@ export async function getFriendshipStatus(
     return { ...base, status: "self", isMutual: false };
   }
 
-  const targetRes = await query<{ id: string; is_active: boolean }>(
-    "SELECT id, is_active FROM users WHERE id = $1",
-    [targetUserId]
-  );
+  const [userOneId, userTwoId] = canonicalPair(actorId, targetUserId);
+
+  // The three lookups are independent; run them concurrently instead of
+  // paying three sequential round trips. Error precedence is unchanged:
+  // the target-existence check still runs before any result is returned.
+  const [targetRes, friendshipRes, pendingRes] = await Promise.all([
+    query<{ id: string; is_active: boolean }>(
+      "SELECT id, is_active FROM users WHERE id = $1",
+      [targetUserId]
+    ),
+    query<{ id: string; created_at: Date }>(
+      `SELECT id, created_at
+       FROM mutual_friendships
+       WHERE user_one_id = $1 AND user_two_id = $2`,
+      [userOneId, userTwoId]
+    ),
+    query<{ id: string; sender_id: string }>(
+      `SELECT id, sender_id
+       FROM friendship_requests
+       WHERE status = 'pending'
+         AND (
+           (sender_id = $1 AND recipient_id = $2)
+           OR (sender_id = $2 AND recipient_id = $1)
+         )
+       LIMIT 1`,
+      [actorId, targetUserId]
+    ),
+  ]);
+
   const target = targetRes.rows[0];
   if (!target || !target.is_active) {
     throw new AppError("Target user not found", 404, "USER_NOT_FOUND");
   }
 
-  const [userOneId, userTwoId] = canonicalPair(actorId, targetUserId);
-  const friendshipRes = await query<{ id: string; created_at: Date }>(
-    `SELECT id, created_at
-     FROM mutual_friendships
-     WHERE user_one_id = $1 AND user_two_id = $2`,
-    [userOneId, userTwoId]
-  );
   const friendship = friendshipRes.rows[0];
   if (friendship) {
     return {
@@ -581,17 +586,6 @@ export async function getFriendshipStatus(
     };
   }
 
-  const pendingRes = await query<{ id: string; sender_id: string }>(
-    `SELECT id, sender_id
-     FROM friendship_requests
-     WHERE status = 'pending'
-       AND (
-         (sender_id = $1 AND recipient_id = $2)
-         OR (sender_id = $2 AND recipient_id = $1)
-       )
-     LIMIT 1`,
-    [actorId, targetUserId]
-  );
   const pending = pendingRes.rows[0];
   if (pending) {
     return {
