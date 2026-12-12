@@ -97,6 +97,17 @@ export const archiveConversationSchema = z.object({
   archived: z.boolean(),
 });
 
+// Custom durations are supported: any whole-second TTL between the
+// 30-second minimum and 365 days (null = off). Preset choices in the UI
+// (30s, 1m, 5m, 10m, 30m, 1h, 6h, 12h, 24h, 7d, 30d) are a subset.
+export const MIN_DISAPPEARING_TTL_SECONDS = 30;
+export const MAX_DISAPPEARING_TTL_SECONDS = 31_536_000;
+
 export const disappearingConversationSchema = z.object({
-  ttlSeconds: z.number().int().min(60).max(31_536_000).nullable(),
+  ttlSeconds: z
+    .number()
+    .int()
+    .min(MIN_DISAPPEARING_TTL_SECONDS)
+    .max(MAX_DISAPPEARING_TTL_SECONDS)
+    .nullable(),
 });

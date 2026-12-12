@@ -52,6 +52,14 @@ export interface MessageResponse {
   isStarred?: boolean;
   forwardedFromId?: string | null;
   isForwarded?: boolean;
+  /** Client-generated idempotency key echoed back for optimistic reconciliation. */
+  clientMessageId?: string | null;
+  /** Conversation TTL snapshot taken at send time (null = never expires). */
+  disappearingTtlSeconds?: number | null;
+  /** Server timestamp of the first recipient read, when known. */
+  firstReadAt?: string | null;
+  /** Server timestamp when all eligible recipients had read, when known. */
+  readCompletedAt?: string | null;
   expiresAt?: string | null;
   status: MessageStatusType;
   createdAt: string;
@@ -64,7 +72,12 @@ export interface PaginatedMessages {
   pagination: {
     page: number;
     limit: number;
-    total: number;
-    totalPages: number;
+    /** Null in cursor mode, where no COUNT(*) query is issued. */
+    total: number | null;
+    totalPages: number | null;
+    /** True when older messages remain beyond this page. */
+    hasMore: boolean;
+    /** Opaque keyset cursor for the next older page (pass as `before`). */
+    nextCursor: string | null;
   };
 }

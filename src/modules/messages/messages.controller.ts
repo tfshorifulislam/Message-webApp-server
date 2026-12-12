@@ -30,12 +30,17 @@ export const getMessagesHandler = asyncHandler(async (req: Request, res: Respons
   const conversationId = String(req.params.conversationId);
   const page = Number(req.query.page ?? 1);
   const limit = Number(req.query.limit ?? 30);
+  const before =
+    typeof req.query.before === "string" && req.query.before.length > 0
+      ? req.query.before
+      : null;
 
   const result = await getConversationMessages(
     conversationId,
     authUser.id,
     page,
-    limit
+    limit,
+    before
   );
 
   res.status(200).json({
@@ -116,18 +121,24 @@ export const sendVoiceMessageHandler = asyncHandler(
       : Buffer.alloc(0);
     const durationMs = Number(req.query.durationMs ?? 0);
     const waveform = normalizeVoiceWaveform(req.query.waveform);
-    const replyToId =
-      typeof req.query.replyToId === "string" && req.query.replyToId.length > 0
-        ? req.query.replyToId
-        : undefined;
-
-    const message = await sendVoiceMessage(conversationId, authUser.id, {
-      audioBuffer,
-      mimeType: String(req.headers["content-type"] || "audio/webm"),
-      durationMs,
-      waveform,
-      replyToId,
-    });
+      const replyToId =
+        typeof req.query.replyToId === "string" && req.query.replyToId.length > 0
+          ? req.query.replyToId
+          : undefined;
+      const clientMessageId =
+        typeof req.query.clientMessageId === "string" &&
+        req.query.clientMessageId.length > 0
+          ? req.query.clientMessageId
+          : undefined;
+  
+      const message = await sendVoiceMessage(conversationId, authUser.id, {
+        audioBuffer,
+        mimeType: String(req.headers["content-type"] || "audio/webm"),
+        durationMs,
+        waveform,
+        replyToId,
+        clientMessageId,
+      });
 
     res.status(201).json({
       success: true,
@@ -257,17 +268,23 @@ export const sendAttachmentMessageHandler = asyncHandler(
     const conversationId = String(req.params.conversationId);
     const fileBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
     const fileName = String(req.query.fileName || "attachment");
-    const replyToId =
-      typeof req.query.replyToId === "string" && req.query.replyToId.length > 0
-        ? req.query.replyToId
-        : undefined;
-
-    const message = await sendAttachmentMessage(conversationId, authUser.id, {
-      fileBuffer,
-      fileName,
-      mimeType: String(req.headers["content-type"] || "application/octet-stream"),
-      replyToId,
-    });
+      const replyToId =
+        typeof req.query.replyToId === "string" && req.query.replyToId.length > 0
+          ? req.query.replyToId
+          : undefined;
+      const clientMessageId =
+        typeof req.query.clientMessageId === "string" &&
+        req.query.clientMessageId.length > 0
+          ? req.query.clientMessageId
+          : undefined;
+  
+      const message = await sendAttachmentMessage(conversationId, authUser.id, {
+        fileBuffer,
+        fileName,
+        mimeType: String(req.headers["content-type"] || "application/octet-stream"),
+        replyToId,
+        clientMessageId,
+      });
 
     res.status(201).json({
       success: true,

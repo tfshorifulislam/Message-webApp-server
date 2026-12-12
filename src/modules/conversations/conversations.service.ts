@@ -1585,6 +1585,21 @@ export async function setConversationDisappearing(
   userId: string,
   ttlSeconds: number | null
 ): Promise<{ conversationId: string; disappearingTtlSeconds: number | null }> {
+  // Backend-authoritative duration validation (custom durations are
+  // allowed within bounds; null disables expiry for new messages).
+  if (
+    ttlSeconds !== null &&
+    (!Number.isSafeInteger(ttlSeconds) ||
+      ttlSeconds < 30 ||
+      ttlSeconds > 31_536_000)
+  ) {
+    throw new AppError(
+      "Disappearing message duration must be at least 30 seconds",
+      400,
+      "INVALID_DISAPPEARING_TTL"
+    );
+  }
+
   const convRes = await query<{ type: "private" | "group" }>(
     `SELECT type FROM conversations WHERE id = $1`,
     [conversationId]

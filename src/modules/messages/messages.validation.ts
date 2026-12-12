@@ -21,11 +21,13 @@ export const uploadVoiceQuerySchema = z.object({
   durationMs: z.coerce.number().int().min(0).max(600_000).optional().default(0),
   waveform: z.string().max(1000).optional(),
   replyToId: z.string().uuid("Invalid reply message ID").optional(),
+  clientMessageId: z.string().uuid("Invalid client message ID").optional(),
 });
 
 export const uploadAttachmentQuerySchema = z.object({
   fileName: z.string().trim().min(1).max(255).optional().default("attachment"),
   replyToId: z.string().uuid("Invalid reply message ID").optional(),
+  clientMessageId: z.string().uuid("Invalid client message ID").optional(),
 });
 
 export const authorizeDirectAttachmentSchema = z.object({
@@ -60,6 +62,8 @@ export const finalizeDirectAttachmentSchema = z.object({
 export const listMessagesQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: z.coerce.number().int().min(1).max(100).optional().default(30),
+  /** Opaque keyset cursor (from a previous response's nextCursor) for older messages. */
+  before: z.string().trim().min(1).max(500).optional(),
 });
 
 const encryptedEnvelopeSchema = z.object({
@@ -82,6 +86,8 @@ export const sendMessageSchema = z.object({
   senderDeviceId: z.number().int().min(1).optional(),
   encryptedEnvelopes: z.array(encryptedEnvelopeSchema).max(200).optional(),
   attachmentToken: z.string().min(1).max(4000).optional(),
+  /** Client-generated idempotency key for optimistic-send retries. */
+  clientMessageId: z.string().uuid("Invalid client message ID").optional(),
 });
 
 export const editMessageSchema = z.object({

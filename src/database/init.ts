@@ -252,6 +252,13 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         pinned_at TIMESTAMPTZ,
         forwarded_from_id UUID REFERENCES messages(id) ON DELETE SET NULL,
         expires_at TIMESTAMPTZ,
+        client_message_id UUID,
+        disappearing_ttl_seconds INTEGER CHECK (
+          disappearing_ttl_seconds IS NULL
+          OR disappearing_ttl_seconds >= 30
+        ),
+        first_read_at TIMESTAMPTZ,
+        read_completed_at TIMESTAMPTZ,
         is_encrypted BOOLEAN NOT NULL DEFAULT FALSE,
         encryption_version INTEGER,
         sender_device_id INTEGER,
@@ -268,6 +275,10 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ,
         ADD COLUMN IF NOT EXISTS forwarded_from_id UUID REFERENCES messages(id) ON DELETE SET NULL,
         ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS client_message_id UUID,
+        ADD COLUMN IF NOT EXISTS disappearing_ttl_seconds INTEGER,
+        ADD COLUMN IF NOT EXISTS first_read_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS read_completed_at TIMESTAMPTZ,
         ADD COLUMN IF NOT EXISTS is_encrypted BOOLEAN NOT NULL DEFAULT FALSE,
         ADD COLUMN IF NOT EXISTS encryption_version INTEGER,
         ADD COLUMN IF NOT EXISTS sender_device_id INTEGER,
@@ -276,7 +287,11 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD CONSTRAINT messages_message_type_check
         CHECK (message_type IN ('text', 'image', 'file', 'voice', 'system'));
       CREATE INDEX IF NOT EXISTS idx_messages_conversation_created ON messages (conversation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_conversation_created_id ON messages (conversation_id, created_at DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages (sender_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_message_unique
+        ON messages (conversation_id, sender_id, client_message_id)
+        WHERE client_message_id IS NOT NULL;
     `,
   },
   {

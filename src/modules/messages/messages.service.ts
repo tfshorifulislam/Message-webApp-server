@@ -6,6 +6,7 @@ import { query, withTransaction } from "../../config/database";
 import {
   createAttachmentUploadToken,
   createSignedDirectAttachmentUploadAuth,
+  deleteCloudinaryAsset,
   isCloudinaryConfigured,
   MAX_DIRECT_ATTACHMENT_BYTES,
   openAttachmentFromCloudinary,
@@ -276,6 +277,10 @@ interface MessageRow {
   pinned_at?: Date | null;
   forwarded_from_id?: string | null;
   expires_at?: Date | null;
+  client_message_id?: string | null;
+  disappearing_ttl_seconds?: number | null;
+  first_read_at?: Date | null;
+  read_completed_at?: Date | null;
   is_encrypted?: boolean;
   encryption_version?: number | null;
   sender_device_id?: number | null;
@@ -311,17 +316,165 @@ function parseReactionsJson(raw: unknown): MessageReactionSummary[] {
     }));
 }
 
-async function computeMessageExpiresAt(
+/**
+ * Snapshots the conversation's disappearing TTL for a newly sent
+ * message. The snapshot is stored on the message, so later setting
+ * changes apply only to newly sent messages. Null means the message
+ * never expires. Expiry itself is read-triggered (see
+ * applyDisappearingOnRead) — never computed at send time.
+ */
+async function getDisappearingTtlSeconds(
   client: PoolClient,
   conversationId: string
-): Promise<Date | null> {
+): Promise<number | null> {
   const res = await client.query<{ disappearing_ttl_seconds: number | null }>(
     `SELECT disappearing_ttl_seconds FROM conversations WHERE id = $1`,
     [conversationId]
   );
   const ttl = res.rows[0]?.disappearing_ttl_seconds;
-  if (!ttl || ttl <= 0) return null;
-  return new Date(Date.now() + ttl * 1000);
+  return ttl && ttl > 0 ? ttl : null;
+}
+
+/** Creates per-recipient delivery/read rows in one round trip. */
+async function insertRecipientStatuses(
+  client: PoolClient,
+  messageId: string,
+  recipientIds: string[]
+): Promise<MessageStatusType> {
+  if (recipientIds.length === 0) return "sent";
+  const statuses = recipientIds.map((userId) =>
+    isUserOnline(userId) ? "delivered" : "sent"
+  );
+  await client.query(
+    `INSERT INTO message_statuses (message_id, user_id, status)
+     SELECT $1, recipient_id, recipient_status
+     FROM unnest($2::uuid[], $3::text[]) AS t(recipient_id, recipient_status)
+     ON CONFLICT (message_id, user_id) DO NOTHING`,
+    [messageId, recipientIds, statuses]
+  );
+  return statuses.includes("delivered") ? "delivered" : "sent";
+}
+
+/**
+ * Advances a message's disappearing-message state after a recipient
+ * read it (call inside the read transaction, after the reader's
+ * message_statuses row is `read`):
+ * - stamps first_read_at once (first non-sender read),
+ * - when every eligible recipient has read (all message_statuses rows
+ *   for this message — created at send time for every non-sender
+ *   participant — are `read`), stamps read_completed_at and sets
+ *   expires_at = read_completed_at + the message's snapshot TTL.
+ * Unread or not-yet-fully-read messages never get an expiry. The
+ * message row is locked FOR UPDATE so simultaneous reads by two
+ * participants compute the expiry exactly once; later reads (and
+ * repeats) are no-ops. Returns the newly set expires_at, if any.
+ */
+async function applyDisappearingOnRead(
+  client: PoolClient,
+  messageId: string,
+  readerId: string
+): Promise<Date | null> {
+  const lockRes = await client.query<{
+    sender_id: string;
+    disappearing_ttl_seconds: number | null;
+    first_read_at: Date | null;
+    read_completed_at: Date | null;
+  }>(
+    `SELECT sender_id, disappearing_ttl_seconds, first_read_at, read_completed_at
+     FROM messages WHERE id = $1
+     FOR UPDATE`,
+    [messageId]
+  );
+  const message = lockRes.rows[0];
+  if (!message || message.sender_id === readerId) return null;
+  if (!message.disappearing_ttl_seconds) return null;
+
+  let { first_read_at: firstReadAt, read_completed_at: readCompletedAt } =
+    message;
+  if (!firstReadAt) {
+    const stamped = await client.query<{ first_read_at: Date }>(
+      `UPDATE messages SET first_read_at = NOW()
+       WHERE id = $1 AND first_read_at IS NULL
+       RETURNING first_read_at`,
+      [messageId]
+    );
+    firstReadAt = stamped.rows[0]?.first_read_at ?? null;
+  }
+  if (readCompletedAt) return null;
+
+  const unreadRes = await client.query<{ has_unread: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM message_statuses
+       WHERE message_id = $1 AND user_id <> $2 AND status <> 'read'
+     ) AS has_unread`,
+    [messageId, message.sender_id]
+  );
+  if (unreadRes.rows[0]?.has_unread) return null;
+
+  const completed = await client.query<{ expires_at: Date | null }>(
+    `UPDATE messages
+     SET read_completed_at = NOW(),
+         expires_at = NOW() + make_interval(secs => $2::double precision)
+     WHERE id = $1 AND read_completed_at IS NULL
+     RETURNING expires_at`,
+    [messageId, message.disappearing_ttl_seconds]
+  );
+  return completed.rows[0]?.expires_at ?? null;
+}
+
+const CLIENT_MESSAGE_LOOKUP_SQL = `
+  SELECT
+    m.id, m.conversation_id, m.sender_id, m.reply_to_id, m.content,
+    m.message_type, m.is_pinned, m.pinned_by, m.pinned_at,
+    m.forwarded_from_id, m.expires_at, m.client_message_id,
+    m.disappearing_ttl_seconds, m.first_read_at, m.read_completed_at,
+    m.is_encrypted, m.encryption_version, m.sender_device_id,
+    CASE
+      WHEN m.is_encrypted AND m.encrypted_envelopes IS NOT NULL THEN (
+        SELECT COALESCE(jsonb_agg(env), '[]'::jsonb)
+        FROM jsonb_array_elements(m.encrypted_envelopes) AS env
+        WHERE env->>'recipientUserId' = $2::text
+      )
+      ELSE NULL
+    END AS encrypted_envelopes,
+    m.created_at, m.updated_at, m.deleted_at,
+    vm.id AS voice_id, vm.mime_type AS voice_mime_type,
+    vm.duration_ms AS voice_duration_ms, vm.byte_size AS voice_byte_size,
+    vm.waveform AS voice_waveform,
+    ma.id AS attachment_id, ma.file_name AS attachment_file_name,
+    ma.mime_type AS attachment_mime_type, ma.byte_size AS attachment_byte_size,
+    COALESCE((
+      SELECT CASE
+        WHEN BOOL_AND(ms.status = 'read') THEN 'read'
+        WHEN BOOL_OR(ms.status IN ('delivered', 'read')) THEN 'delivered'
+        ELSE 'sent'
+      END
+      FROM message_statuses ms
+      WHERE ms.message_id = m.id
+    ), 'sent'::text) AS aggregated_status
+  FROM messages m
+  LEFT JOIN voice_messages vm ON vm.message_id = m.id
+  LEFT JOIN message_attachments ma ON ma.message_id = m.id
+  WHERE m.conversation_id = $1 AND m.sender_id = $2::uuid
+    AND m.client_message_id = $3::uuid`;
+
+/**
+ * Optimistic-send idempotency: returns the already-persisted message
+ * for (conversation, sender, clientMessageId) so a retry after a lost
+ * response reconciles to the original instead of duplicating it.
+ */
+async function findMessageByClientId(
+  client: PoolClient,
+  conversationId: string,
+  senderId: string,
+  clientMessageId: string
+): Promise<MessageRow | null> {
+  const res = await client.query<MessageRow>(CLIENT_MESSAGE_LOOKUP_SQL, [
+    conversationId,
+    senderId,
+    clientMessageId,
+  ]);
+  return res.rows[0] ?? null;
 }
 
 function buildAttachmentMetadata(row: MessageRow): MessageAttachmentMetadata | null {
@@ -376,6 +529,12 @@ function mapMessageRow(row: MessageRow): MessageResponse {
     isStarred: Boolean(row.is_starred),
     forwardedFromId: row.forwarded_from_id ?? null,
     isForwarded: Boolean(row.forwarded_from_id),
+    clientMessageId: row.client_message_id ?? null,
+    disappearingTtlSeconds: row.disappearing_ttl_seconds ?? null,
+    firstReadAt: row.first_read_at ? row.first_read_at.toISOString() : null,
+    readCompletedAt: row.read_completed_at
+      ? row.read_completed_at.toISOString()
+      : null,
     expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
     isEncrypted: Boolean(row.is_encrypted),
     encryptionVersion: row.encryption_version ?? null,
@@ -390,28 +549,77 @@ function mapMessageRow(row: MessageRow): MessageResponse {
   };
 }
 
+export interface MessagePageCursor {
+  createdAt: string;
+  id: string;
+}
+
+export function encodeMessageCursor(cursor: MessagePageCursor): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+
+export function decodeMessageCursor(raw: string): MessagePageCursor {
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(raw, "base64url").toString("utf8")
+    ) as { createdAt?: unknown; id?: unknown };
+    if (
+      typeof parsed.createdAt !== "string" ||
+      typeof parsed.id !== "string" ||
+      Number.isNaN(Date.parse(parsed.createdAt))
+    ) {
+      throw new Error("malformed cursor");
+    }
+    return { createdAt: parsed.createdAt, id: parsed.id };
+  } catch {
+    throw new AppError("Invalid pagination cursor", 400, "INVALID_CURSOR");
+  }
+}
+
+/**
+ * Latest-first history. Two modes:
+ * - Page mode (default, backward compatible): page/limit with a
+ *   COUNT(*) total, exactly as before.
+ * - Cursor mode (`before` cursor from a previous response's
+ *   nextCursor): keyset pagination on (created_at, id) via the
+ *   idx_messages_conversation_created_id index — no COUNT query and
+ *   no OFFSET scan, so older pages stay O(limit) at any depth.
+ * Items are always presented oldest→newest within the page.
+ */
 export async function getConversationMessages(
   conversationId: string,
   currentUserId: string,
   page: number,
-  limit: number
+  limit: number,
+  beforeCursor?: string | null
 ): Promise<PaginatedMessages> {
   await assertConversationParticipant(conversationId, currentUserId);
 
-  const countResult = await query<{ total: string }>(
-    `SELECT COUNT(*) AS total
-     FROM messages m
-     JOIN conversation_participants cp_self
-       ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
-     WHERE m.conversation_id = $1
-       AND cp_self.is_hidden = FALSE
-       AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
-       AND (m.expires_at IS NULL OR m.expires_at > NOW())`,
-    [conversationId, currentUserId]
-  );
+  const cursor = beforeCursor ? decodeMessageCursor(beforeCursor) : null;
 
-  const total = Number(countResult.rows[0]?.total || 0);
-  const offset = (page - 1) * limit;
+  let total: number | null = null;
+  if (!cursor) {
+    const countResult = await query<{ total: string }>(
+      `SELECT COUNT(*) AS total
+       FROM messages m
+       JOIN conversation_participants cp_self
+         ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
+       WHERE m.conversation_id = $1
+         AND cp_self.is_hidden = FALSE
+         AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
+         AND (m.expires_at IS NULL OR m.expires_at > NOW())`,
+      [conversationId, currentUserId]
+    );
+    total = Number(countResult.rows[0]?.total || 0);
+  }
+
+  const offset = cursor ? 0 : (page - 1) * limit;
+  const fetchLimit = cursor ? limit + 1 : limit;
+  const params: unknown[] = [conversationId, currentUserId, fetchLimit, offset];
+  const cursorClause = cursor
+    ? "AND (m.created_at, m.id) < ($5::timestamptz, $6::uuid)"
+    : "";
+  if (cursor) params.push(cursor.createdAt, cursor.id);
 
   const result = await query<MessageRow>(
     `SELECT *
@@ -426,16 +634,20 @@ export async function getConversationMessages(
          m.is_pinned,
          m.pinned_by,
          m.pinned_at,
-         m.forwarded_from_id,
-         m.expires_at,
-         m.is_encrypted,
+          m.forwarded_from_id,
+          m.expires_at,
+          m.client_message_id,
+          m.disappearing_ttl_seconds,
+          m.first_read_at,
+          m.read_completed_at,
+          m.is_encrypted,
          m.encryption_version,
          m.sender_device_id,
          CASE
            WHEN m.is_encrypted AND m.encrypted_envelopes IS NOT NULL THEN (
              SELECT COALESCE(jsonb_agg(env), '[]'::jsonb)
              FROM jsonb_array_elements(m.encrypted_envelopes) AS env
-             WHERE env->>'recipientUserId' = $2::text
+        WHERE env->>'recipientUserId' = ($2::uuid)::text
            )
            ELSE NULL
          END AS encrypted_envelopes,
@@ -499,24 +711,44 @@ export async function getConversationMessages(
        LEFT JOIN message_attachments ma ON ma.message_id = m.id
        JOIN conversation_participants cp_self
          ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
-       WHERE m.conversation_id = $1
-         AND cp_self.is_hidden = FALSE
-         AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
-         AND (m.expires_at IS NULL OR m.expires_at > NOW())
-       ORDER BY m.created_at DESC
-       LIMIT $3 OFFSET $4
-     ) sub
-     ORDER BY sub.created_at ASC`,
-    [conversationId, currentUserId, limit, offset]
+        WHERE m.conversation_id = $1
+          AND cp_self.is_hidden = FALSE
+          AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
+          AND (m.expires_at IS NULL OR m.expires_at > NOW())
+          ${cursorClause}
+        ORDER BY m.created_at DESC, m.id DESC
+        LIMIT $3 OFFSET $4
+      ) sub
+      ORDER BY sub.created_at ASC, sub.id ASC`,
+    params
   );
 
+  // Rows come back oldest→newest within the page (outer ORDER BY ASC).
+  // In cursor mode we fetched limit+1: the extra oldest row proves
+  // hasMore and is dropped from the presented page.
+  const hasMore = cursor
+    ? result.rows.length > limit
+    : total !== null && page * limit < total;
+  const pageRows =
+    cursor && result.rows.length > limit
+      ? result.rows.slice(1)
+      : result.rows;
+  const items = pageRows.map(mapMessageRow);
+  const nextCursor =
+    hasMore && items.length > 0
+      ? encodeMessageCursor({ createdAt: items[0].createdAt, id: items[0].id })
+      : null;
+
   return {
-    items: result.rows.map(mapMessageRow),
+    items,
     pagination: {
       page,
       limit,
       total,
-      totalPages: Math.max(1, Math.ceil(total / limit)),
+      totalPages:
+        total === null ? null : Math.max(1, Math.ceil(total / limit)),
+      hasMore,
+      nextCursor,
     },
   };
 }
@@ -533,6 +765,7 @@ export async function sendMessage(
     senderDeviceId?: number;
     encryptedEnvelopes?: EncryptedEnvelope[];
     attachmentToken?: string;
+    clientMessageId?: string;
   }
 ): Promise<MessageResponse> {
   await assertConversationParticipant(conversationId, senderId);
@@ -548,8 +781,28 @@ export async function sendMessage(
       : "[Encrypted message]"
     : input.content.trim();
 
-  const { message, unhiddenRecipientIds, recipientIds } = await withTransaction(async (client) => {
-    await assertMessageRequestAllowed(client, {
+  const { message, unhiddenRecipientIds, recipientIds, deduped } =
+    await withTransaction(async (client) => {
+      // Idempotent retry: a previously persisted message with this
+      // client id is returned as-is (no quota change, no duplicate).
+      if (input.clientMessageId) {
+        const existing = await findMessageByClientId(
+          client,
+          conversationId,
+          senderId,
+          input.clientMessageId
+        );
+        if (existing) {
+          return {
+            message: mapMessageRow(existing),
+            unhiddenRecipientIds: [] as string[],
+            recipientIds: [] as string[],
+            deduped: true,
+          };
+        }
+      }
+
+      await assertMessageRequestAllowed(client, {
       conversationId,
       userId: senderId,
       additionalMessages: 1,
@@ -570,15 +823,20 @@ export async function sendMessage(
       }
     }
 
-    const expiresAt = await computeMessageExpiresAt(client, conversationId);
+    const disappearingTtlSeconds = await getDisappearingTtlSeconds(
+      client,
+      conversationId
+    );
 
     const inserted = await client.query<MessageRow>(
       `INSERT INTO messages (
          conversation_id, sender_id, reply_to_id, content, message_type, expires_at,
-         is_encrypted, encryption_version, sender_device_id, encrypted_envelopes
+         is_encrypted, encryption_version, sender_device_id, encrypted_envelopes,
+         client_message_id, disappearing_ttl_seconds
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+       VALUES ($1, $2, $3, $4, $5, NULL, $6, $7, $8, $9::jsonb, $10, $11)
        RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at,
+                 client_message_id, disappearing_ttl_seconds, first_read_at, read_completed_at,
                  is_encrypted, encryption_version, sender_device_id, encrypted_envelopes,
                  created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
       [
@@ -587,13 +845,14 @@ export async function sendMessage(
         input.replyToId || null,
         trimmedContent,
         input.messageType || "text",
-        expiresAt,
         isEncrypted,
         isEncrypted ? (input.encryptionVersion ?? 1) : null,
         isEncrypted ? (input.senderDeviceId ?? null) : null,
         isEncrypted && input.encryptedEnvelopes
           ? JSON.stringify(input.encryptedEnvelopes)
           : null,
+        input.clientMessageId ?? null,
+        disappearingTtlSeconds,
       ]
     );
 
@@ -652,24 +911,11 @@ export async function sendMessage(
       [conversationId, senderId]
     );
 
-    let overallStatus: MessageStatusType = "sent";
-
-    for (const participant of participants.rows) {
-      const recipientStatus: MessageStatusType = isUserOnline(participant.user_id)
-        ? "delivered"
-        : "sent";
-
-      if (recipientStatus === "delivered") {
-        overallStatus = "delivered";
-      }
-
-      await client.query(
-        `INSERT INTO message_statuses (message_id, user_id, status)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (message_id, user_id) DO NOTHING`,
-        [createdMessage.id, participant.user_id, recipientStatus]
-      );
-    }
+    const overallStatus = await insertRecipientStatuses(
+      client,
+      createdMessage.id,
+      participants.rows.map((r) => r.user_id)
+    );
 
     await client.query(
       "UPDATE conversations SET updated_at = NOW() WHERE id = $1",
@@ -681,8 +927,14 @@ export async function sendMessage(
       message: mapMessageRow(createdMessage),
       unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
       recipientIds: participants.rows.map((r) => r.user_id),
+      deduped: false,
     };
   });
+
+  if (deduped) {
+    // Retry of an already-delivered message: reconcile silently.
+    return message;
+  }
 
   const io = getSocketIO();
   if (io) {
@@ -868,7 +1120,12 @@ export async function deleteMessage(
 export async function markMessageAsRead(
   messageId: string,
   userId: string
-): Promise<{ messageId: string; conversationId: string; status: MessageStatusType }> {
+): Promise<{
+  messageId: string;
+  conversationId: string;
+  status: MessageStatusType;
+  expiresAt: string | null;
+}> {
   const existing = await query<{ id: string; conversation_id: string; sender_id: string }>(
     "SELECT id, conversation_id, sender_id FROM messages WHERE id = $1",
     [messageId]
@@ -880,6 +1137,8 @@ export async function markMessageAsRead(
   }
 
   await assertConversationParticipant(message.conversation_id, userId);
+
+  const expiryRef: { value: Date | null } = { value: null };
 
   if (message.sender_id !== userId) {
     const aggregatedStatus = await withTransaction(async (client) => {
@@ -896,6 +1155,9 @@ export async function markMessageAsRead(
          WHERE conversation_id = $1 AND user_id = $2`,
         [message.conversation_id, userId]
       );
+
+      // Read-triggered disappearing expiry (idempotent, race-safe).
+      expiryRef.value = await applyDisappearingOnRead(client, messageId, userId);
 
       const aggRes = await client.query<{ aggregated_status: MessageStatusType }>(
         `SELECT
@@ -919,6 +1181,7 @@ export async function markMessageAsRead(
         conversationId: message.conversation_id,
         userId,
         status: aggregatedStatus,
+        expiresAt: expiryRef.value ? expiryRef.value.toISOString() : null,
       });
     }
   }
@@ -927,16 +1190,21 @@ export async function markMessageAsRead(
     messageId,
     conversationId: message.conversation_id,
     status: "read",
+    expiresAt: expiryRef.value ? expiryRef.value.toISOString() : null,
   };
 }
 
 export async function markConversationAsRead(
   conversationId: string,
   userId: string
-): Promise<{ conversationId: string; updatedMessageIds: string[] }> {
+): Promise<{
+  conversationId: string;
+  updatedMessageIds: string[];
+  expirations: Array<{ messageId: string; expiresAt: string | null }>;
+}> {
   await assertConversationParticipant(conversationId, userId);
 
-  const updatedIds = await withTransaction(async (client) => {
+  const { updatedIds, expirations } = await withTransaction(async (client) => {
     const result = await client.query<{ message_id: string }>(
       `UPDATE message_statuses ms
        SET status = 'read', updated_at = NOW()
@@ -956,7 +1224,41 @@ export async function markConversationAsRead(
       [conversationId, userId]
     );
 
-    return result.rows.map((row) => row.message_id);
+    const ids = result.rows.map((row) => row.message_id);
+    const completedExpirations: Array<{ messageId: string; expiresAt: string | null }> = [];
+    if (ids.length > 0) {
+      await client.query(
+        `UPDATE messages
+         SET first_read_at = COALESCE(first_read_at, NOW())
+         WHERE id = ANY($1::uuid[]) AND sender_id <> $2
+           AND disappearing_ttl_seconds IS NOT NULL`,
+        [ids, userId]
+      );
+      const completed = await client.query<{ id: string; expires_at: Date | null }>(
+        `UPDATE messages m
+         SET read_completed_at = NOW(),
+             expires_at = NOW() + make_interval(secs => m.disappearing_ttl_seconds::double precision)
+         WHERE m.id = ANY($1::uuid[])
+           AND m.read_completed_at IS NULL
+           AND m.disappearing_ttl_seconds IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM message_statuses ms
+             WHERE ms.message_id = m.id
+               AND ms.user_id <> m.sender_id
+               AND ms.status <> 'read'
+           )
+         RETURNING m.id, m.expires_at`,
+        [ids]
+      );
+      for (const row of completed.rows) {
+        completedExpirations.push({
+          messageId: row.id,
+          expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
+        });
+      }
+    }
+
+    return { updatedIds: ids, expirations: completedExpirations };
   });
 
   if (updatedIds.length > 0) {
@@ -995,6 +1297,7 @@ export async function markConversationAsRead(
           userId,
           messageIds: fullyReadIds,
           status: "read",
+          expirations,
         });
       }
       for (const msgId of deliveredIds) {
@@ -1011,6 +1314,7 @@ export async function markConversationAsRead(
   return {
     conversationId,
     updatedMessageIds: updatedIds,
+    expirations,
   };
 }
 
@@ -1048,6 +1352,7 @@ export async function sendVoiceMessage(
     durationMs: number;
     waveform?: number[];
     replyToId?: string;
+    clientMessageId?: string;
   }
 ): Promise<MessageResponse> {
   await assertConversationParticipant(conversationId, senderId);
@@ -1068,13 +1373,31 @@ export async function sendVoiceMessage(
   const waveform = normalizeVoiceWaveform(input.waveform ?? []);
   const durationMs = Math.max(0, Math.min(600_000, Math.round(input.durationMs)));
 
-  const { message, unhiddenRecipientIds, recipientIds } = await withTransaction(async (client) => {
-    await assertMessageRequestAllowed(client, {
-      conversationId,
-      userId: senderId,
-      additionalMessages: 1,
-      charDelta: 0,
-    });
+  const { message, unhiddenRecipientIds, recipientIds, deduped } =
+    await withTransaction(async (client) => {
+      if (input.clientMessageId) {
+        const existing = await findMessageByClientId(
+          client,
+          conversationId,
+          senderId,
+          input.clientMessageId
+        );
+        if (existing) {
+          return {
+            message: mapMessageRow(existing),
+            unhiddenRecipientIds: [] as string[],
+            recipientIds: [] as string[],
+            deduped: true,
+          };
+        }
+      }
+
+      await assertMessageRequestAllowed(client, {
+        conversationId,
+        userId: senderId,
+        additionalMessages: 1,
+        charDelta: 0,
+      });
 
     if (input.replyToId) {
       const replyCheck = await client.query<{ id: string }>(
@@ -1090,13 +1413,23 @@ export async function sendVoiceMessage(
       }
     }
 
-    const expiresAt = await computeMessageExpiresAt(client, conversationId);
+    const disappearingTtlSeconds = await getDisappearingTtlSeconds(
+      client,
+      conversationId
+    );
 
     const inserted = await client.query<MessageRow>(
-      `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at)
-       VALUES ($1, $2, $3, $4, 'voice', $5)
-       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
-      [conversationId, senderId, input.replyToId || null, "Voice message", expiresAt]
+      `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at, disappearing_ttl_seconds, client_message_id)
+       VALUES ($1, $2, $3, $4, 'voice', NULL, $5, $6)
+       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at, disappearing_ttl_seconds, client_message_id, first_read_at, read_completed_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
+      [
+        conversationId,
+        senderId,
+        input.replyToId || null,
+        "Voice message",
+        disappearingTtlSeconds,
+        input.clientMessageId ?? null,
+      ]
     );
 
     const createdMessage = inserted.rows[0];
@@ -1145,23 +1478,11 @@ export async function sendVoiceMessage(
       [conversationId, senderId]
     );
 
-    let overallStatus: MessageStatusType = "sent";
-    for (const participant of participants.rows) {
-      const recipientStatus: MessageStatusType = isUserOnline(participant.user_id)
-        ? "delivered"
-        : "sent";
-
-      if (recipientStatus === "delivered") {
-        overallStatus = "delivered";
-      }
-
-      await client.query(
-        `INSERT INTO message_statuses (message_id, user_id, status)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (message_id, user_id) DO NOTHING`,
-        [createdMessage.id, participant.user_id, recipientStatus]
-      );
-    }
+    const overallStatus = await insertRecipientStatuses(
+      client,
+      createdMessage.id,
+      participants.rows.map((r) => r.user_id)
+    );
 
     await client.query(
       "UPDATE conversations SET updated_at = NOW() WHERE id = $1",
@@ -1173,8 +1494,13 @@ export async function sendVoiceMessage(
       message: mapMessageRow(createdMessage),
       unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
       recipientIds: participants.rows.map((r) => r.user_id),
+      deduped: false,
     };
   });
+
+  if (deduped) {
+    return message;
+  }
 
   const io = getSocketIO();
   if (io) {
@@ -1460,6 +1786,7 @@ export async function sendAttachmentMessage(
     fileName: string;
     mimeType: string;
     replyToId?: string;
+    clientMessageId?: string;
   }
 ): Promise<MessageResponse> {
   await assertConversationParticipant(conversationId, senderId);
@@ -1494,8 +1821,25 @@ export async function sendAttachmentMessage(
       })
     : null;
 
-  const { message, unhiddenRecipientIds, recipientIds } = await withTransaction(
-    async (client) => {
+  const { message, unhiddenRecipientIds, recipientIds, deduped } =
+    await withTransaction(async (client) => {
+      if (input.clientMessageId) {
+        const existing = await findMessageByClientId(
+          client,
+          conversationId,
+          senderId,
+          input.clientMessageId
+        );
+        if (existing) {
+          return {
+            message: mapMessageRow(existing),
+            unhiddenRecipientIds: [] as string[],
+            recipientIds: [] as string[],
+            deduped: true,
+          };
+        }
+      }
+
       await assertMessageRequestAllowed(client, {
         conversationId,
         userId: senderId,
@@ -1517,13 +1861,24 @@ export async function sendAttachmentMessage(
         }
       }
 
-      const expiresAt = await computeMessageExpiresAt(client, conversationId);
+      const disappearingTtlSeconds = await getDisappearingTtlSeconds(
+        client,
+        conversationId
+      );
 
       const inserted = await client.query<MessageRow>(
-        `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
-        [conversationId, senderId, input.replyToId || null, safeFileName, messageType, expiresAt]
+        `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at, disappearing_ttl_seconds, client_message_id)
+         VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)
+         RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at, disappearing_ttl_seconds, client_message_id, first_read_at, read_completed_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
+        [
+          conversationId,
+          senderId,
+          input.replyToId || null,
+          safeFileName,
+          messageType,
+          disappearingTtlSeconds,
+          input.clientMessageId ?? null,
+        ]
       );
 
       const createdMessage = inserted.rows[0];
@@ -1581,23 +1936,11 @@ export async function sendAttachmentMessage(
         [conversationId, senderId]
       );
 
-      let overallStatus: MessageStatusType = "sent";
-      for (const participant of participants.rows) {
-        const recipientStatus: MessageStatusType = isUserOnline(participant.user_id)
-          ? "delivered"
-          : "sent";
-
-        if (recipientStatus === "delivered") {
-          overallStatus = "delivered";
-        }
-
-        await client.query(
-          `INSERT INTO message_statuses (message_id, user_id, status)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (message_id, user_id) DO NOTHING`,
-          [createdMessage.id, participant.user_id, recipientStatus]
-        );
-      }
+      const overallStatus = await insertRecipientStatuses(
+        client,
+        createdMessage.id,
+        participants.rows.map((r) => r.user_id)
+      );
 
       await client.query(
         "UPDATE conversations SET updated_at = NOW() WHERE id = $1",
@@ -1609,9 +1952,14 @@ export async function sendAttachmentMessage(
         message: mapMessageRow(createdMessage),
         unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
         recipientIds: participants.rows.map((r) => r.user_id),
+        deduped: false,
       };
     }
   );
+
+  if (deduped) {
+    return message;
+  }
 
   const io = getSocketIO();
   if (io) {
@@ -2049,20 +2397,23 @@ export async function forwardMessage(
           charDelta: countChars(source.content),
         });
 
-        const expiresAt = await computeMessageExpiresAt(client, targetConvId);
+        const disappearingTtlSeconds = await getDisappearingTtlSeconds(
+          client,
+          targetConvId
+        );
         const inserted = await client.query<MessageRow>(
           `INSERT INTO messages (
-             conversation_id, sender_id, content, message_type, forwarded_from_id, expires_at
+             conversation_id, sender_id, content, message_type, forwarded_from_id, expires_at, disappearing_ttl_seconds
            )
-           VALUES ($1, $2, $3, $4, $5, $6)
-           RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, forwarded_from_id, expires_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
+           VALUES ($1, $2, $3, $4, $5, NULL, $6)
+           RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, forwarded_from_id, expires_at, disappearing_ttl_seconds, first_read_at, read_completed_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
           [
             targetConvId,
             senderId,
             source.content,
             source.message_type,
             source.id,
-            expiresAt,
+            disappearingTtlSeconds,
           ]
         );
         const created = inserted.rows[0];
@@ -2155,21 +2506,11 @@ export async function forwardMessage(
           [targetConvId, senderId]
         );
 
-        let overallStatus: MessageStatusType = "sent";
-        for (const participant of participants.rows) {
-          const recipientStatus: MessageStatusType = isUserOnline(participant.user_id)
-            ? "delivered"
-            : "sent";
-          if (recipientStatus === "delivered") {
-            overallStatus = "delivered";
-          }
-          await client.query(
-            `INSERT INTO message_statuses (message_id, user_id, status)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (message_id, user_id) DO NOTHING`,
-            [created.id, participant.user_id, recipientStatus]
-          );
-        }
+        const overallStatus = await insertRecipientStatuses(
+          client,
+          created.id,
+          participants.rows.map((r) => r.user_id)
+        );
 
         await client.query(
           `UPDATE conversations SET updated_at = NOW() WHERE id = $1`,
@@ -2196,4 +2537,92 @@ export async function forwardMessage(
   }
 
   return createdMessages;
+}
+
+/**
+ * Hard-deletes one batch of expired disappearing messages (oldest
+ * expiry first) and returns what was removed so the caller can notify
+ * participants. Idempotent and safe to run concurrently from multiple
+ * processes: candidates are locked FOR UPDATE SKIP LOCKED and the
+ * `expires_at <= NOW()` guard is re-checked in the DELETE, so a
+ * message can never be removed before its expiry timestamp.
+ * Child rows (statuses, reactions, starred, voice, attachments)
+ * cascade; Cloudinary objects are destroyed best-effort afterwards.
+ * No message content is included in the result or emitted anywhere.
+ */
+export async function deleteExpiredMessages(
+  limit = 200
+): Promise<
+  Array<{
+    messageId: string;
+    conversationId: string;
+    cloudinaryPublicId: string | null;
+    cloudinaryResourceType: string | null;
+  }>
+> {
+  const batch = Math.max(1, Math.min(1000, Math.floor(limit) || 200));
+  return withTransaction(async (client) => {
+    const res = await client.query<{
+      id: string;
+      conversation_id: string;
+      cloudinary_public_id: string | null;
+      cloudinary_resource_type: string | null;
+    }>(
+      `WITH expired AS (
+         SELECT m.id
+         FROM messages m
+         WHERE m.expires_at IS NOT NULL
+           AND m.expires_at <= NOW()
+           AND m.deleted_at IS NULL
+         ORDER BY m.expires_at
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED
+       ), assets AS (
+         SELECT ma.message_id, ma.cloudinary_public_id,
+                ma.cloudinary_resource_type
+         FROM message_attachments ma
+         JOIN expired e ON e.id = ma.message_id
+       ), deleted AS (
+         DELETE FROM messages m
+         USING expired e
+         WHERE m.id = e.id
+           AND m.expires_at IS NOT NULL
+           AND m.expires_at <= NOW()
+         RETURNING m.id, m.conversation_id
+       )
+       SELECT d.id, d.conversation_id,
+              a.cloudinary_public_id, a.cloudinary_resource_type
+       FROM deleted d
+       LEFT JOIN assets a ON a.message_id = d.id`,
+      [batch]
+    );
+
+    return res.rows.map((row) => ({
+      messageId: row.id,
+      conversationId: row.conversation_id,
+      cloudinaryPublicId: row.cloudinary_public_id,
+      cloudinaryResourceType: row.cloudinary_resource_type,
+    }));
+  });
+}
+
+/** Best-effort Cloudinary cleanup for hard-deleted expired messages. */
+export async function destroyExpiredMessageAssets(
+  expired: Array<{
+    cloudinaryPublicId: string | null;
+    cloudinaryResourceType: string | null;
+  }>
+): Promise<void> {
+  for (const item of expired) {
+    if (!item.cloudinaryPublicId) continue;
+    const resourceType =
+      item.cloudinaryResourceType === "video" ||
+      item.cloudinaryResourceType === "image" ||
+      item.cloudinaryResourceType === "raw"
+        ? item.cloudinaryResourceType
+        : "raw";
+    await deleteCloudinaryAsset(item.cloudinaryPublicId, resourceType).catch(
+      () => undefined
+    );
+  }
 }

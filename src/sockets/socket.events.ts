@@ -71,6 +71,7 @@ export const SOCKET_EVENTS = {
   MESSAGE_NEW: "message:new",
   MESSAGE_UPDATED: "message:updated",
   MESSAGE_DELETED: "message:deleted",
+  MESSAGE_EXPIRED: "message:expired",
   MESSAGE_READ: "message:read",
   MESSAGE_STATUS: "message:status",
   TYPING_START: "typing:start",
@@ -215,6 +216,11 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
         content?: string;
         messageType?: "text" | "image" | "file";
         replyToId?: string;
+        clientMessageId?: string;
+        isEncrypted?: boolean;
+        encryptionVersion?: number;
+        senderDeviceId?: number;
+        encryptedEnvelopes?: Parameters<typeof sendMessage>[2]["encryptedEnvelopes"];
       },
       ack
     ) => {
@@ -224,6 +230,11 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
           content: payload?.content,
           messageType: payload?.messageType,
           replyToId: payload?.replyToId,
+          clientMessageId: payload?.clientMessageId,
+          isEncrypted: payload?.isEncrypted,
+          encryptionVersion: payload?.encryptionVersion,
+          senderDeviceId: payload?.senderDeviceId,
+          encryptedEnvelopes: payload?.encryptedEnvelopes,
         });
 
         const message = await sendMessage(conversationId, user.id, validated);

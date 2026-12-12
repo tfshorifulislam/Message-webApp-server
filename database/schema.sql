@@ -488,3 +488,32 @@ CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_user_created
 
 CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_status_created
   ON withdrawal_requests (status, created_at DESC);
+
+-- Message performance + disappearing messages (see migration 026).
+-- Read-triggered expiry: disappearing_ttl_seconds snapshots the
+-- conversation setting at send time; expires_at is set only when all
+-- eligible recipients have read (read_completed_at + snapshot TTL).
+-- client_message_id + partial unique index make optimistic-send
+-- retries idempotent; (conversation_id, created_at DESC, id DESC)
+-- supports cursor pagination.
+
+ALTER TABLE messages
+  ADD COLUMN IF NOT EXISTS client_message_id UUID,
+  ADD COLUMN IF NOT EXISTS disappearing_ttl_seconds INTEGER
+    CHECK (
+      disappearing_ttl_seconds IS NULL
+      OR disappearing_ttl_seconds >= 30
+    ),
+  ADD COLUMN IF NOT EXISTS first_read_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS read_completed_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS idx_messages_conversation_created_id
+  ON messages (conversation_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_messages_expires_at
+  ON messages (expires_at)
+  WHERE expires_at IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_message_unique
+  ON messages (conversation_id, sender_id, client_message_id)
+  WHERE client_message_id IS NOT NULL;
