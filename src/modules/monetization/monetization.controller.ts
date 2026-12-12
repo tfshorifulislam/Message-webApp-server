@@ -1,0 +1,45 @@
+import { Request, Response } from "express";
+import { getAuthenticatedUser } from "../../types/auth";
+import { asyncHandler } from "../../utils/async-handler";
+import {
+  getMonetizationEligibility,
+  getMyMonetizationRequest,
+  reviewMonetizationRequest,
+  submitMonetizationRequest,
+} from "./monetization.service";
+
+export const getMonetizationEligibilityHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const result = await getMonetizationEligibility(authUser.id);
+    res.status(200).json({ success: true, data: result });
+  }
+);
+
+export const submitMonetizationRequestHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const result = await submitMonetizationRequest(authUser.id);
+    res.status(201).json({ success: true, data: result });
+  }
+);
+
+export const getMyMonetizationRequestHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const result = await getMyMonetizationRequest(authUser.id);
+    res.status(200).json({ success: true, data: result });
+  }
+);
+
+export const reviewMonetizationRequestHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const result = await reviewMonetizationRequest(
+      authUser.id,
+      String(req.params.requestId),
+      req.body.status
+    );
+    res.status(200).json({ success: true, data: result });
+  }
+);

@@ -381,10 +381,11 @@ export async function listPublicStatuses(options: {
   page: number;
   limit: number;
   userId?: string;
+  type?: "text" | "image" | "video";
   excludeUserId?: string;
   viewerUserId?: string;
 }): Promise<PaginatedStatuses> {
-  const { page, limit, userId, excludeUserId, viewerUserId } = options;
+  const { page, limit, userId, type, excludeUserId, viewerUserId } = options;
   const offset = (page - 1) * limit;
 
   const conditions = [
@@ -397,6 +398,10 @@ export async function listPublicStatuses(options: {
     conditions.push(`s.user_id = $${filterParams.push(userId)}`);
   } else if (excludeUserId) {
     conditions.push(`s.user_id != $${filterParams.push(excludeUserId)}`);
+  }
+
+  if (type) {
+    conditions.push(`s.type = $${filterParams.push(type)}`);
   }
 
   const whereClause = conditions.join(" AND ");

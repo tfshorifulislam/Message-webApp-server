@@ -1,10 +1,12 @@
 import { StatusItem } from "../statuses/statuses.types";
 
-export type FeedSource = "mutual" | "public" | "recommended";
+export type FeedSource = "mutual" | "public" | "recommended" | "sponsored";
 
 export interface FeedItem extends StatusItem {
   feedSource: FeedSource;
   recommendationReason?: string;
+  /** Set only for sponsored items: the delivering ad campaign. */
+  sponsoredCampaignId?: string;
 }
 
 export interface FeedPage {

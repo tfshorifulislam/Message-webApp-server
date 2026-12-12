@@ -38,6 +38,8 @@ export const listStatusesQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: z.coerce.number().int().min(1).max(100).optional().default(30),
   userId: z.string().uuid("Invalid user ID").optional(),
+  // Optional media-type filter (Reels requests video-only posts).
+  type: z.enum(["text", "image", "video"]).optional(),
   excludeMine: z
     .union([z.boolean(), z.enum(["true", "false"])])
     .optional()

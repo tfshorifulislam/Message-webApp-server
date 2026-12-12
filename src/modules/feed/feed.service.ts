@@ -3,6 +3,10 @@ import config from "../../config";
 import { query } from "../../config/database";
 import { AppError } from "../../utils/app-error";
 import {
+  fetchSponsoredCandidates,
+  SPONSORED_PER_PAGE,
+} from "../ads/ads.service";
+import {
   mapStatusRow,
   StatusRow,
 } from "../statuses/statuses.service";
@@ -246,7 +250,16 @@ const FEED_ELIGIBILITY = `
       )
   )`;
 
-async function fetchFeedCandidates(userId: string): Promise<FeedCandidateRow[]> {
+async function fetchFeedCandidates(
+  userId: string,
+  type?: "text" | "image" | "video"
+): Promise<FeedCandidateRow[]> {
+  const params: Array<string | number> = [
+    userId,
+    MUTUAL_CANDIDATE_LIMIT,
+    PUBLIC_CANDIDATE_LIMIT,
+  ];
+  const typeCondition = type ? `AND s.type = $${params.push(type)}` : "";
   const res = await query<FeedCandidateRow>(
     `
     WITH mutual_authors AS (
@@ -267,6 +280,14 @@ async function fetchFeedCandidates(userId: string): Promise<FeedCandidateRow[]> 
           AND NOT EXISTS (
             SELECT 1 FROM feed_hidden_posts fh WHERE fh.user_id = $1 AND fh.status_id = s.id
           )
+          AND NOT EXISTS (
+            SELECT 1 FROM ad_campaigns ac
+            WHERE ac.post_id = s.id AND ac.status = 'active'
+              AND ac.start_at <= NOW() AND ac.end_at > NOW()
+              AND (SELECT COUNT(*) FROM ad_impressions ai3
+                   WHERE ai3.campaign_id = ac.id) < ac.budget
+          )
+          ${typeCondition}
         ORDER BY s.created_at DESC
         LIMIT $2
       )
@@ -282,11 +303,19 @@ async function fetchFeedCandidates(userId: string): Promise<FeedCandidateRow[]> 
           AND NOT EXISTS (
             SELECT 1 FROM feed_hidden_posts fh WHERE fh.user_id = $1 AND fh.status_id = s.id
           )
+          AND NOT EXISTS (
+            SELECT 1 FROM ad_campaigns ac
+            WHERE ac.post_id = s.id AND ac.status = 'active'
+              AND ac.start_at <= NOW() AND ac.end_at > NOW()
+              AND (SELECT COUNT(*) FROM ad_impressions ai3
+                   WHERE ai3.campaign_id = ac.id) < ac.budget
+          )
+          ${typeCondition}
         ORDER BY s.created_at DESC
         LIMIT $3
       )
     ) AS candidates`,
-    [userId, MUTUAL_CANDIDATE_LIMIT, PUBLIC_CANDIDATE_LIMIT]
+    params
   );
   return res.rows;
 }
@@ -371,9 +400,86 @@ async function fetchViewerHistory(userId: string): Promise<{
 /* Feed                                                                */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Inserts eligible sponsored posts into one organic page at random
+ * positions (never first, never replacing organic items). Candidates
+ * come from the ads delivery service (approved campaigns, budget and
+ * per-viewer frequency caps, block/hide exclusions); relevance here
+ * reuses the same preference/history signals as organic ranking.
+ * Sponsored items are excluded from cursor math entirely.
+ */
+async function insertSponsoredItems(args: {
+  userId: string;
+  type?: "text" | "image" | "video";
+  preferences: FeedPreferences;
+  history: Awaited<ReturnType<typeof fetchViewerHistory>>;
+  organicCandidateIds: string[];
+  organicItems: FeedItem[];
+}): Promise<FeedItem[]> {
+  const candidates = await fetchSponsoredCandidates(args.userId, {
+    type: args.type,
+    excludeStatusIds: args.organicCandidateIds,
+    limit: 20,
+  });
+  if (candidates.length === 0) return args.organicItems;
+
+  const scored: Array<{ relevance: number; createdAtMs: number; item: FeedItem }> = [];
+  for (const candidate of candidates) {
+    const row = candidate.row;
+    const topics = extractStatusTopics({
+      type: row.type,
+      textContent: row.text_content,
+      musicGenre: row.mt_genre ?? null,
+      musicMood: row.mt_mood ?? null,
+      musicLanguage: row.mt_language ?? null,
+    });
+    const isExcluded = args.preferences.excludedTopics.some((topic) =>
+      topicMatchesInterest(topics, topic)
+    );
+    if (isExcluded) continue;
+
+    const explicitMatch =
+      findTopicMatches(topics, args.preferences.interests).length > 0;
+    const learnedMatch = topicsIntersectTerms(
+      topics,
+      args.history.learnedTerms,
+      args.history.learnedMultiWordTerms
+    );
+    const authorAffinity = args.history.authorAffinity.get(row.user_id) ?? 0;
+    const relevance =
+      (explicitMatch ? 2 : 0) + (learnedMatch ? 1 : 0) + authorAffinity * 0.25;
+
+    scored.push({
+      relevance,
+      createdAtMs: new Date(row.created_at).getTime(),
+      item: {
+        ...mapStatusRow(row),
+        feedSource: "sponsored",
+        sponsoredCampaignId: candidate.campaignId,
+      },
+    });
+  }
+
+  scored.sort(
+    (a, b) => b.relevance - a.relevance || b.createdAtMs - a.createdAtMs
+  );
+
+  const items = [...args.organicItems];
+  for (const picked of scored.slice(0, SPONSORED_PER_PAGE)) {
+    // Random varying position, never displacing the first organic post.
+    const position = 1 + Math.floor(Math.random() * items.length);
+    items.splice(position, 0, picked.item);
+  }
+  return items;
+}
+
 export async function getPersonalizedFeed(
   userId: string,
-  options: { cursor?: string; limit: number }
+  options: {
+    cursor?: string;
+    limit: number;
+    type?: "text" | "image" | "video";
+  }
 ): Promise<FeedPage> {
   const { limit } = options;
   const cursorPosition = options.cursor
@@ -382,7 +488,7 @@ export async function getPersonalizedFeed(
 
   const [preferences, candidates, history] = await Promise.all([
     getFeedPreferences(userId),
-    fetchFeedCandidates(userId),
+    fetchFeedCandidates(userId, options.type),
     fetchViewerHistory(userId),
   ]);
   const previouslySeenIds = await fetchPreviouslySeenStatusIds(
@@ -452,8 +558,21 @@ export async function getPersonalizedFeed(
   const page = visible.slice(0, limit);
   const hasMore = visible.length > limit;
 
+  const organicItems = page.map((entry) => entry.item);
+  const items =
+    organicItems.length > 0
+      ? await insertSponsoredItems({
+          userId,
+          type: options.type,
+          preferences,
+          history,
+          organicCandidateIds: ranked.map((entry) => entry.id),
+          organicItems,
+        })
+      : organicItems;
+
   return {
-    items: page.map((entry) => entry.item),
+    items,
     nextCursor: hasMore ? encodeFeedCursor(page[page.length - 1]) : null,
     hasMore,
   };

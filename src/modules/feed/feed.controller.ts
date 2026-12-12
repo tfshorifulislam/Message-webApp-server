@@ -12,12 +12,20 @@ import {
 export const getFeedHandler = asyncHandler(
   async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);
+    const requestedType =
+      typeof req.query.type === "string" ? req.query.type : undefined;
     const result = await getPersonalizedFeed(authUser.id, {
       cursor:
         typeof req.query.cursor === "string" && req.query.cursor.length > 0
           ? req.query.cursor
           : undefined,
       limit: Number(req.query.limit ?? 20),
+      type:
+        requestedType === "text" ||
+        requestedType === "image" ||
+        requestedType === "video"
+          ? requestedType
+          : undefined,
     });
     res.status(200).json({ success: true, data: result });
   }

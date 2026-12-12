@@ -28,6 +28,10 @@ export const REQUIRED_TABLES = [
   "feed_preferences",
   "feed_impressions",
   "feed_hidden_posts",
+  "ad_campaigns",
+  "ad_impressions",
+  "ad_clicks",
+  "monetization_requests",
   "schema_migrations",
 ] as const;
 
@@ -60,12 +64,20 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         bio VARCHAR(300) NOT NULL DEFAULT '',
         is_active BOOLEAN NOT NULL DEFAULT TRUE,
         privacy_settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+        role VARCHAR(20) NOT NULL DEFAULT 'member'
+          CHECK (role IN ('admin', 'member')),
+        is_verified BOOLEAN NOT NULL DEFAULT FALSE,
         last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE users
         ADD COLUMN IF NOT EXISTS privacy_settings JSONB NOT NULL DEFAULT '{}'::jsonb;
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS role VARCHAR(20) NOT NULL DEFAULT 'member'
+          CHECK (role IN ('admin', 'member'));
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS is_verified BOOLEAN NOT NULL DEFAULT FALSE;
       CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
       CREATE INDEX IF NOT EXISTS idx_users_name_lower ON users (LOWER(name));
     `,
@@ -629,6 +641,93 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       );
       CREATE INDEX IF NOT EXISTS idx_feed_hidden_posts_user_hidden_at
         ON feed_hidden_posts (user_id, hidden_at DESC);
+    `,
+  },
+  {
+    table: "ad_campaigns",
+    sql: `
+      CREATE TABLE IF NOT EXISTS ad_campaigns (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        advertiser_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        post_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+        budget INTEGER NOT NULL CHECK (budget > 0),
+        start_at TIMESTAMPTZ NOT NULL,
+        end_at TIMESTAMPTZ NOT NULL,
+        status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (
+          status IN ('pending', 'active', 'paused', 'completed', 'rejected', 'cancelled')
+        ),
+        reviewed_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        reviewed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT ad_campaigns_window_check CHECK (end_at > start_at)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_ad_campaigns_post_live_unique
+        ON ad_campaigns (post_id)
+        WHERE status IN ('pending', 'active', 'paused');
+      CREATE INDEX IF NOT EXISTS idx_ad_campaigns_advertiser_created
+        ON ad_campaigns (advertiser_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ad_campaigns_delivery
+        ON ad_campaigns (status, start_at, end_at);
+    `,
+  },
+  {
+    table: "ad_impressions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS ad_impressions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        campaign_id UUID NOT NULL REFERENCES ad_campaigns(id) ON DELETE CASCADE,
+        post_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        impressed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_ad_impressions_campaign
+        ON ad_impressions (campaign_id, impressed_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ad_impressions_user_campaign_time
+        ON ad_impressions (user_id, campaign_id, impressed_at DESC);
+    `,
+  },
+  {
+    table: "ad_clicks",
+    sql: `
+      CREATE TABLE IF NOT EXISTS ad_clicks (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        campaign_id UUID NOT NULL REFERENCES ad_campaigns(id) ON DELETE CASCADE,
+        post_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        clicked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_ad_clicks_user_campaign_day_unique
+        ON ad_clicks (user_id, campaign_id, ((clicked_at AT TIME ZONE 'UTC')::date));
+      CREATE INDEX IF NOT EXISTS idx_ad_clicks_campaign
+        ON ad_clicks (campaign_id, clicked_at DESC);
+    `,
+  },
+  {
+    table: "monetization_requests",
+    sql: `
+      CREATE TABLE IF NOT EXISTS monetization_requests (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (
+          status IN ('pending', 'approved', 'rejected')
+        ),
+        criteria_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+        reviewed_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        reviewed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_monetization_requests_user_pending_unique
+        ON monetization_requests (user_id)
+        WHERE status = 'pending';
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_monetization_requests_user_approved_unique
+        ON monetization_requests (user_id)
+        WHERE status = 'approved';
+      CREATE INDEX IF NOT EXISTS idx_monetization_requests_user_created
+        ON monetization_requests (user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_monetization_requests_status_created
+        ON monetization_requests (status, created_at DESC);
     `,
   },
   {

@@ -75,11 +75,18 @@ export const listPublicStatusesHandler = asyncHandler(
         ? req.query.userId
         : undefined;
     const excludeMine = String(req.query.excludeMine) === "true";
+    const type =
+      req.query.type === "text" ||
+      req.query.type === "image" ||
+      req.query.type === "video"
+        ? req.query.type
+        : undefined;
 
     const result = await listPublicStatuses({
       page,
       limit,
       userId,
+      type,
       excludeUserId: !userId && excludeMine ? authUser.id : undefined,
       viewerUserId: authUser.id,
     });

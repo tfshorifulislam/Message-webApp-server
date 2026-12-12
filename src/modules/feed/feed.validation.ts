@@ -7,6 +7,7 @@ export const MAX_IMPRESSION_BATCH = 100;
 export const feedQuerySchema = z.object({
   cursor: z.string().trim().min(1).max(1024).optional(),
   limit: z.coerce.number().int().min(1).max(MAX_FEED_LIMIT).optional().default(20),
+  type: z.enum(["text", "image", "video"]).optional(),
 });
 
 export const recordImpressionsSchema = z.object({
