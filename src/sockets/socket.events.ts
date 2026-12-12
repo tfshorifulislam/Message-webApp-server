@@ -224,6 +224,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
       },
       ack
     ) => {
+      const timingStartedAt = Date.now();
       try {
         const conversationId = uuidSchema.parse(payload?.conversationId);
         const validated = sendMessageSchema.parse({
@@ -238,6 +239,13 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
         });
 
         const message = await sendMessage(conversationId, user.id, validated);
+        if (process.env.MESSAGE_TIMING_LOGS === "1") {
+          console.log("[msg-timing] socket_send_ack_ready", {
+            elapsedMs: Date.now() - timingStartedAt,
+            conversationId,
+            messageId: message.id,
+          });
+        }
         replyAck(ack, { ok: true, data: message });
       } catch (error) {
         replyAck(ack, {

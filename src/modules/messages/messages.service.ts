@@ -42,6 +42,27 @@ export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 /** Direct-to-Cloudinary raw uploads (E2EE ciphertext) — Cloudinary Free raw cap. */
 export { MAX_DIRECT_ATTACHMENT_BYTES };
 
+/**
+ * Opt-in latency diagnostics for the send pipeline (set
+ * MESSAGE_TIMING_LOGS=1). Logs per-stage elapsed ms from send start;
+ * produces no output and does not affect behavior when disabled.
+ */
+function messageTimingEnabled(): boolean {
+  return process.env.MESSAGE_TIMING_LOGS === "1";
+}
+
+function logMessageTiming(
+  stage: string,
+  startedAtMs: number,
+  extra: Record<string, unknown> = {}
+): void {
+  if (!messageTimingEnabled()) return;
+  console.log(`[msg-timing] ${stage}`, {
+    elapsedMs: Date.now() - startedAtMs,
+    ...extra,
+  });
+}
+
 function sanitizeAttachmentFileName(fileName: string): string {
   return (
     fileName.replace(/[\r\n"\\/]+/g, "_").trim().slice(0, 200) || "attachment"
@@ -768,7 +789,12 @@ export async function sendMessage(
     clientMessageId?: string;
   }
 ): Promise<MessageResponse> {
+  const timingStartedAt = Date.now();
   await assertConversationParticipant(conversationId, senderId);
+  logMessageTiming("authz_done", timingStartedAt, {
+    conversationId,
+    clientMessageId: input.clientMessageId ?? null,
+  });
 
   const verifiedAttachment = input.attachmentToken
     ? verifyAttachmentUploadToken(input.attachmentToken, conversationId, senderId)
@@ -931,6 +957,13 @@ export async function sendMessage(
     };
   });
 
+  logMessageTiming("persisted", timingStartedAt, {
+    conversationId,
+    messageId: message.id,
+    clientMessageId: input.clientMessageId ?? null,
+    deduped,
+  });
+
   if (deduped) {
     // Retry of an already-delivered message: reconcile silently.
     return message;
@@ -943,6 +976,10 @@ export async function sendMessage(
     }
     io.to(`conversation:${conversationId}`).emit("message:new", message);
   }
+  logMessageTiming("socket_emitted", timingStartedAt, {
+    conversationId,
+    messageId: message.id,
+  });
 
   void sendMessagePushNotification({
     conversationId,
@@ -951,7 +988,13 @@ export async function sendMessage(
     messageType: message.messageType,
     content: message.content,
     isEncrypted: message.isEncrypted,
-  });
+  })
+    .then(() => {
+      logMessageTiming("push_done", timingStartedAt, { messageId: message.id });
+    })
+    .catch(() => {
+      logMessageTiming("push_failed", timingStartedAt, { messageId: message.id });
+    });
 
   return message;
 }
