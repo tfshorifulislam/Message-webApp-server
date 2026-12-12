@@ -444,7 +444,7 @@ CREATE TABLE IF NOT EXISTS wallet_transactions (
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   kind VARCHAR(10) NOT NULL CHECK (kind IN ('credit', 'debit')),
   category VARCHAR(30) NOT NULL CHECK (
-    category IN ('withdrawal', 'refund', 'admin_credit')
+    category IN ('withdrawal', 'refund', 'admin_credit', 'ad_campaign')
   ),
   title VARCHAR(120) NOT NULL,
   amount_poisha BIGINT NOT NULL CHECK (amount_poisha > 0),

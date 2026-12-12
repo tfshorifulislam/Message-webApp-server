@@ -13,7 +13,11 @@ export interface AdCampaign {
   id: string;
   advertiserId: string;
   postId: string;
-  /** Maximum sponsored impressions this campaign may be served. */
+  /**
+   * Budget in BDT units (minimum ৳100), charged to the advertiser's
+   * wallet at creation. Also the maximum sponsored impressions this
+   * campaign may be served (1 unit = ৳1 = 100 poisha).
+   */
   budget: number;
   startAt: string;
   endAt: string;

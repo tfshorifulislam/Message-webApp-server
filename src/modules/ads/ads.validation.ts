@@ -1,17 +1,21 @@
 import { z } from "zod";
-import { MAX_AD_BUDGET, MIN_AD_BUDGET } from "./ads.service";
+import { MAX_AD_BUDGET } from "./ads.service";
 
 export const adCampaignIdParamSchema = z.object({
   campaignId: z.string().uuid("Invalid campaign ID"),
 });
 
+// Budget is in BDT units. The ৳100 minimum is enforced by the ads
+// service (inside the wallet-charging transaction) so it can return
+// its exact API error message; validation here bounds type/range only.
+const budgetSchema = z
+  .number()
+  .int("Budget must be a whole number")
+  .max(MAX_AD_BUDGET, `Budget must be at most ৳${MAX_AD_BUDGET}`);
+
 export const createAdCampaignSchema = z.object({
   postId: z.string().uuid("Invalid post ID"),
-  budget: z
-    .number()
-    .int("Budget must be a whole number of impressions")
-    .min(MIN_AD_BUDGET, `Budget must be at least ${MIN_AD_BUDGET} impressions`)
-    .max(MAX_AD_BUDGET, `Budget must be at most ${MAX_AD_BUDGET} impressions`),
+  budget: budgetSchema,
   startAt: z.string().datetime("Invalid start date"),
   endAt: z.string().datetime("Invalid end date"),
 });
@@ -19,12 +23,7 @@ export const createAdCampaignSchema = z.object({
 export const updateAdCampaignSchema = z
   .object({
     status: z.enum(["active", "paused", "rejected"]).optional(),
-    budget: z
-      .number()
-      .int("Budget must be a whole number of impressions")
-      .min(MIN_AD_BUDGET, `Budget must be at least ${MIN_AD_BUDGET} impressions`)
-      .max(MAX_AD_BUDGET, `Budget must be at most ${MAX_AD_BUDGET} impressions`)
-      .optional(),
+    budget: budgetSchema.optional(),
     endAt: z.string().datetime("Invalid end date").optional(),
   })
   .refine((value) => Object.keys(value).length > 0, {

@@ -1,7 +1,11 @@
 export type WithdrawalMethod = "bkash" | "nagad" | "bank";
 export type WithdrawalStatus = "pending" | "approved" | "rejected";
 export type WalletTransactionKind = "credit" | "debit";
-export type WalletTransactionCategory = "withdrawal" | "refund" | "admin_credit";
+export type WalletTransactionCategory =
+  | "withdrawal"
+  | "refund"
+  | "admin_credit"
+  | "ad_campaign";
 export type WalletTransactionStatus =
   | "pending"
   | "completed"

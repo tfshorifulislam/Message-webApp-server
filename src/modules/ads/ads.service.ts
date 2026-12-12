@@ -1,10 +1,15 @@
 import type { PoolClient } from "pg";
-import { pool, query } from "../../config/database";
+import { pool, query, withTransaction } from "../../config/database";
 import { AppError } from "../../utils/app-error";
 import {
   mapStatusRow,
   type StatusRow,
 } from "../statuses/statuses.service";
+import {
+  creditWalletRefund,
+  debitWalletBalance,
+  settlePendingDebitsByReference,
+} from "../wallet/wallet.service";
 import type {
   AdCampaign,
   AdCampaignStatus,
@@ -19,19 +24,81 @@ import type {
 /**
  * Sponsored-post campaigns.
  *
- * There is no payment provider integration yet, so campaigns are
- * created in `pending` review state and are never delivered until an
- * admin approves them (status `active`). `budget` is an impression
- * budget: the maximum number of sponsored impressions the campaign may
- * be served. Delivery eligibility (schedule, budget, per-viewer
- * frequency caps, blocks/hides) is enforced here and reused by the
- * personalized feed — sponsored items are inserted into the organic
- * ranking, never replacing it, and are tracked in ad_impressions /
- * ad_clicks separately from organic feed metrics.
+ * Campaigns are created in `pending` review state and are never
+ * delivered until an admin approves them (status `active`). `budget`
+ * is denominated in BDT units (minimum ৳100) and is charged to the
+ * advertiser's wallet at creation (1 budget unit = ৳1 = 100 poisha):
+ * the charge, a pending `ad_campaign` wallet debit referencing the
+ * campaign, and the campaign insert all commit atomically under the
+ * wallet row lock, so insufficient-balance or duplicate creations can
+ * never deduct money or leave a campaign behind. The debit settles to
+ * `completed` on admin approval and is refunded when a pending
+ * campaign is rejected or cancelled. `budget` also remains the
+ * maximum number of sponsored impressions the campaign may be served
+ * (existing delivery semantics). Delivery eligibility (schedule,
+ * budget, per-viewer frequency caps, blocks/hides) is enforced here
+ * and reused by the personalized feed — sponsored items are inserted
+ * into the organic ranking, never replacing it, and are tracked in
+ * ad_impressions / ad_clicks separately from organic feed metrics.
  */
 
 export const MIN_AD_BUDGET = 100;
+export const MIN_AD_BUDGET_MESSAGE = "Minimum ad budget is ৳100.";
 export const MAX_AD_BUDGET = 100000;
+/** 1 budget unit (BDT) expressed in integer poisha. */
+const BUDGET_POISHA_PER_UNIT = 100;
+
+function budgetToPoisha(budget: number): number {
+  return budget * BUDGET_POISHA_PER_UNIT;
+}
+
+/** Backend minimum-budget gate (also re-checked inside transactions). */
+function assertMinimumAdBudget(budget: number): void {
+  if (!Number.isSafeInteger(budget) || budget < MIN_AD_BUDGET) {
+    throw new AppError(MIN_AD_BUDGET_MESSAGE, 400, "MIN_AD_BUDGET");
+  }
+}
+
+/**
+ * Refunds the not-yet-settled portion of a campaign's wallet charges
+ * (ad debits minus refunds already issued, e.g. budget decreases) and
+ * marks its pending debits rejected. Legacy campaigns created before
+ * wallet charging have no debits and are unaffected.
+ */
+async function refundUnsettledAdCharges(
+  client: PoolClient,
+  advertiserId: string,
+  campaignId: string
+): Promise<void> {
+  const res = await client.query<{ debits: string | number; refunds: string | number }>(
+    `SELECT
+       COALESCE(SUM(amount_poisha) FILTER (
+         WHERE kind = 'debit' AND category = 'ad_campaign'), 0) AS debits,
+       COALESCE(SUM(amount_poisha) FILTER (
+         WHERE kind = 'credit' AND category = 'refund'), 0) AS refunds
+     FROM wallet_transactions
+     WHERE reference_id = $1::uuid AND user_id = $2`,
+    [campaignId, advertiserId]
+  );
+  const netChargePoisha = Math.max(
+    0,
+    Number(res.rows[0]?.debits ?? 0) - Number(res.rows[0]?.refunds ?? 0)
+  );
+  if (netChargePoisha > 0) {
+    await creditWalletRefund(client, {
+      userId: advertiserId,
+      amountPoisha: netChargePoisha,
+      title: "Ad campaign refund",
+      referenceId: campaignId,
+    });
+  }
+  await settlePendingDebitsByReference(
+    client,
+    campaignId,
+    "ad_campaign",
+    "rejected"
+  );
+}
 const MAX_CAMPAIGN_DAYS = 180;
 /** Sponsored items inserted per organic feed page (Status and Reels). */
 export const SPONSORED_PER_PAGE = 2;
@@ -139,47 +206,76 @@ export async function createAdCampaign(
     );
   }
 
-  const postRes = await query<{ deleted_at: Date | null; visibility: string }>(
-    `SELECT deleted_at, visibility FROM user_statuses
-     WHERE id = $1 AND user_id = $2`,
-    [input.postId, userId]
-  );
-  const post = postRes.rows[0];
-  if (!post) {
-    // Not found or not owned: do not leak other users' posts.
-    throw new AppError("Post not found", 404, "NOT_FOUND");
-  }
-  if (post.deleted_at !== null || post.visibility !== "public") {
-    throw new AppError(
-      "Only published public posts can be promoted",
-      422,
-      "POST_NOT_ELIGIBLE"
-    );
-  }
-
-  const liveRes = await query<{ id: string }>(
-    `SELECT id FROM ad_campaigns
-     WHERE post_id = $1 AND status IN ('pending', 'active', 'paused')`,
-    [input.postId]
-  );
-  if (liveRes.rowCount && liveRes.rowCount > 0) {
-    throw new AppError(
-      "This post already has a live campaign",
-      409,
-      "CAMPAIGN_EXISTS"
-    );
-  }
+  // Fail fast on an invalid minimum before opening the transaction;
+  // the authoritative check runs again inside it below.
+  assertMinimumAdBudget(input.budget);
 
   try {
-    const res = await query<AdCampaignRow>(
-      `INSERT INTO ad_campaigns (advertiser_id, post_id, budget, start_at, end_at)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, advertiser_id, post_id, budget, start_at, end_at,
-         status, reviewed_by, reviewed_at, created_at, updated_at,
-         0 AS impressions, 0 AS clicks`,
-      [userId, input.postId, input.budget, startAt, endAt]
-    );
-    return mapCampaignRow(res.rows[0]);
+    return await withTransaction(async (client) => {
+      const postRes = await client.query<{
+        deleted_at: Date | null;
+        visibility: string;
+      }>(
+        `SELECT deleted_at, visibility FROM user_statuses
+         WHERE id = $1 AND user_id = $2`,
+        [input.postId, userId]
+      );
+      const post = postRes.rows[0];
+      if (!post) {
+        // Not found or not owned: do not leak other users' posts.
+        throw new AppError("Post not found", 404, "NOT_FOUND");
+      }
+      if (post.deleted_at !== null || post.visibility !== "public") {
+        throw new AppError(
+          "Only published public posts can be promoted",
+          422,
+          "POST_NOT_ELIGIBLE"
+        );
+      }
+
+      const liveRes = await client.query<{ id: string }>(
+        `SELECT id FROM ad_campaigns
+         WHERE post_id = $1 AND status IN ('pending', 'active', 'paused')`,
+        [input.postId]
+      );
+      if (liveRes.rowCount && liveRes.rowCount > 0) {
+        throw new AppError(
+          "This post already has a live campaign",
+          409,
+          "CAMPAIGN_EXISTS"
+        );
+      }
+
+      // Minimum-budget gate inside the transaction.
+      assertMinimumAdBudget(input.budget);
+
+      const res = await client.query<AdCampaignRow>(
+        `INSERT INTO ad_campaigns (advertiser_id, post_id, budget, start_at, end_at)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, advertiser_id, post_id, budget, start_at, end_at,
+           status, reviewed_by, reviewed_at, created_at, updated_at,
+           0 AS impressions, 0 AS clicks`,
+        [userId, input.postId, input.budget, startAt, endAt]
+      );
+      const campaign = res.rows[0];
+
+      // Charge the wallet atomically in the same transaction: locks the
+      // wallet row FOR UPDATE, rejects insufficient balances, deducts
+      // the full budget and writes the pending debit ledger row
+      // referencing this campaign. Any failure rolls back the insert
+      // above, so rejected requests create no campaign and deduct
+      // nothing (retries/duplicates cannot double-charge).
+      await debitWalletBalance(client, {
+        userId,
+        amountPoisha: budgetToPoisha(input.budget),
+        category: "ad_campaign",
+        title: "Ad campaign",
+        referenceId: campaign.id,
+        status: "pending",
+      });
+
+      return mapCampaignRow(campaign);
+    });
   } catch (error) {
     if (
       typeof error === "object" &&
@@ -258,124 +354,171 @@ export async function updateAdCampaign(
   campaignId: string,
   input: UpdateAdCampaignInput
 ): Promise<AdCampaign> {
-  const row = await fetchCampaignRow(campaignId);
-  if (!row || (row.advertiser_id !== requesterId && !isAdmin)) {
-    throw new AppError("Campaign not found", 404, "NOT_FOUND");
-  }
-  const current = effectiveStatus(row);
+  return withTransaction(async (client) => {
+    const lockRes = await client.query<AdCampaignRow>(
+      `SELECT ${CAMPAIGN_COLUMNS} FROM ad_campaigns c
+       WHERE c.id = $1
+       FOR UPDATE OF c`,
+      [campaignId]
+    );
+    const row = lockRes.rows[0] ?? null;
+    if (!row || (row.advertiser_id !== requesterId && !isAdmin)) {
+      throw new AppError("Campaign not found", 404, "NOT_FOUND");
+    }
+    const current = effectiveStatus(row);
 
-  let nextStatus = row.status;
-  let reviewed = false;
-  if (input.status !== undefined) {
-    if (input.status === "rejected") {
-      if (!isAdmin) {
-        throw new AppError(
-          "Only admins can reject campaigns",
-          403,
-          "FORBIDDEN"
-        );
-      }
-      if (row.status !== "pending") {
-        throw new AppError(
-          "Only a pending campaign can be rejected",
-          409,
-          "CAMPAIGN_NOT_PENDING"
-        );
-      }
-      nextStatus = "rejected";
-      reviewed = true;
-    } else if (input.status === "active") {
-      if (row.status === "pending") {
-        // Approving a pending-review campaign is an admin action.
+    let nextStatus = row.status;
+    let reviewed = false;
+    let settleOnApprove = false;
+    let refundOnReject = false;
+    if (input.status !== undefined) {
+      if (input.status === "rejected") {
         if (!isAdmin) {
           throw new AppError(
-            "Campaigns require admin approval before activation",
+            "Only admins can reject campaigns",
             403,
             "FORBIDDEN"
           );
         }
-        nextStatus = "active";
+        if (row.status !== "pending") {
+          throw new AppError(
+            "Only a pending campaign can be rejected",
+            409,
+            "CAMPAIGN_NOT_PENDING"
+          );
+        }
+        nextStatus = "rejected";
         reviewed = true;
-      } else if (row.status === "paused") {
-        nextStatus = "active";
-      } else {
-        throw new AppError(
-          `A ${current} campaign cannot be activated`,
-          409,
-          "CAMPAIGN_NOT_RESUMABLE"
-        );
+        refundOnReject = true;
+      } else if (input.status === "active") {
+        if (row.status === "pending") {
+          // Approving a pending-review campaign is an admin action.
+          if (!isAdmin) {
+            throw new AppError(
+              "Campaigns require admin approval before activation",
+              403,
+              "FORBIDDEN"
+            );
+          }
+          nextStatus = "active";
+          reviewed = true;
+          settleOnApprove = true;
+        } else if (row.status === "paused") {
+          nextStatus = "active";
+        } else {
+          throw new AppError(
+            `A ${current} campaign cannot be activated`,
+            409,
+            "CAMPAIGN_NOT_RESUMABLE"
+          );
+        }
+      } else if (input.status === "paused") {
+        if (row.status !== "active") {
+          throw new AppError(
+            "Only an active campaign can be paused",
+            409,
+            "CAMPAIGN_NOT_PAUSABLE"
+          );
+        }
+        nextStatus = "paused";
       }
-    } else if (input.status === "paused") {
-      if (row.status !== "active") {
-        throw new AppError(
-          "Only an active campaign can be paused",
-          409,
-          "CAMPAIGN_NOT_PAUSABLE"
-        );
-      }
-      nextStatus = "paused";
     }
-  }
 
-  const editable = ["pending", "active", "paused"].includes(row.status);
-  if ((input.budget !== undefined || input.endAt !== undefined) && !editable) {
-    throw new AppError(
-      `A ${current} campaign can no longer be edited`,
-      409,
-      "CAMPAIGN_NOT_EDITABLE"
+    const editable = ["pending", "active", "paused"].includes(row.status);
+    if ((input.budget !== undefined || input.endAt !== undefined) && !editable) {
+      throw new AppError(
+        `A ${current} campaign can no longer be edited`,
+        409,
+        "CAMPAIGN_NOT_EDITABLE"
+      );
+    }
+
+    let nextBudget = row.budget;
+    if (input.budget !== undefined) {
+      assertMinimumAdBudget(input.budget);
+      if (input.budget < Number(row.impressions)) {
+        throw new AppError(
+          "Budget cannot be below impressions already served",
+          400,
+          "INVALID_CAMPAIGN"
+        );
+      }
+      nextBudget = input.budget;
+    }
+
+    let nextEndAt = row.end_at;
+    if (input.endAt !== undefined) {
+      nextEndAt = new Date(input.endAt);
+      if (Number.isNaN(nextEndAt.getTime()) || nextEndAt <= row.start_at) {
+        throw new AppError(
+          "Campaign end must be after its start",
+          400,
+          "INVALID_CAMPAIGN"
+        );
+      }
+      if (
+        nextEndAt.getTime() - row.start_at.getTime() >
+        MAX_CAMPAIGN_DAYS * 24 * 60 * 60 * 1000
+      ) {
+        throw new AppError(
+          `Campaign duration must not exceed ${MAX_CAMPAIGN_DAYS} days`,
+          400,
+          "INVALID_CAMPAIGN"
+        );
+      }
+    }
+
+    // Budget changes move money atomically with the campaign update:
+    // increases charge the delta (wallet-locked balance check applies),
+    // decreases refund the delta. Failures roll back the whole update.
+    const budgetDeltaPoisha =
+      budgetToPoisha(nextBudget) - budgetToPoisha(row.budget);
+    if (budgetDeltaPoisha > 0) {
+      await debitWalletBalance(client, {
+        userId: row.advertiser_id,
+        amountPoisha: budgetDeltaPoisha,
+        category: "ad_campaign",
+        title: "Ad campaign",
+        referenceId: campaignId,
+        status: row.status === "pending" ? "pending" : "completed",
+      });
+    } else if (budgetDeltaPoisha < 0) {
+      await creditWalletRefund(client, {
+        userId: row.advertiser_id,
+        amountPoisha: -budgetDeltaPoisha,
+        title: "Ad campaign budget refund",
+        referenceId: campaignId,
+      });
+    }
+
+    if (refundOnReject) {
+      await refundUnsettledAdCharges(client, row.advertiser_id, campaignId);
+    } else if (settleOnApprove) {
+      await settlePendingDebitsByReference(
+        client,
+        campaignId,
+        "ad_campaign",
+        "completed"
+      );
+    }
+
+    const res = await client.query<AdCampaignRow>(
+      `UPDATE ad_campaigns
+       SET status = $3, budget = $4, end_at = $5,
+           reviewed_by = CASE WHEN $6 THEN $1 ELSE reviewed_by END,
+           reviewed_at = CASE WHEN $6 THEN NOW() ELSE reviewed_at END,
+           updated_at = NOW()
+       WHERE id = $2
+       RETURNING id, advertiser_id, post_id, budget, start_at, end_at,
+         status, reviewed_by, reviewed_at, created_at, updated_at,
+         COALESCE((SELECT COUNT(*) FROM ad_impressions ai
+                   WHERE ai.campaign_id = ad_campaigns.id), 0) AS impressions,
+         COALESCE((SELECT COUNT(*) FROM ad_clicks ac
+                   WHERE ac.campaign_id = ad_campaigns.id), 0) AS clicks`,
+      [requesterId, campaignId, nextStatus, nextBudget, nextEndAt, reviewed]
     );
-  }
-
-  let nextBudget = row.budget;
-  if (input.budget !== undefined) {
-    if (input.budget < Number(row.impressions)) {
-      throw new AppError(
-        "Budget cannot be below impressions already served",
-        400,
-        "INVALID_CAMPAIGN"
-      );
-    }
-    nextBudget = input.budget;
-  }
-
-  let nextEndAt = row.end_at;
-  if (input.endAt !== undefined) {
-    nextEndAt = new Date(input.endAt);
-    if (Number.isNaN(nextEndAt.getTime()) || nextEndAt <= row.start_at) {
-      throw new AppError(
-        "Campaign end must be after its start",
-        400,
-        "INVALID_CAMPAIGN"
-      );
-    }
-    if (
-      nextEndAt.getTime() - row.start_at.getTime() >
-      MAX_CAMPAIGN_DAYS * 24 * 60 * 60 * 1000
-    ) {
-      throw new AppError(
-        `Campaign duration must not exceed ${MAX_CAMPAIGN_DAYS} days`,
-        400,
-        "INVALID_CAMPAIGN"
-      );
-    }
-  }
-
-  const res = await query<AdCampaignRow>(
-    `UPDATE ad_campaigns
-     SET status = $3, budget = $4, end_at = $5,
-         reviewed_by = CASE WHEN $6 THEN $1 ELSE reviewed_by END,
-         reviewed_at = CASE WHEN $6 THEN NOW() ELSE reviewed_at END,
-         updated_at = NOW()
-     WHERE id = $2
-     RETURNING id, advertiser_id, post_id, budget, start_at, end_at,
-       status, reviewed_by, reviewed_at, created_at, updated_at,
-       COALESCE((SELECT COUNT(*) FROM ad_impressions ai
-                 WHERE ai.campaign_id = ad_campaigns.id), 0) AS impressions,
-       COALESCE((SELECT COUNT(*) FROM ad_clicks ac
-                 WHERE ac.campaign_id = ad_campaigns.id), 0) AS clicks`,
-    [requesterId, campaignId, nextStatus, nextBudget, nextEndAt, reviewed]
-  );
-  return mapCampaignRow(res.rows[0]);
+    return mapCampaignRow(res.rows[0]);
+  });
 }
 
 export async function cancelAdCampaign(
@@ -383,30 +526,43 @@ export async function cancelAdCampaign(
   isAdmin: boolean,
   campaignId: string
 ): Promise<AdCampaign> {
-  const row = await fetchCampaignRow(campaignId);
-  if (!row || (row.advertiser_id !== requesterId && !isAdmin)) {
-    throw new AppError("Campaign not found", 404, "NOT_FOUND");
-  }
-  if (!["pending", "active", "paused"].includes(row.status)) {
-    throw new AppError(
-      `A ${effectiveStatus(row)} campaign cannot be cancelled`,
-      409,
-      "CAMPAIGN_NOT_CANCELLABLE"
+  return withTransaction(async (client) => {
+    const lockRes = await client.query<AdCampaignRow>(
+      `SELECT ${CAMPAIGN_COLUMNS} FROM ad_campaigns c
+       WHERE c.id = $1
+       FOR UPDATE OF c`,
+      [campaignId]
     );
-  }
-  const res = await query<AdCampaignRow>(
-    `UPDATE ad_campaigns
-     SET status = 'cancelled', updated_at = NOW()
-     WHERE id = $1
-     RETURNING id, advertiser_id, post_id, budget, start_at, end_at,
-       status, reviewed_by, reviewed_at, created_at, updated_at,
-       COALESCE((SELECT COUNT(*) FROM ad_impressions ai
-                 WHERE ai.campaign_id = ad_campaigns.id), 0) AS impressions,
-       COALESCE((SELECT COUNT(*) FROM ad_clicks ac
-                 WHERE ac.campaign_id = ad_campaigns.id), 0) AS clicks`,
-    [campaignId]
-  );
-  return mapCampaignRow(res.rows[0]);
+    const row = lockRes.rows[0] ?? null;
+    if (!row || (row.advertiser_id !== requesterId && !isAdmin)) {
+      throw new AppError("Campaign not found", 404, "NOT_FOUND");
+    }
+    if (!["pending", "active", "paused"].includes(row.status)) {
+      throw new AppError(
+        `A ${effectiveStatus(row)} campaign cannot be cancelled`,
+        409,
+        "CAMPAIGN_NOT_CANCELLABLE"
+      );
+    }
+    // Cancelling a never-approved campaign refunds its reserved wallet
+    // charge; charges for approved campaigns are already settled.
+    if (row.status === "pending") {
+      await refundUnsettledAdCharges(client, row.advertiser_id, campaignId);
+    }
+    const res = await client.query<AdCampaignRow>(
+      `UPDATE ad_campaigns
+       SET status = 'cancelled', updated_at = NOW()
+       WHERE id = $1
+       RETURNING id, advertiser_id, post_id, budget, start_at, end_at,
+         status, reviewed_by, reviewed_at, created_at, updated_at,
+         COALESCE((SELECT COUNT(*) FROM ad_impressions ai
+                   WHERE ai.campaign_id = ad_campaigns.id), 0) AS impressions,
+         COALESCE((SELECT COUNT(*) FROM ad_clicks ac
+                   WHERE ac.campaign_id = ad_campaigns.id), 0) AS clicks`,
+      [campaignId]
+    );
+    return mapCampaignRow(res.rows[0]);
+  });
 }
 
 /** The owner's promotable posts, flagged when a live campaign exists. */

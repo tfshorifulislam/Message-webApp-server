@@ -6,6 +6,7 @@ import type {
   SubmitWithdrawalInput,
   WalletSummary,
   WalletTransaction,
+  WalletTransactionCategory,
   WithdrawalMethod,
   WithdrawalRequest,
   WithdrawalStatus,
@@ -449,4 +450,153 @@ export async function creditWallet(
   } finally {
     client.release();
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Client-scoped ledger primitives (used by other modules, e.g. ads)   */
+/* ------------------------------------------------------------------ */
+
+export const INSUFFICIENT_BALANCE_MESSAGE =
+  "Insufficient wallet balance. Please add money to your wallet.";
+
+/** Ensures the wallet exists and locks its row for the transaction. */
+async function lockWallet(
+  client: PoolClient,
+  userId: string
+): Promise<WalletRow> {
+  const wallet = await ensureWallet(client, userId);
+  const locked = await client.query<WalletRow>(
+    "SELECT id, user_id, balance_poisha FROM wallets WHERE id = $1 FOR UPDATE",
+    [wallet.id]
+  );
+  return locked.rows[0];
+}
+
+export interface WalletDebitInput {
+  userId: string;
+  amountPoisha: number;
+  category: WalletTransactionCategory;
+  title: string;
+  referenceId?: string | null;
+  /** `pending` reserves the charge until the caller settles it. */
+  status?: "pending" | "completed";
+}
+
+/**
+ * Deducts `amountPoisha` from a wallet inside the caller's transaction:
+ * locks the wallet row, rejects insufficient balances (balance can
+ * never go negative), updates the balance and writes the debit ledger
+ * row atomically. Any failure rolls the caller's whole transaction
+ * back, so a charge can never persist without its ledger row (or the
+ * caller's own writes, e.g. an ad campaign insert) succeeding.
+ */
+export async function debitWalletBalance(
+  client: PoolClient,
+  input: WalletDebitInput
+): Promise<{ transactionId: string; balanceAfterPoisha: number }> {
+  if (!Number.isSafeInteger(input.amountPoisha) || input.amountPoisha <= 0) {
+    throw new AppError("Invalid amount", 400, "INVALID_AMOUNT");
+  }
+  const wallet = await lockWallet(client, input.userId);
+  const currentBalance = Number(wallet.balance_poisha);
+  if (input.amountPoisha > currentBalance) {
+    throw new AppError(
+      INSUFFICIENT_BALANCE_MESSAGE,
+      400,
+      "INSUFFICIENT_BALANCE"
+    );
+  }
+  const balanceAfter = currentBalance - input.amountPoisha;
+  await client.query(
+    "UPDATE wallets SET balance_poisha = $2::bigint, updated_at = NOW() WHERE id = $1",
+    [wallet.id, balanceAfter]
+  );
+  const txnRes = await client.query<{ id: string }>(
+    `INSERT INTO wallet_transactions
+       (wallet_id, user_id, kind, category, title, amount_poisha,
+        balance_after_poisha, status, reference_id)
+     VALUES ($1, $2, 'debit', $3, $4, $5::bigint, $6::bigint, $7, $8::uuid)
+     RETURNING id`,
+    [
+      wallet.id,
+      input.userId,
+      input.category,
+      input.title,
+      input.amountPoisha,
+      balanceAfter,
+      input.status ?? "completed",
+      input.referenceId ?? null,
+    ]
+  );
+  return {
+    transactionId: txnRes.rows[0].id,
+    balanceAfterPoisha: balanceAfter,
+  };
+}
+
+/**
+ * Credits a refund into a wallet inside the caller's transaction (same
+ * locking discipline as debits) with a `refund` ledger row referencing
+ * the original charge. A non-positive amount is a no-op.
+ */
+export async function creditWalletRefund(
+  client: PoolClient,
+  input: {
+    userId: string;
+    amountPoisha: number;
+    title: string;
+    referenceId?: string | null;
+  }
+): Promise<{ transactionId: string | null; balanceAfterPoisha: number }> {
+  const wallet = await lockWallet(client, input.userId);
+  const currentBalance = Number(wallet.balance_poisha);
+  if (input.amountPoisha <= 0) {
+    return { transactionId: null, balanceAfterPoisha: currentBalance };
+  }
+  const balanceAfter = currentBalance + input.amountPoisha;
+  await client.query(
+    "UPDATE wallets SET balance_poisha = $2::bigint, updated_at = NOW() WHERE id = $1",
+    [wallet.id, balanceAfter]
+  );
+  const txnRes = await client.query<{ id: string }>(
+    `INSERT INTO wallet_transactions
+       (wallet_id, user_id, kind, category, title, amount_poisha,
+        balance_after_poisha, status, reference_id)
+     VALUES ($1, $2, 'credit', 'refund', $3, $4::bigint, $5::bigint,
+             'completed', $6::uuid)
+     RETURNING id`,
+    [
+      wallet.id,
+      input.userId,
+      input.title,
+      input.amountPoisha,
+      balanceAfter,
+      input.referenceId ?? null,
+    ]
+  );
+  return {
+    transactionId: txnRes.rows[0].id,
+    balanceAfterPoisha: balanceAfter,
+  };
+}
+
+/**
+ * Settles still-pending debit ledger rows for a reference (e.g. an ad
+ * campaign charge: `pending` -> `completed` on approval, or
+ * `pending` -> `rejected` when the charge is refunded). Completed rows
+ * are never touched, so settlement is idempotent.
+ */
+export async function settlePendingDebitsByReference(
+  client: PoolClient,
+  referenceId: string,
+  category: WalletTransactionCategory,
+  status: "completed" | "rejected"
+): Promise<void> {
+  await client.query(
+    `UPDATE wallet_transactions
+     SET status = $3, updated_at = NOW()
+     WHERE reference_id = $1::uuid AND category = $2
+       AND kind = 'debit' AND status = 'pending'`,
+    [referenceId, category, status]
+  );
 }

@@ -75,6 +75,14 @@ beforeAll(async () => {
     users.admin.id,
   ]);
 
+  // Fund the advertiser's wallet (100_000 BDT) for wallet-charged ads.
+  await pool.query(
+    `INSERT INTO wallets (user_id, balance_poisha)
+     VALUES ($1, 10000000)
+     ON CONFLICT (user_id) DO UPDATE SET balance_poisha = 10000000`,
+    [users.advertiser.id]
+  );
+
   // Dashboard fixtures: owner's post viewed by viewer; one new mutual.
   const ownerPostId = await createPost(users.owner, "text", "owner post");
   await pool.query(
@@ -209,6 +217,29 @@ describe("ad campaigns", () => {
     campaignId = res.body.data.id;
     expect(res.body.data.status).toBe("pending");
     expect(res.body.data.effectiveStatus).toBe("pending");
+
+    // The ৳1000 budget is charged atomically: wallet debited and a
+    // pending ad_campaign ledger row references the campaign.
+    const wallet = await request(app)
+      .get("/api/wallet/me")
+      .set(auth(users.advertiser))
+      .expect(200);
+    expect(wallet.body.data.balance).toBe(99000);
+    const debit = await pool.query<{
+      status: string;
+      amount_poisha: string;
+      category: string;
+    }>(
+      `SELECT status, amount_poisha, category FROM wallet_transactions
+       WHERE reference_id = $1 AND category = 'ad_campaign' AND kind = 'debit'`,
+      [campaignId]
+    );
+    expect(debit.rows).toHaveLength(1);
+    expect(debit.rows[0]).toMatchObject({
+      status: "pending",
+      amount_poisha: "100000",
+      category: "ad_campaign",
+    });
   });
 
   it("rejects promoting another user's post", async () => {
@@ -237,7 +268,7 @@ describe("ad campaigns", () => {
       .expect(409);
   });
 
-  it("rejects an out-of-range budget", async () => {
+  it("rejects a budget below the ৳100 minimum with the exact error", async () => {
     const res = await request(app)
       .post("/api/ads/campaigns")
       .set(auth(users.advertiser))
@@ -246,9 +277,10 @@ describe("ad campaigns", () => {
         budget: 10,
         startAt: new Date().toISOString(),
         endAt: futureDays(7),
-      });
-    expect(res.status).toBeGreaterThanOrEqual(400);
-    expect(res.status).toBeLessThan(500);
+      })
+      .expect(400);
+    expect(res.body.error.message).toBe("Minimum ad budget is ৳100.");
+    expect(res.body.error.code).toBe("MIN_AD_BUDGET");
   });
 
   it("does not deliver pending campaigns in /ads/feed", async () => {
@@ -274,6 +306,14 @@ describe("ad campaigns", () => {
       .send({ status: "active" })
       .expect(200);
     expect(approved.body.data.status).toBe("active");
+
+    // Approval settles the pending wallet debit to completed.
+    const debit = await pool.query<{ status: string }>(
+      `SELECT status FROM wallet_transactions
+       WHERE reference_id = $1 AND category = 'ad_campaign' AND kind = 'debit'`,
+      [campaignId]
+    );
+    expect(debit.rows[0]?.status).toBe("completed");
   });
 
   it("delivers the sponsored post via /ads/feed after approval", async () => {
