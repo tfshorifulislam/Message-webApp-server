@@ -133,3 +133,40 @@ export function createFriendshipRequestRateLimiter(
 // (see friendships.routes.ts), so req.user.id is always available here.
 export const friendshipRequestRateLimiter =
   createFriendshipRequestRateLimiter();
+
+export const ACTIVITY_HEARTBEAT_WINDOW_MS = 60 * 1000;
+export const ACTIVITY_HEARTBEAT_LIMIT_PER_WINDOW = 30;
+
+export interface ActivityHeartbeatRateLimitOptions {
+  windowMs?: number;
+  max?: number;
+}
+
+/**
+ * Per-user limiter for monetization activity heartbeats. Legitimate
+ * foreground clients heartbeat every ~30s (2/min); 30/min leaves ample
+ * retry headroom while bounding how often any one account can touch
+ * the session ledger. Keyed by authenticated user id (the limiter runs
+ * after `authenticate`), never by a shared public IP.
+ */
+export function createActivityHeartbeatRateLimiter(
+  options: ActivityHeartbeatRateLimitOptions = {}
+): RequestHandler {
+  return rateLimit({
+    windowMs: options.windowMs ?? ACTIVITY_HEARTBEAT_WINDOW_MS,
+    max: options.max ?? ACTIVITY_HEARTBEAT_LIMIT_PER_WINDOW,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: friendshipRequestKeyGenerator,
+    message: {
+      success: false,
+      error: {
+        code: "ACTIVITY_HEARTBEAT_RATE_LIMIT_EXCEEDED",
+        message: "Too many activity heartbeats, please try again later",
+      },
+    },
+  });
+}
+
+export const activityHeartbeatRateLimiter =
+  createActivityHeartbeatRateLimiter();

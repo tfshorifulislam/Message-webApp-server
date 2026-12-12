@@ -386,3 +386,45 @@ CREATE INDEX IF NOT EXISTS idx_monetization_requests_user_created
 
 CREATE INDEX IF NOT EXISTS idx_monetization_requests_status_created
   ON monetization_requests (status, created_at DESC);
+
+-- Monetization Active Days foreground-usage tracking (see migration 024).
+-- Server-credited seconds only: sessions are opened on foreground and
+-- extended by periodic heartbeats; the server credits at most a capped
+-- slice of server-measured elapsed time per heartbeat, bucketed by UTC
+-- calendar day. PRIMARY KEY (user_id, activity_date) prevents duplicate
+-- active-day records per user per date.
+
+CREATE TABLE IF NOT EXISTS user_activity_sessions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status VARCHAR(20) NOT NULL DEFAULT 'open' CHECK (
+    status IN ('open', 'ended', 'superseded')
+  ),
+  credited_seconds INTEGER NOT NULL DEFAULT 0 CHECK (credited_seconds >= 0),
+  last_sequence BIGINT NOT NULL DEFAULT 0 CHECK (last_sequence >= 0),
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  ended_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_activity_sessions_user_open_unique
+  ON user_activity_sessions (user_id)
+  WHERE status = 'open';
+
+CREATE INDEX IF NOT EXISTS idx_user_activity_sessions_user_started
+  ON user_activity_sessions (user_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_daily_active_seconds (
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  activity_date DATE NOT NULL,
+  credited_seconds INTEGER NOT NULL DEFAULT 0 CHECK (credited_seconds >= 0),
+  qualified_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, activity_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_daily_active_seconds_user_date
+  ON user_daily_active_seconds (user_id, activity_date DESC);

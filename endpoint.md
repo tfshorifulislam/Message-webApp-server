@@ -729,6 +729,104 @@
 
 ---
 
+### Monetization (`/api/monetization`)
+
+Monetization eligibility requires **10 Active Days within the trailing
+30 days**: a day qualifies only when the user accumulates at least
+60 minutes (3600s) of genuine foreground app usage on that UTC calendar
+day. Multiple foreground sessions on the same day accumulate; a day
+below 60 minutes counts as zero; at most one active day per user per
+day. `messages`, `status_reactions`, `feed_impressions` and `last_seen`
+never count toward this criterion.
+
+Active time is validated **server-side**. The client never sends
+durations or timestamps (extra fields are rejected with `400`):
+
+- Open a session when the app enters the foreground; the server stamps
+  the start from its own clock and supersedes any previous open session.
+- While foregrounded, heartbeat every ~30 seconds with only the
+  server-issued `sessionId` and a strictly increasing `sequence`. The
+  server credits at most 60 seconds per heartbeat, measured from the
+  previous heartbeat's server receipt time, so background/killed-app
+  gaps and single fabricated events cannot mint usage time. Replay or
+  out-of-order sequences are rejected (`409`). Send
+  `interactive: false` when the client detects no user interaction
+  (idle foreground) for that interval; the interval then credits 0.
+- End the session when the app leaves the foreground (credits the final
+  capped interval; idempotent).
+
+Credited seconds accumulate per user per **UTC** calendar day (database
+`PRIMARY KEY (user_id, activity_date)` — duplicate active-day records
+are impossible). Day boundaries are always UTC server time, never
+client timezones, and intervals straddling UTC midnight are split by
+the server. Eligibility counts qualifying days in the trailing
+30 UTC days including today.
+
+#### 62. Get Monetization Eligibility
+- **Method & Route:** `GET /api/monetization/eligibility`
+- **Description:** Returns server-computed monetization eligibility. The Active Days criterion is keyed `active_days` with label `Active Days: X/10` — render that label (or `Active Days: ${activeDays}/${requiredActiveDays}`); there is no `isActiveUser` field.
+- **Authentication:** Required
+- **Response (`200 OK`):**
+  ```json
+  { "success": true, "data": { "mutuals": 0, "requiredMutuals": 1000, "accountAgeDays": 0, "requiredAccountAgeDays": 180, "videoCount": 0, "requiredVideoCount": 5, "activeDays": 3, "requiredActiveDays": 10, "activeDaysWindowDays": 30, "activeDayRequiredSeconds": 3600, "activeDaysProgress": 0.3, "todayActiveSeconds": 1800, "todayQualified": false, "eligible": false, "criteria": [ { "key": "active_days", "label": "Active Days: 3/10", "current": 3, "required": 10, "met": false } ] } }
+  ```
+
+#### 63. Start Activity Session
+- **Method & Route:** `POST /api/monetization/activity/session/start`
+- **Description:** Opens a foreground usage session (superseding any open one). Call when the app becomes active (`AppState === 'active'`), before starting the heartbeat timer.
+- **Authentication:** Required
+- **Response (`201 Created`):**
+  ```json
+  { "success": true, "data": { "sessionId": "uuid", "status": "open", "startedAt": "ISO8601", "lastHeartbeatAt": "ISO8601", "creditedSeconds": 0 } }
+  ```
+
+#### 64. Record Activity Heartbeat
+- **Method & Route:** `POST /api/monetization/activity/heartbeat`
+- **Description:** Every ~30s while foregrounded. `sequence` must strictly increase within the session (start at 1). On `409 ACTIVITY_HEARTBEAT_SEQUENCE` (e.g. a lost response retried with the same sequence), advance the sequence and continue — do not reuse it. On `409 ACTIVITY_SESSION_ENDED`, start a new session. Rate limited to 30/min per user.
+- **Authentication:** Required
+- **Parameters / Body:** `{ "sessionId": "uuid", "sequence": 1, "interactive": true }` (`interactive` optional; `false` when idle — no interaction during the interval)
+- **Response (`200 OK`):**
+  ```json
+  { "success": true, "data": { "sessionId": "uuid", "status": "open", "creditedSeconds": 30, "sessionCreditedSeconds": 30, "todayActiveSeconds": 30, "todayQualified": false, "activeDays": 3, "requiredActiveDays": 10 } }
+  ```
+
+#### 65. End Activity Session
+- **Method & Route:** `POST /api/monetization/activity/session/end`
+- **Description:** Call when the app leaves the foreground (`AppState` becomes `background`/`inactive`) and stop the heartbeat timer. Credits the final capped interval only; safe to call more than once.
+- **Authentication:** Required
+- **Parameters / Body:** `{ "sessionId": "uuid", "sequence": 2 }` (`sequence`/`interactive` optional)
+- **Response (`200 OK`):** Same shape as heartbeat, with `status: "ended"`.
+
+#### Mobile tracker (React Native `AppState` reference)
+
+```ts
+// Start on foreground, stop on background. No durations are ever sent:
+// the server clock is the only source of truth for credited time.
+AppState.addEventListener("change", async (state) => {
+  if (state === "active") {
+    sessionId = (await api.post("/monetization/activity/session/start")).sessionId;
+    sequence = 0;
+    lastInteractionAt = Date.now();
+    timer = setInterval(tick, 30_000); // heartbeat every 30s while foregrounded
+  } else {
+    clearInterval(timer);
+    if (sessionId) await api.post("/monetization/activity/session/end", { sessionId, sequence: ++sequence });
+    sessionId = null;
+  }
+});
+
+async function tick() {
+  // Idle foreground (app open but untouched for the whole interval) credits 0.
+  const interactive = Date.now() - lastInteractionAt < 30_000;
+  await api.post("/monetization/activity/heartbeat", { sessionId, sequence: ++sequence, interactive });
+}
+```
+
+Render the criterion as `Active Days: ${activeDays}/${requiredActiveDays}`
+(equivalently, the `active_days` criterion `label`).
+
+---
+
 ## Socket.IO Events
 
 **Connection URL:** `http://localhost:8000` (or `BACKEND_URL`)  

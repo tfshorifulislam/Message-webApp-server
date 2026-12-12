@@ -13,9 +13,9 @@ export const REQUIRED_TABLES = [
   "starred_messages",
   "voice_messages",
   "message_attachments",
-  "message_statuses",
   "device_push_tokens",
   "user_reports",
+  "message_statuses",
   "calls",
   "call_participants",
   "user_statuses",
@@ -32,6 +32,8 @@ export const REQUIRED_TABLES = [
   "ad_impressions",
   "ad_clicks",
   "monetization_requests",
+  "user_activity_sessions",
+  "user_daily_active_seconds",
   "schema_migrations",
 ] as const;
 
@@ -728,6 +730,46 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ON monetization_requests (user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_monetization_requests_status_created
         ON monetization_requests (status, created_at DESC);
+    `,
+  },
+  {
+    table: "user_activity_sessions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS user_activity_sessions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status VARCHAR(20) NOT NULL DEFAULT 'open' CHECK (
+          status IN ('open', 'ended', 'superseded')
+        ),
+        credited_seconds INTEGER NOT NULL DEFAULT 0 CHECK (credited_seconds >= 0),
+        last_sequence BIGINT NOT NULL DEFAULT 0 CHECK (last_sequence >= 0),
+        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        ended_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_user_activity_sessions_user_open_unique
+        ON user_activity_sessions (user_id)
+        WHERE status = 'open';
+      CREATE INDEX IF NOT EXISTS idx_user_activity_sessions_user_started
+        ON user_activity_sessions (user_id, started_at DESC);
+    `,
+  },
+  {
+    table: "user_daily_active_seconds",
+    sql: `
+      CREATE TABLE IF NOT EXISTS user_daily_active_seconds (
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        activity_date DATE NOT NULL,
+        credited_seconds INTEGER NOT NULL DEFAULT 0 CHECK (credited_seconds >= 0),
+        qualified_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, activity_date)
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_daily_active_seconds_user_date
+        ON user_daily_active_seconds (user_id, activity_date DESC);
     `,
   },
   {
