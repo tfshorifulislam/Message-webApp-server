@@ -157,7 +157,40 @@ async function assertMessageRequestAllowed(
     additionalMessages: number;
     charDelta: number;
   }
-): Promise<void> {
+): Promise<{ disappearingTtlSeconds: number | null } | null> {
+  // Fast path: one lock-free combined read. Group conversations and
+  // accepted private conversations need no quota bookkeeping, so the
+  // FOR UPDATE row locks below (held until commit) are skipped entirely
+  // and the conversation's current disappearing TTL snapshot is returned
+  // for reuse. Pending/blocked conversations fall through to the locked
+  // path, which re-reads under lock and preserves quota race safety.
+  const precheck = await client.query<{
+    type: "private" | "group";
+    disappearing_ttl_seconds: number | null;
+    effective_status: RelationshipStatus;
+  }>(
+    `SELECT c.type, c.disappearing_ttl_seconds,
+            CASE WHEN r.id IS NOT NULL THEN r.status
+                 WHEN c.request_status = 'rejected' THEN 'blocked'
+                 ELSE c.request_status END AS effective_status
+     FROM conversations c
+     LEFT JOIN user_relationships r ON r.id = c.relationship_id
+     WHERE c.id = $1`,
+    [input.conversationId]
+  );
+  const pre = precheck.rows[0];
+  if (!pre) {
+    throw new AppError("Conversation not found", 404, "CONVERSATION_NOT_FOUND");
+  }
+  if (pre.type !== "private" || pre.effective_status === "accepted") {
+    return {
+      disappearingTtlSeconds:
+        pre.disappearing_ttl_seconds && pre.disappearing_ttl_seconds > 0
+          ? pre.disappearing_ttl_seconds
+          : null,
+    };
+  }
+
   const convRes = await client.query<{
     id: string;
     type: "private" | "group";
@@ -178,7 +211,7 @@ async function assertMessageRequestAllowed(
   }
 
   if (conv.type !== "private") {
-    return;
+    return null;
   }
 
   let relationshipId = conv.relationship_id;
@@ -214,7 +247,7 @@ async function assertMessageRequestAllowed(
   }
 
   if (status === "accepted") {
-    return;
+    return null;
   }
 
   if (status === "blocked") {
@@ -281,9 +314,11 @@ async function assertMessageRequestAllowed(
            pending_char_count = GREATEST(0, pending_char_count + $2),
            updated_at = NOW()
        WHERE id = $3`,
-      [input.additionalMessages, input.charDelta, relationshipId]
+       [input.additionalMessages, input.charDelta, relationshipId]
     );
   }
+
+  return null;
 }
 
 interface MessageRow {
@@ -354,6 +389,41 @@ async function getDisappearingTtlSeconds(
   );
   const ttl = res.rows[0]?.disappearing_ttl_seconds;
   return ttl && ttl > 0 ? ttl : null;
+}
+
+/**
+ * Un-hides the conversation for every other participant and lists those
+ * participants in a single round trip (CTE): the unhide UPDATE runs first
+ * and its RETURNING rows are LEFT JOINed onto the participant list, so
+ * callers learn both the recipient ids and which of them were unhidden.
+ */
+async function unhideAndListRecipients(
+  client: PoolClient,
+  conversationId: string,
+  senderId: string
+): Promise<{ recipientIds: string[]; unhiddenRecipientIds: string[] }> {
+  const res = await client.query<{
+    recipient_id: string;
+    unhidden_id: string | null;
+  }>(
+    `WITH unhidden AS (
+       UPDATE conversation_participants
+       SET is_hidden = FALSE
+       WHERE conversation_id = $1 AND user_id != $2 AND is_hidden = TRUE
+       RETURNING user_id
+     )
+     SELECT p.user_id AS recipient_id, u.user_id AS unhidden_id
+     FROM conversation_participants p
+     LEFT JOIN unhidden u ON u.user_id = p.user_id
+     WHERE p.conversation_id = $1 AND p.user_id != $2`,
+    [conversationId, senderId]
+  );
+  return {
+    recipientIds: res.rows.map((r) => r.recipient_id),
+    unhiddenRecipientIds: res.rows
+      .filter((r) => r.unhidden_id)
+      .map((r) => r.unhidden_id as string),
+  };
 }
 
 /** Creates per-recipient delivery/read rows in one round trip. */
@@ -828,12 +898,13 @@ export async function sendMessage(
         }
       }
 
-      await assertMessageRequestAllowed(client, {
+      const sendPrecheck = await assertMessageRequestAllowed(client, {
       conversationId,
       userId: senderId,
       additionalMessages: 1,
       charDelta: countChars(trimmedContent),
     });
+    logMessageTiming("quota_checked", timingStartedAt, { conversationId });
 
     if (input.replyToId) {
       const replyCheck = await client.query<{ id: string }>(
@@ -849,10 +920,9 @@ export async function sendMessage(
       }
     }
 
-    const disappearingTtlSeconds = await getDisappearingTtlSeconds(
-      client,
-      conversationId
-    );
+    const disappearingTtlSeconds = sendPrecheck
+      ? sendPrecheck.disappearingTtlSeconds
+      : await getDisappearingTtlSeconds(client, conversationId);
 
     const inserted = await client.query<MessageRow>(
       `INSERT INTO messages (
@@ -923,24 +993,17 @@ export async function sendMessage(
       createdMessage.attachment_mime_type = attRow.mime_type;
       createdMessage.attachment_byte_size = attRow.byte_size;
     }
+    logMessageTiming("inserted", timingStartedAt, { conversationId });
 
-    const unhiddenRes = await client.query<{ user_id: string }>(
-      `UPDATE conversation_participants
-       SET is_hidden = FALSE
-       WHERE conversation_id = $1 AND user_id != $2 AND is_hidden = TRUE
-       RETURNING user_id`,
-      [conversationId, senderId]
-    );
-
-    const participants = await client.query<{ user_id: string }>(
-      "SELECT user_id FROM conversation_participants WHERE conversation_id = $1 AND user_id != $2",
-      [conversationId, senderId]
-    );
+    const {
+      recipientIds: sendRecipientIds,
+      unhiddenRecipientIds: sendUnhiddenRecipientIds,
+    } = await unhideAndListRecipients(client, conversationId, senderId);
 
     const overallStatus = await insertRecipientStatuses(
       client,
       createdMessage.id,
-      participants.rows.map((r) => r.user_id)
+      sendRecipientIds
     );
 
     await client.query(
@@ -951,8 +1014,8 @@ export async function sendMessage(
     createdMessage.aggregated_status = overallStatus;
     return {
       message: mapMessageRow(createdMessage),
-      unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
-      recipientIds: participants.rows.map((r) => r.user_id),
+      unhiddenRecipientIds: sendUnhiddenRecipientIds,
+      recipientIds: sendRecipientIds,
       deduped: false,
     };
   });
@@ -1435,7 +1498,7 @@ export async function sendVoiceMessage(
         }
       }
 
-      await assertMessageRequestAllowed(client, {
+      const sendPrecheck = await assertMessageRequestAllowed(client, {
         conversationId,
         userId: senderId,
         additionalMessages: 1,
@@ -1456,10 +1519,9 @@ export async function sendVoiceMessage(
       }
     }
 
-    const disappearingTtlSeconds = await getDisappearingTtlSeconds(
-      client,
-      conversationId
-    );
+    const disappearingTtlSeconds = sendPrecheck
+      ? sendPrecheck.disappearingTtlSeconds
+      : await getDisappearingTtlSeconds(client, conversationId);
 
     const inserted = await client.query<MessageRow>(
       `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at, disappearing_ttl_seconds, client_message_id)
@@ -1508,23 +1570,15 @@ export async function sendVoiceMessage(
     createdMessage.voice_byte_size = voiceRow.byte_size;
     createdMessage.voice_waveform = voiceRow.waveform;
 
-    const unhiddenRes = await client.query<{ user_id: string }>(
-      `UPDATE conversation_participants
-       SET is_hidden = FALSE
-       WHERE conversation_id = $1 AND user_id != $2 AND is_hidden = TRUE
-       RETURNING user_id`,
-      [conversationId, senderId]
-    );
-
-    const participants = await client.query<{ user_id: string }>(
-      "SELECT user_id FROM conversation_participants WHERE conversation_id = $1 AND user_id != $2",
-      [conversationId, senderId]
-    );
+    const {
+      recipientIds: sendRecipientIds,
+      unhiddenRecipientIds: sendUnhiddenRecipientIds,
+    } = await unhideAndListRecipients(client, conversationId, senderId);
 
     const overallStatus = await insertRecipientStatuses(
       client,
       createdMessage.id,
-      participants.rows.map((r) => r.user_id)
+      sendRecipientIds
     );
 
     await client.query(
@@ -1535,8 +1589,8 @@ export async function sendVoiceMessage(
     createdMessage.aggregated_status = overallStatus;
     return {
       message: mapMessageRow(createdMessage),
-      unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
-      recipientIds: participants.rows.map((r) => r.user_id),
+      unhiddenRecipientIds: sendUnhiddenRecipientIds,
+      recipientIds: sendRecipientIds,
       deduped: false,
     };
   });
@@ -1883,7 +1937,7 @@ export async function sendAttachmentMessage(
         }
       }
 
-      await assertMessageRequestAllowed(client, {
+      const sendPrecheck = await assertMessageRequestAllowed(client, {
         conversationId,
         userId: senderId,
         additionalMessages: 1,
@@ -1904,10 +1958,9 @@ export async function sendAttachmentMessage(
         }
       }
 
-      const disappearingTtlSeconds = await getDisappearingTtlSeconds(
-        client,
-        conversationId
-      );
+      const disappearingTtlSeconds = sendPrecheck
+        ? sendPrecheck.disappearingTtlSeconds
+        : await getDisappearingTtlSeconds(client, conversationId);
 
       const inserted = await client.query<MessageRow>(
         `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at, disappearing_ttl_seconds, client_message_id)
@@ -1966,23 +2019,15 @@ export async function sendAttachmentMessage(
       createdMessage.attachment_mime_type = attRow.mime_type;
       createdMessage.attachment_byte_size = attRow.byte_size;
 
-      const unhiddenRes = await client.query<{ user_id: string }>(
-        `UPDATE conversation_participants
-         SET is_hidden = FALSE
-         WHERE conversation_id = $1 AND user_id != $2 AND is_hidden = TRUE
-         RETURNING user_id`,
-        [conversationId, senderId]
-      );
-
-      const participants = await client.query<{ user_id: string }>(
-        "SELECT user_id FROM conversation_participants WHERE conversation_id = $1 AND user_id != $2",
-        [conversationId, senderId]
-      );
+      const {
+        recipientIds: sendRecipientIds,
+        unhiddenRecipientIds: sendUnhiddenRecipientIds,
+      } = await unhideAndListRecipients(client, conversationId, senderId);
 
       const overallStatus = await insertRecipientStatuses(
         client,
         createdMessage.id,
-        participants.rows.map((r) => r.user_id)
+        sendRecipientIds
       );
 
       await client.query(
@@ -1993,8 +2038,8 @@ export async function sendAttachmentMessage(
       createdMessage.aggregated_status = overallStatus;
       return {
         message: mapMessageRow(createdMessage),
-        unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
-        recipientIds: participants.rows.map((r) => r.user_id),
+        unhiddenRecipientIds: sendUnhiddenRecipientIds,
+        recipientIds: sendRecipientIds,
         deduped: false,
       };
     }
@@ -2433,17 +2478,16 @@ export async function forwardMessage(
 
     const { message, unhiddenRecipientIds } = await withTransaction(
       async (client) => {
-        await assertMessageRequestAllowed(client, {
+        const sendPrecheck = await assertMessageRequestAllowed(client, {
           conversationId: targetConvId,
           userId: senderId,
           additionalMessages: 1,
           charDelta: countChars(source.content),
         });
 
-        const disappearingTtlSeconds = await getDisappearingTtlSeconds(
-          client,
-          targetConvId
-        );
+        const disappearingTtlSeconds = sendPrecheck
+          ? sendPrecheck.disappearingTtlSeconds
+          : await getDisappearingTtlSeconds(client, targetConvId);
         const inserted = await client.query<MessageRow>(
           `INSERT INTO messages (
              conversation_id, sender_id, content, message_type, forwarded_from_id, expires_at, disappearing_ttl_seconds
@@ -2536,23 +2580,13 @@ export async function forwardMessage(
           created.attachment_byte_size = ar.byte_size;
         }
 
-        const unhiddenRes = await client.query<{ user_id: string }>(
-          `UPDATE conversation_participants
-           SET is_hidden = FALSE
-           WHERE conversation_id = $1 AND user_id != $2 AND is_hidden = TRUE
-           RETURNING user_id`,
-          [targetConvId, senderId]
-        );
-
-        const participants = await client.query<{ user_id: string }>(
-          `SELECT user_id FROM conversation_participants WHERE conversation_id = $1 AND user_id != $2`,
-          [targetConvId, senderId]
-        );
+        const { recipientIds: sendRecipientIds, unhiddenRecipientIds: sendUnhiddenRecipientIds } =
+          await unhideAndListRecipients(client, targetConvId, senderId);
 
         const overallStatus = await insertRecipientStatuses(
           client,
           created.id,
-          participants.rows.map((r) => r.user_id)
+          sendRecipientIds
         );
 
         await client.query(
@@ -2563,7 +2597,7 @@ export async function forwardMessage(
         created.aggregated_status = overallStatus;
         return {
           message: mapMessageRow(created),
-          unhiddenRecipientIds: unhiddenRes.rows.map((r) => r.user_id),
+          unhiddenRecipientIds: sendUnhiddenRecipientIds,
         };
       }
     );
