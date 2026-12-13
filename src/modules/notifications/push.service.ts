@@ -9,6 +9,7 @@ export interface PushNotificationMessage {
   channelId?: string;
   priority?: "default" | "normal" | "high";
   categoryId?: string;
+  imageUrl?: string;
   ttl?: number;
 }
 
@@ -93,6 +94,7 @@ export async function sendPushToUsers(
       channelId: notification.channelId ?? "messages",
       priority: notification.priority ?? "high",
       ...(notification.categoryId ? { categoryId: notification.categoryId } : {}),
+      ...(notification.imageUrl ? { imageUrl: notification.imageUrl } : {}),
       ...(typeof notification.ttl === "number" ? { ttl: notification.ttl } : {}),
     }));
 
@@ -150,9 +152,10 @@ export async function sendMessagePushNotification(input: {
 }): Promise<void> {
   try {
     const [senderRes, convRes, recipientsRes] = await Promise.all([
-      query<{ name: string }>("SELECT name FROM users WHERE id = $1", [
-        input.senderId,
-      ]),
+      query<{ name: string; avatar_url: string | null }>(
+        "SELECT name, avatar_url FROM users WHERE id = $1",
+        [input.senderId]
+      ),
       query<{ type: string; name: string }>(
         "SELECT type, name FROM conversations WHERE id = $1",
         [input.conversationId]
@@ -186,6 +189,7 @@ export async function sendMessagePushNotification(input: {
     if (validRows.length === 0) return;
 
     const senderName = senderRes.rows[0]?.name?.trim() || "Someone";
+    const senderAvatarUrl = senderRes.rows[0]?.avatar_url?.trim() || null;
     const conv = convRes.rows[0];
     const isGroup = conv?.type === "group";
     const title = isGroup ? conv?.name?.trim() || "Group" : senderName;
@@ -218,6 +222,8 @@ export async function sendMessagePushNotification(input: {
         },
         channelId: "messages",
         priority: "high",
+        categoryId: "message",
+        ...(senderAvatarUrl ? { imageUrl: senderAvatarUrl } : {}),
         collapseId: input.conversationId,
         threadId: input.conversationId,
       };

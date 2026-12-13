@@ -385,6 +385,9 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
                   },
                   channelId: "calls",
                   priority: "high",
+                  ...(result.caller.avatarUrl
+                    ? { imageUrl: result.caller.avatarUrl }
+                    : {}),
                 },
                 { conversationId: validated.conversationId, excludeMuted: true }
               );
@@ -410,6 +413,9 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
             channelId: "calls",
             priority: "high",
             categoryId: "incoming_call",
+            ...(result.caller.avatarUrl
+              ? { imageUrl: result.caller.avatarUrl }
+              : {}),
             ttl: 45,
           },
           { conversationId: validated.conversationId, excludeMuted: true }
