@@ -90,6 +90,46 @@ function isExpoPushToken(token: string): boolean {
   );
 }
 
+/**
+ * Resolve a recipient's push-relevant preferences from
+ * `users.privacy_settings` (JSONB). Mirrors `normalizeUserSettings`
+ * defaults in users.service.ts: anything absent/malformed defaults to
+ * enabled, so missing settings never disable notifications. Pure and
+ * per-recipient: one user's malformed settings cannot affect others.
+ * Exported for regression tests.
+ */
+export function resolvePushPreferences(raw: unknown): {
+  soundsEnabled: boolean;
+  previewText: boolean;
+} {
+  const obj =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  return {
+    soundsEnabled:
+      typeof obj.soundsEnabled === "boolean" ? obj.soundsEnabled : true,
+    previewText:
+      typeof obj.previewText === "boolean" ? obj.previewText : true,
+  };
+}
+
+/**
+ * Structured, privacy-safe error logging for push failures. Context
+ * must never contain device tokens, message content, or secrets —
+ * ids and error names/messages only.
+ */
+function logPushFailure(
+  scope: string,
+  context: Record<string, unknown>,
+  error: unknown
+): void {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(
+    JSON.stringify({ event: "push_delivery_failed", scope, ...context, error: message })
+  );
+}
+
 function backoffSeconds(attempts: number): number {
   // attempts >= 1 (incremented at claim): 30s, 60s, 120s ... capped 1h.
   return Math.min(30 * 2 ** Math.max(0, attempts - 1), 3600);
@@ -386,7 +426,7 @@ export async function sendPushToUsers(
       title: notification.title,
       body: notification.body,
       data: notification.data ?? {},
-      channelId: notification.channelId ?? "messages",
+      channelId: notification.channelId ?? "messages_v2",
       priority: notification.priority ?? "high",
       ...(notification.categoryId ? { categoryId: notification.categoryId } : {}),
       ...(notification.imageUrl ? { imageUrl: notification.imageUrl } : {}),
@@ -401,10 +441,14 @@ export async function sendPushToUsers(
         dedupeKey: options?.dedupeKey ?? null,
       }))
     );
-  } catch {
-    // Non-fatal: push delivery must never break messaging or calling.
-    // (Enqueue failures here are logged by the worker tick; the message
-    // itself is already persisted and syncs via history/socket.)
+  } catch (error) {
+    // Non-fatal: push delivery must never break messaging or calling,
+    // but failures must be visible (structured log, no tokens/PII).
+    logPushFailure(
+      "generic",
+      { userIdsCount: userIds.length, dedupeKey: options?.dedupeKey ?? null },
+      error
+    );
   }
 }
 
@@ -429,19 +473,21 @@ export async function sendMessagePushNotification(input: {
       query<{
         token: string;
         user_id: string;
-        sounds_enabled: boolean | null;
-        preview_text: boolean | null;
+        privacy_settings: unknown;
       }>(
+        // Preferences live on users.privacy_settings (JSONB) — there is
+        // no user_settings table. JOIN (not LEFT JOIN) users so every
+        // token row carries its owner's settings; resolvePushPreferences
+        // applies defaults per recipient.
         `SELECT DISTINCT ON (dpt.token)
            dpt.token,
            dpt.user_id,
-           us.sounds_enabled,
-           us.preview_text
+           u.privacy_settings
          FROM device_push_tokens dpt
          JOIN conversation_participants cp
            ON cp.user_id = dpt.user_id AND cp.conversation_id = $1
-         LEFT JOIN user_settings us
-           ON us.user_id = dpt.user_id
+         JOIN users u
+           ON u.id = dpt.user_id
          WHERE dpt.user_id != $2
            AND cp.is_muted = FALSE
            AND cp.is_hidden = FALSE`,
@@ -470,8 +516,8 @@ export async function sendMessagePushNotification(input: {
               : input.content.trim().slice(0, 120) || "New message";
 
     const jobs: EnqueueJob[] = validRows.map((row) => {
-      const showPreview = row.preview_text !== false;
-      const baseBody = showPreview ? mediaFallback : "New message";
+      const prefs = resolvePushPreferences(row.privacy_settings);
+      const baseBody = prefs.previewText ? mediaFallback : "New message";
       const body = isGroup ? `${senderName}: ${baseBody}` : baseBody;
 
       return {
@@ -479,7 +525,7 @@ export async function sendMessagePushNotification(input: {
         token: row.token,
         messageId: input.messageId,
         payload: {
-          ...(row.sounds_enabled === false ? {} : { sound: "default" }),
+          ...(prefs.soundsEnabled ? { sound: "default" } : {}),
           title,
           body,
           data: {
@@ -487,7 +533,12 @@ export async function sendMessagePushNotification(input: {
             conversationId: input.conversationId,
             messageId: input.messageId,
           },
-          channelId: "messages",
+          // Versioned channels (v2) carry sound configured at creation;
+          // Android channels are immutable, so the original soundless
+          // 'messages' channel can never be fixed in place. Users with
+          // soundsEnabled=false go to the silent sibling channel —
+          // channel sound overrides the payload sound field on Android.
+          channelId: prefs.soundsEnabled ? "messages_v2" : "messages_v2_silent",
           priority: "high",
           categoryId: "message",
           // Retain on FCM for up to 24h while the device is offline so
@@ -502,7 +553,14 @@ export async function sendMessagePushNotification(input: {
     });
 
     await enqueuePushJobs(jobs);
-  } catch {
-    // Non-fatal: push delivery must never break messaging
+  } catch (error) {
+    // Non-fatal: push delivery must never break messaging. Log
+    // structured context (ids only — never tokens or content) so an
+    // enqueue failure like a missing relation is immediately visible.
+    logPushFailure(
+      "message",
+      { conversationId: input.conversationId, messageId: input.messageId },
+      error
+    );
   }
 }

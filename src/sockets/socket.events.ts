@@ -383,7 +383,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
                     conversationId: validated.conversationId,
                     callType: validated.callType,
                   },
-                  channelId: "calls",
+                  channelId: "calls_v2",
                   priority: "high",
                   ...(result.caller.avatarUrl
                     ? { imageUrl: result.caller.avatarUrl }
@@ -410,7 +410,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
               callerUsername: user.username,
               callerAvatarUrl: result.caller.avatarUrl ?? null,
             },
-            channelId: "calls",
+            channelId: "calls_v2",
             priority: "high",
             categoryId: "incoming_call",
             ...(result.caller.avatarUrl
