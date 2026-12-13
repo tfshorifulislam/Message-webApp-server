@@ -1,4 +1,8 @@
-export type NotificationType = "status_like";
+export type NotificationType =
+  | "status_like"
+  | "post_comment"
+  | "comment_reply"
+  | "comment_mention";
 
 export interface NotificationActor {
   id: string;
@@ -22,6 +26,10 @@ export interface NotificationItem {
   createdAt: string;
   actor: NotificationActor | null;
   status: NotificationStatusSummary | null;
+  /** Post (status) id for deep-linking; mirrors status.id when present. */
+  postId: string | null;
+  /** Comment id for comment notifications; null for status_like. */
+  commentId: string | null;
 }
 
 export interface PaginatedNotifications {

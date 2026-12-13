@@ -1,6 +1,7 @@
 import { Router } from "express";
 import adsRoutes from "../modules/ads/ads.routes";
 import authRoutes from "../modules/auth/auth.routes";
+import commentsRoutes from "../modules/comments/comments.routes";
 import { callsRouter, conversationCallsRouter } from "../modules/calls/calls.routes";
 import dashboardRoutes from "../modules/dashboard/dashboard.routes";
 import monetizationRoutes from "../modules/monetization/monetization.routes";
@@ -36,6 +37,7 @@ router.use("/monetization", monetizationRoutes);
 router.use("/wallet", walletRoutes);
 router.use("/notifications", notificationsRoutes);
 router.use("/statuses", statusesRoutes);
+router.use("/posts", commentsRoutes);
 router.use("/music", musicRoutes);
 
 export default router;

@@ -111,6 +111,7 @@ export interface StatusRow {
   author_username: string;
   author_avatar_url: string | null;
   reaction_count?: number | string;
+  comment_count?: number | string;
   reacted_by_me?: boolean;
   music_track_id?: string | null;
   music_start_seconds?: number | null;
@@ -199,6 +200,7 @@ export function mapStatusRow(row: StatusRow): StatusItem {
     expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
     createdAt: row.created_at.toISOString(),
     reactionCount: Number(row.reaction_count ?? 0),
+    commentCount: Number(row.comment_count ?? 0),
     reactedByMe: Boolean(row.reacted_by_me),
     music,
     author: {
@@ -463,6 +465,7 @@ export async function listPublicStatuses(options: {
        u.username AS author_username,
        u.avatar_url AS author_avatar_url,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+       s.comment_count,
        ${reactedExpr} AS reacted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
@@ -525,6 +528,7 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
        u.username AS author_username,
        u.avatar_url AS author_avatar_url,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+       s.comment_count,
        EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
@@ -587,6 +591,7 @@ export async function getStatusById(
        u.username AS author_username,
        u.avatar_url AS author_avatar_url,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+       s.comment_count,
        ${reactedExpr} AS reacted_by_me
       FROM user_statuses s
       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE

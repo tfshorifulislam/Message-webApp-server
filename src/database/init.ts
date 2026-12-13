@@ -24,6 +24,8 @@ export const REQUIRED_TABLES = [
   "friendship_requests",
   "mutual_friendships",
   "rate_limit_counters",
+  "post_comments",
+  "post_comment_mentions",
   "notifications",
   "feed_preferences",
   "feed_impressions",
@@ -470,6 +472,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         image_data BYTEA,
         visibility VARCHAR(20) NOT NULL DEFAULT 'public' CHECK (visibility = 'public'),
         expires_at TIMESTAMPTZ,
+        comment_count INTEGER NOT NULL DEFAULT 0 CHECK (comment_count >= 0),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         deleted_at TIMESTAMPTZ
       );
@@ -486,6 +489,10 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS video_width INTEGER,
         ADD COLUMN IF NOT EXISTS video_height INTEGER;
       CREATE INDEX IF NOT EXISTS idx_user_statuses_video_quota ON user_statuses (user_id, created_at DESC) WHERE type = 'video';
+      ALTER TABLE user_statuses
+        ADD COLUMN IF NOT EXISTS comment_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE user_statuses DROP CONSTRAINT IF EXISTS user_statuses_comment_count_nonneg;
+      ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_comment_count_nonneg CHECK (comment_count >= 0);
     `,
   },
   {
@@ -600,6 +607,45 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
     `,
   },
   {
+    table: "post_comments",
+    sql: `
+      CREATE TABLE IF NOT EXISTS post_comments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        post_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        parent_comment_id UUID REFERENCES post_comments(id) ON DELETE CASCADE,
+        root_comment_id UUID NOT NULL REFERENCES post_comments(id) ON DELETE CASCADE,
+        content TEXT NOT NULL CHECK (char_length(content) BETWEEN 1 AND 1000),
+        depth INTEGER NOT NULL DEFAULT 0 CHECK (depth BETWEEN 0 AND 9),
+        deleted_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_post_comments_post_parent_created
+        ON post_comments (post_id, parent_comment_id, created_at, id);
+      CREATE INDEX IF NOT EXISTS idx_post_comments_post_root_created
+        ON post_comments (post_id, root_comment_id, created_at, id);
+      CREATE INDEX IF NOT EXISTS idx_post_comments_post_top_level
+        ON post_comments (post_id, created_at, id)
+        WHERE parent_comment_id IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_post_comments_user_created
+        ON post_comments (user_id, created_at DESC);
+    `,
+  },
+  {
+    table: "post_comment_mentions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS post_comment_mentions (
+        comment_id UUID NOT NULL REFERENCES post_comments(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (comment_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_post_comment_mentions_user
+        ON post_comment_mentions (user_id, created_at DESC);
+    `,
+  },
+  {
     table: "notifications",
     sql: `
       CREATE TABLE IF NOT EXISTS notifications (
@@ -607,13 +653,19 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         recipient_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         actor_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         type VARCHAR(40) NOT NULL DEFAULT 'status_like'
-          CHECK (type IN ('status_like')),
+          CHECK (type IN ('status_like', 'post_comment', 'comment_reply', 'comment_mention')),
         status_id UUID REFERENCES user_statuses(id) ON DELETE CASCADE,
+        comment_id UUID REFERENCES post_comments(id) ON DELETE CASCADE,
         read_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         CONSTRAINT notifications_not_self CHECK (recipient_id <> actor_id)
       );
+      ALTER TABLE notifications DROP CONSTRAINT IF EXISTS notifications_type_check;
+      ALTER TABLE notifications ADD CONSTRAINT notifications_type_check
+        CHECK (type IN ('status_like', 'post_comment', 'comment_reply', 'comment_mention'));
+      ALTER TABLE notifications
+        ADD COLUMN IF NOT EXISTS comment_id UUID REFERENCES post_comments(id) ON DELETE CASCADE;
       CREATE INDEX IF NOT EXISTS idx_notifications_recipient_unread_created
         ON notifications (recipient_id, created_at DESC)
         WHERE read_at IS NULL;
@@ -624,6 +676,10 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         WHERE type = 'status_like' AND read_at IS NULL AND status_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_notifications_status_id
         ON notifications (status_id);
+      CREATE INDEX IF NOT EXISTS idx_notifications_comment_id
+        ON notifications (comment_id);
+      CREATE INDEX IF NOT EXISTS idx_notifications_recipient_type_created
+        ON notifications (recipient_id, type, created_at DESC);
     `,
   },
   {

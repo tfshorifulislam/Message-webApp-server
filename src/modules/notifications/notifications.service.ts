@@ -24,6 +24,7 @@ interface NotificationRow {
   status_image_url: string | null;
   status_video_url: string | null;
   status_deleted_at: Date | null;
+  comment_id: string | null;
 }
 
 const NOTIFICATION_SELECT = `
@@ -42,7 +43,8 @@ const NOTIFICATION_SELECT = `
     s.text_content AS status_text,
     s.image_url AS status_image_url,
     s.video_url AS status_video_url,
-    s.deleted_at AS status_deleted_at
+    s.deleted_at AS status_deleted_at,
+    n.comment_id
   FROM notifications n
   LEFT JOIN users a ON a.id = n.actor_id
   LEFT JOIN user_statuses s ON s.id = n.status_id
@@ -87,6 +89,8 @@ function mapNotificationRow(row: NotificationRow): NotificationItem {
     createdAt: new Date(row.created_at).toISOString(),
     actor,
     status,
+    postId: row.status_pk,
+    commentId: row.comment_id,
   };
 }
 
@@ -114,6 +118,39 @@ export async function createStatusLikeNotification(
      ON CONFLICT DO NOTHING
      RETURNING id, created_at`,
     [input.recipientId, input.actorId, input.statusId]
+  );
+
+  const row = result.rows[0];
+  return row ? { id: row.id, createdAt: row.created_at } : null;
+}
+
+/**
+ * Creates a comment notification inside the caller's transaction.
+ * No-ops for self-notifications (also enforced by the
+ * notifications_not_self CHECK). Unlike status_like there is no unique
+ * suppression: every comment activity notifies once per recipient —
+ * callers must dedupe recipients so a user gets at most one
+ * notification per comment.
+ */
+export async function createCommentNotification(
+  client: PoolClient,
+  input: {
+    recipientId: string;
+    actorId: string;
+    type: "post_comment" | "comment_reply" | "comment_mention";
+    statusId: string;
+    commentId: string;
+  }
+): Promise<{ id: string; createdAt: Date } | null> {
+  if (input.recipientId === input.actorId) {
+    return null;
+  }
+
+  const result = await client.query<{ id: string; created_at: Date }>(
+    `INSERT INTO notifications (recipient_id, actor_id, type, status_id, comment_id)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, created_at`,
+    [input.recipientId, input.actorId, input.type, input.statusId, input.commentId]
   );
 
   const row = result.rows[0];

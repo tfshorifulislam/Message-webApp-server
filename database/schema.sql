@@ -226,6 +226,7 @@ CREATE TABLE IF NOT EXISTS user_statuses (
   image_data BYTEA,
   visibility VARCHAR(20) NOT NULL DEFAULT 'public' CHECK (visibility = 'public'),
   expires_at TIMESTAMPTZ,
+  comment_count INTEGER NOT NULL DEFAULT 0 CHECK (comment_count >= 0),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   deleted_at TIMESTAMPTZ
 );
@@ -242,13 +243,52 @@ CREATE INDEX IF NOT EXISTS idx_user_statuses_video_quota
   ON user_statuses (user_id, created_at DESC)
   WHERE type = 'video';
 
+-- Nested post comments (see migration 027; defined before
+-- notifications, which references post_comments.id)
+CREATE TABLE IF NOT EXISTS post_comments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  post_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  parent_comment_id UUID REFERENCES post_comments(id) ON DELETE CASCADE,
+  root_comment_id UUID NOT NULL REFERENCES post_comments(id) ON DELETE CASCADE,
+  content TEXT NOT NULL CHECK (char_length(content) BETWEEN 1 AND 1000),
+  depth INTEGER NOT NULL DEFAULT 0 CHECK (depth BETWEEN 0 AND 9),
+  deleted_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_post_comments_post_parent_created
+  ON post_comments (post_id, parent_comment_id, created_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_post_comments_post_root_created
+  ON post_comments (post_id, root_comment_id, created_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_post_comments_post_top_level
+  ON post_comments (post_id, created_at, id)
+  WHERE parent_comment_id IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_post_comments_user_created
+  ON post_comments (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS post_comment_mentions (
+  comment_id UUID NOT NULL REFERENCES post_comments(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (comment_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_post_comment_mentions_user
+  ON post_comment_mentions (user_id, created_at DESC);
+
 -- In-app notifications (see migration 020)
 CREATE TABLE IF NOT EXISTS notifications (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   recipient_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   actor_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  type VARCHAR(40) NOT NULL CHECK (type IN ('status_like')),
+  type VARCHAR(40) NOT NULL CHECK (type IN ('status_like', 'post_comment', 'comment_reply', 'comment_mention')),
   status_id UUID REFERENCES user_statuses(id) ON DELETE CASCADE,
+  comment_id UUID REFERENCES post_comments(id) ON DELETE CASCADE,
   read_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -268,6 +308,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_status_like_unread_unique
 
 CREATE INDEX IF NOT EXISTS idx_notifications_status_id
   ON notifications (status_id);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_comment_id
+  ON notifications (comment_id);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_recipient_type_created
+  ON notifications (recipient_id, type, created_at DESC);
 
 -- Personalized feed support (see migration 021)
 CREATE TABLE IF NOT EXISTS feed_preferences (

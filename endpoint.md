@@ -827,6 +827,71 @@ Render the criterion as `Active Days: ${activeDays}/${requiredActiveDays}`
 
 ---
 
+### 66. Post Comments (posts = statuses)
+
+Nested comments on a status/post. `:postId` is the status id. All
+endpoints require authentication. A post is commentable when it exists,
+is not deleted, has `visibility = "public"`, and its author is active;
+otherwise `404 POST_NOT_FOUND`. Content is trimmed server-side and must
+be 1–1000 characters (`400 INVALID_COMMENT_CONTENT`).
+Depth starts at 0 (top-level) and is capped at 9 (10 levels):
+replying deeper returns `400 MAX_COMMENT_DEPTH_EXCEEDED`. Replying to a
+comment from another post returns `400 INVALID_PARENT_COMMENT`.
+Soft-deleted comments stay as placeholders
+(`{ content: "", isDeleted: true }`) only while active descendants
+exist; they never count toward `commentCount` or `replyCount`.
+Mentions are parsed server-side from `@username` tokens in the content
+(the client never sends user IDs): unknown/inactive usernames are
+ignored, duplicates collapse, and the actor is excluded. Each
+recipient gets at most one notification per comment with precedence
+mention (`comment_mention`) > parent author (`comment_reply`) > post
+owner (`post_comment`, top-level only); users are never notified about
+their own actions. Notification payloads (REST list, `notification:new`
+socket event, and push `data`) include `postId` and `commentId` for
+deep-linking. Comment creation is rate-limited to 30/minute/user.
+
+#### POST /api/posts/:postId/comments
+
+Body `{ content, parentCommentId? }`. Creates a top-level comment or a
+reply (`201`, data `{ comment, commentCount }`).
+
+#### GET /api/posts/:postId/comments
+
+Top-level comments, oldest first. Query: page (default 1), limit
+(default 20, max 100). `data` is
+`{ items, commentCount, pagination }` where pagination counts visible
+top-level comments only; `commentCount` is the durable active count
+(top-level + all replies) also exposed as `commentCount` on status/feed
+items.
+
+#### GET /api/posts/:postId/comments/:commentId/replies
+
+Direct replies (`parentCommentId = :commentId`) only, oldest first.
+Same pagination shape (without `commentCount`).
+
+#### PATCH /api/posts/:postId/comments/:commentId
+
+Author only (`403 FORBIDDEN` otherwise); deleted comments cannot be
+edited (`400 COMMENT_DELETED`). Mentions are re-resolved; edits send no
+notifications and never change `commentCount`.
+Returns `{ comment, commentCount }`.
+
+#### DELETE /api/posts/:postId/comments/:commentId
+
+Comment author or post owner (`403 FORBIDDEN` otherwise). Soft-delete
+only; idempotent — the durable count decrements exactly once, on the
+active→deleted transition. Returns
+`{ postId, commentId, commentCount, isDeleted: true }`.
+
+`PostCommentItem`:
+`{ id, postId, parentCommentId, rootCommentId, depth, content, isDeleted, author: { id, name, username, avatarUrl } | null, mentionedUsers: [{ id, username }], replyCount, isMine, createdAt, updatedAt }`.
+`replyCount` counts visible direct replies.
+
+Socket: `post:comment:updated` (broadcast) —
+`{ postId, commentId, commentCount, action: "created" | "updated" | "deleted" }`.
+
+---
+
 ## Socket.IO Events
 
 **Connection URL:** `http://localhost:8000` (or `BACKEND_URL`)  

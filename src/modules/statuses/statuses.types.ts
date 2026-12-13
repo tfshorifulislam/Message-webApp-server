@@ -37,6 +37,7 @@ export interface StatusItem {
   expiresAt: string | null;
   createdAt: string;
   reactionCount: number;
+  commentCount: number;
   reactedByMe: boolean;
   music: StatusMusicSelection | null;
   author: StatusAuthor;
