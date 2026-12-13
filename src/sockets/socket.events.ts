@@ -389,7 +389,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
                     ? { imageUrl: result.caller.avatarUrl }
                     : {}),
                 },
-                { conversationId: validated.conversationId, excludeMuted: true }
+                { conversationId: validated.conversationId, excludeMuted: true, dedupeKey: `call:${result.call.id}:missed` }
               );
             })
             .catch(() => {});
@@ -418,7 +418,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
               : {}),
             ttl: 45,
           },
-          { conversationId: validated.conversationId, excludeMuted: true }
+          { conversationId: validated.conversationId, excludeMuted: true, dedupeKey: `call:${result.call.id}:incoming` }
         );
 
         if (result.recipientOnline) {

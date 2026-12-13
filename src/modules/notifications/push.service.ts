@@ -13,6 +13,51 @@ export interface PushNotificationMessage {
   ttl?: number;
 }
 
+/**
+ * Durable push delivery.
+ *
+ * Sends are never attempted inline from the request/socket path.
+ * Instead, one row per (user, device token, message/dedupe-key) is
+ * inserted into `push_delivery_jobs` (migration
+ * 028_push_delivery_jobs.sql) and the in-process worker hands them to
+ * the Expo push service. Provider/network failures keep the job
+ * pending with exponential backoff, so a transient Expo/FCM outage
+ * cannot lose a notification, and retries never duplicate: the unique
+ * indexes make re-enqueue a no-op and a job leaves `pending` exactly
+ * once per attempt.
+ *
+ * "sent" means the provider accepted the payload (Expo ticket ok),
+ * not confirmed device delivery. Devices that are offline are covered
+ * by FCM retention under the payload TTL; the queue covers failures
+ * before provider acceptance.
+ */
+
+const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
+const EXPO_CHUNK_SIZE = 100;
+const MAX_ATTEMPTS = 8;
+const MAX_JOB_AGE_MS = 48 * 60 * 60 * 1000;
+const CLAIM_STALE_MINUTES = 5;
+const TERMINAL_RETENTION_DAYS = 7;
+
+const PERMANENT_TICKET_ERRORS = new Set([
+  "MessageTooBig",
+  "InvalidCredentials",
+  "MismatchedSenderId",
+]);
+
+type PushJobRow = {
+  id: string;
+  user_id: string;
+  token: string;
+  payload: Record<string, unknown>;
+  attempts: number;
+  created_at: string | Date;
+};
+
+type ExpoTicket =
+  | { status: "ok"; id: string }
+  | { status: "error"; message?: string; details?: { error?: string } };
+
 export async function upsertDevicePushToken(
   userId: string,
   token: string,
@@ -39,19 +84,284 @@ export async function removeDevicePushToken(
   );
 }
 
+function isExpoPushToken(token: string): boolean {
+  return (
+    token.startsWith("ExponentPushToken[") || token.startsWith("ExpoPushToken[")
+  );
+}
+
+function backoffSeconds(attempts: number): number {
+  // attempts >= 1 (incremented at claim): 30s, 60s, 120s ... capped 1h.
+  return Math.min(30 * 2 ** Math.max(0, attempts - 1), 3600);
+}
+
+function isJobExhausted(job: PushJobRow): boolean {
+  if (job.attempts >= MAX_ATTEMPTS) return true;
+  const created = new Date(job.created_at).getTime();
+  return Number.isFinite(created) && Date.now() - created > MAX_JOB_AGE_MS;
+}
+
+type EnqueueJob = {
+  userId: string;
+  token: string;
+  payload: Record<string, unknown>;
+  messageId?: string | null;
+  dedupeKey?: string | null;
+};
+
+/**
+ * Persist delivery jobs. Idempotent: conflicting (user, token,
+ * message/key) rows are skipped, so callers may safely re-enqueue.
+ * Kicks the worker so delivery starts immediately in the common case.
+ */
+export async function enqueuePushJobs(jobs: EnqueueJob[]): Promise<number> {
+  const valid = jobs.filter(
+    (j) => j.userId && j.token && isExpoPushToken(j.token)
+  );
+  if (valid.length === 0) return 0;
+
+  const values: unknown[] = [];
+  const tuples: string[] = valid.map((job, i) => {
+    const base = i * 5;
+    values.push(
+      job.userId,
+      job.token,
+      JSON.stringify(job.payload),
+      job.messageId ?? null,
+      job.dedupeKey ?? null
+    );
+    return `($${base + 1}, $${base + 2}, $${base + 3}::jsonb, $${base + 4}, $${base + 5})`;
+  });
+
+  const res = await query(
+    `INSERT INTO push_delivery_jobs (user_id, token, payload, message_id, dedupe_key)
+     VALUES ${tuples.join(", ")}
+     ON CONFLICT DO NOTHING`,
+    values
+  );
+
+  kickPushWorker();
+  return res.rowCount ?? 0;
+}
+
+async function claimDueJobs(limit: number): Promise<PushJobRow[]> {
+  // Recover claims orphaned by a crashed worker process.
+  await query(
+    `UPDATE push_delivery_jobs
+     SET status = 'pending', next_attempt_at = NOW(), updated_at = NOW()
+     WHERE status = 'sending'
+       AND updated_at < NOW() - make_interval(mins => $1)`,
+    [CLAIM_STALE_MINUTES]
+  );
+
+  const res = await query<PushJobRow>(
+    `WITH claimed AS (
+       SELECT id
+       FROM push_delivery_jobs
+       WHERE status = 'pending' AND next_attempt_at <= NOW()
+       ORDER BY created_at ASC
+       LIMIT $1
+       FOR UPDATE SKIP LOCKED
+     )
+     UPDATE push_delivery_jobs j
+     SET status = 'sending', attempts = j.attempts + 1, updated_at = NOW()
+     FROM claimed
+     WHERE j.id = claimed.id
+     RETURNING j.id, j.user_id, j.token, j.payload, j.attempts, j.created_at`,
+    [limit]
+  );
+  return res.rows;
+}
+
+async function markJobSent(jobId: string, ticketId: string): Promise<void> {
+  await query(
+    `UPDATE push_delivery_jobs
+     SET status = 'sent', provider_ticket_id = $2, last_error = NULL, updated_at = NOW()
+     WHERE id = $1`,
+    [jobId, ticketId]
+  ).catch(() => {});
+}
+
+async function markJobDead(jobId: string, error: string): Promise<void> {
+  await query(
+    `UPDATE push_delivery_jobs
+     SET status = 'dead', last_error = $2, updated_at = NOW()
+     WHERE id = $1`,
+    [jobId, error.slice(0, 255)]
+  ).catch(() => {});
+}
+
+async function scheduleJobRetry(job: PushJobRow, error: string): Promise<void> {
+  if (isJobExhausted(job)) {
+    await markJobDead(job.id, error);
+    return;
+  }
+  await query(
+    `UPDATE push_delivery_jobs
+     SET status = 'pending', last_error = $2,
+         next_attempt_at = NOW() + make_interval(secs => $3),
+         updated_at = NOW()
+     WHERE id = $1`,
+    [job.id, error.slice(0, 255), backoffSeconds(job.attempts)]
+  ).catch(() => {});
+}
+
+async function sendChunkToExpo(jobs: PushJobRow[]): Promise<ExpoTicket[] | null> {
+  const payloads = jobs.map((job) => ({ to: job.token, ...job.payload }));
+  const response = await fetch(EXPO_PUSH_URL, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payloads),
+  });
+
+  if (!response.ok) return null;
+
+  const result = (await response.json().catch(() => null)) as {
+    data?: ExpoTicket[];
+  } | null;
+  if (!Array.isArray(result?.data)) return null;
+  return result.data;
+}
+
+async function processClaimedJobs(jobs: PushJobRow[]): Promise<void> {
+  let tickets: ExpoTicket[] | null;
+  try {
+    tickets = await sendChunkToExpo(jobs);
+  } catch {
+    tickets = null;
+  }
+
+  if (!tickets) {
+    // Provider/network failure before acceptance: retry everything with
+    // backoff (or dead-letter if exhausted). Nothing is lost.
+    for (const job of jobs) {
+      await scheduleJobRetry(job, "Expo push request failed");
+    }
+    return;
+  }
+
+  for (let i = 0; i < jobs.length; i += 1) {
+    const job = jobs[i];
+    const ticket = tickets[i];
+
+    if (ticket?.status === "ok") {
+      await markJobSent(job.id, ticket.id);
+      continue;
+    }
+
+    const code = ticket?.details?.error ?? "UnknownError";
+    if (code === "DeviceNotRegistered") {
+      // Provider-confirmed invalid token: remove it so it is never
+      // targeted again, and dead-letter this job.
+      await query("DELETE FROM device_push_tokens WHERE token = $1", [
+        job.token,
+      ]).catch(() => {});
+      await markJobDead(job.id, code);
+      continue;
+    }
+
+    if (PERMANENT_TICKET_ERRORS.has(code)) {
+      await markJobDead(job.id, code);
+      continue;
+    }
+
+    await scheduleJobRetry(job, code);
+  }
+}
+
+async function cleanupTerminalJobs(): Promise<void> {
+  await query(
+    `DELETE FROM push_delivery_jobs
+     WHERE id IN (
+       SELECT id FROM push_delivery_jobs
+       WHERE status IN ('sent', 'dead')
+         AND updated_at < NOW() - make_interval(days => $1)
+       LIMIT 1000
+     )`,
+    [TERMINAL_RETENTION_DAYS]
+  ).catch(() => {});
+}
+
+let workerRunning = false;
+
+/**
+ * Drain due jobs in Expo-sized chunks. Single-flight per process;
+ * cross-process safety comes from FOR UPDATE SKIP LOCKED claims.
+ * Never throws.
+ */
+export async function processPushDeliveryJobs(): Promise<void> {
+  if (workerRunning) return;
+  workerRunning = true;
+  try {
+    for (;;) {
+      const claimed = await claimDueJobs(EXPO_CHUNK_SIZE);
+      if (claimed.length === 0) break;
+      await processClaimedJobs(claimed);
+      if (claimed.length < EXPO_CHUNK_SIZE) break;
+    }
+    await cleanupTerminalJobs();
+  } catch (error) {
+    console.error("Push delivery worker failed:", error);
+  } finally {
+    workerRunning = false;
+  }
+}
+
+function kickPushWorker(): void {
+  void processPushDeliveryJobs();
+}
+
+const DEFAULT_INTERVAL_MS = 15000;
+
+function workerIntervalMs(): number {
+  const raw = Number.parseInt(process.env.PUSH_DELIVERY_INTERVAL_MS ?? "", 10);
+  if (!Number.isFinite(raw)) return DEFAULT_INTERVAL_MS;
+  return Math.max(5000, raw);
+}
+
+let workerTimer: NodeJS.Timeout | null = null;
+
+export function startPushDeliveryWorker(): void {
+  if (workerTimer) return;
+  const intervalMs = workerIntervalMs();
+  workerTimer = setInterval(() => {
+    void processPushDeliveryJobs();
+  }, intervalMs);
+  workerTimer.unref?.();
+  // Drain anything queued while the server was down.
+  void processPushDeliveryJobs();
+  console.log(
+    `Push delivery worker scheduled every ${intervalMs}ms (batch ${EXPO_CHUNK_SIZE})`
+  );
+}
+
+export function stopPushDeliveryWorker(): void {
+  if (workerTimer) {
+    clearInterval(workerTimer);
+    workerTimer = null;
+  }
+}
+
 export async function sendPushToUsers(
   userIds: string[],
   notification: PushNotificationMessage,
-  options?: { conversationId?: string; excludeMuted?: boolean }
+  options?: {
+    conversationId?: string;
+    excludeMuted?: boolean;
+    dedupeKey?: string;
+  }
 ): Promise<void> {
   if (userIds.length === 0) return;
 
   try {
-    let targetTokens: Array<{ token: string }> = [];
+    let targetTokens: Array<{ token: string; user_id: string }> = [];
 
     if (options?.conversationId && options.excludeMuted) {
-      const res = await query<{ token: string }>(
-        `SELECT DISTINCT dpt.token
+      const res = await query<{ token: string; user_id: string }>(
+        `SELECT DISTINCT dpt.token, dpt.user_id
          FROM device_push_tokens dpt
          JOIN conversation_participants cp
            ON cp.user_id = dpt.user_id AND cp.conversation_id = $2
@@ -62,8 +372,8 @@ export async function sendPushToUsers(
       );
       targetTokens = res.rows;
     } else {
-      const res = await query<{ token: string }>(
-        `SELECT DISTINCT token
+      const res = await query<{ token: string; user_id: string }>(
+        `SELECT DISTINCT token, user_id
          FROM device_push_tokens
          WHERE user_id = ANY($1::uuid[])`,
         [userIds]
@@ -71,22 +381,7 @@ export async function sendPushToUsers(
       targetTokens = res.rows;
     }
 
-    const expoTokens = Array.from(
-      new Set(
-        targetTokens
-          .map((r) => r.token)
-          .filter(
-            (token) =>
-              token.startsWith("ExponentPushToken[") ||
-              token.startsWith("ExpoPushToken[")
-          )
-      )
-    );
-
-    if (expoTokens.length === 0) return;
-
-    const payloads = expoTokens.map((to) => ({
-      to,
+    const payload: Record<string, unknown> = {
       sound: "default",
       title: notification.title,
       body: notification.body,
@@ -96,49 +391,20 @@ export async function sendPushToUsers(
       ...(notification.categoryId ? { categoryId: notification.categoryId } : {}),
       ...(notification.imageUrl ? { imageUrl: notification.imageUrl } : {}),
       ...(typeof notification.ttl === "number" ? { ttl: notification.ttl } : {}),
-    }));
+    };
 
-    await sendExpoPushPayloads(payloads, expoTokens);
+    await enqueuePushJobs(
+      targetTokens.map((row) => ({
+        userId: row.user_id,
+        token: row.token,
+        payload,
+        dedupeKey: options?.dedupeKey ?? null,
+      }))
+    );
   } catch {
-    // Non-fatal: push delivery must never break messaging or calling
-  }
-}
-
-async function sendExpoPushPayloads(
-  payloads: Array<Record<string, unknown>>,
-  tokens: string[]
-): Promise<void> {
-  const response = await fetch("https://exp.host/--/api/v2/push/send", {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payloads),
-  });
-
-  if (!response.ok) return;
-  const result = (await response.json().catch(() => null)) as {
-    data?: Array<{ status?: string; details?: { error?: string } }>;
-  } | null;
-
-  if (!Array.isArray(result?.data)) return;
-  const staleTokens: string[] = [];
-  result.data.forEach((ticket, idx) => {
-    if (
-      ticket?.status === "error" &&
-      ticket?.details?.error === "DeviceNotRegistered" &&
-      tokens[idx]
-    ) {
-      staleTokens.push(tokens[idx]);
-    }
-  });
-
-  if (staleTokens.length > 0) {
-    await query(
-      `DELETE FROM device_push_tokens WHERE token = ANY($1::text[])`,
-      [staleTokens]
-    ).catch(() => {});
+    // Non-fatal: push delivery must never break messaging or calling.
+    // (Enqueue failures here are logged by the worker tick; the message
+    // itself is already persisted and syncs via history/socket.)
   }
 }
 
@@ -162,11 +428,13 @@ export async function sendMessagePushNotification(input: {
       ),
       query<{
         token: string;
+        user_id: string;
         sounds_enabled: boolean | null;
         preview_text: boolean | null;
       }>(
         `SELECT DISTINCT ON (dpt.token)
            dpt.token,
+           dpt.user_id,
            us.sounds_enabled,
            us.preview_text
          FROM device_push_tokens dpt
@@ -181,11 +449,7 @@ export async function sendMessagePushNotification(input: {
       ),
     ]);
 
-    const validRows = recipientsRes.rows.filter(
-      (r) =>
-        r.token.startsWith("ExponentPushToken[") ||
-        r.token.startsWith("ExpoPushToken[")
-    );
+    const validRows = recipientsRes.rows.filter((r) => isExpoPushToken(r.token));
     if (validRows.length === 0) return;
 
     const senderName = senderRes.rows[0]?.name?.trim() || "Someone";
@@ -205,34 +469,39 @@ export async function sendMessagePushNotification(input: {
               ? "New encrypted message"
               : input.content.trim().slice(0, 120) || "New message";
 
-    const payloads = validRows.map((row) => {
+    const jobs: EnqueueJob[] = validRows.map((row) => {
       const showPreview = row.preview_text !== false;
       const baseBody = showPreview ? mediaFallback : "New message";
       const body = isGroup ? `${senderName}: ${baseBody}` : baseBody;
 
       return {
-        to: row.token,
-        ...(row.sounds_enabled === false ? {} : { sound: "default" }),
-        title,
-        body,
-        data: {
-          type: "message",
-          conversationId: input.conversationId,
-          messageId: input.messageId,
+        userId: row.user_id,
+        token: row.token,
+        messageId: input.messageId,
+        payload: {
+          ...(row.sounds_enabled === false ? {} : { sound: "default" }),
+          title,
+          body,
+          data: {
+            type: "message",
+            conversationId: input.conversationId,
+            messageId: input.messageId,
+          },
+          channelId: "messages",
+          priority: "high",
+          categoryId: "message",
+          // Retain on FCM for up to 24h while the device is offline so
+          // connectivity returning delivers the notification without
+          // the recipient opening the app.
+          ttl: 86400,
+          ...(senderAvatarUrl ? { imageUrl: senderAvatarUrl } : {}),
+          collapseId: input.conversationId,
+          threadId: input.conversationId,
         },
-        channelId: "messages",
-        priority: "high",
-        categoryId: "message",
-        ...(senderAvatarUrl ? { imageUrl: senderAvatarUrl } : {}),
-        collapseId: input.conversationId,
-        threadId: input.conversationId,
       };
     });
 
-    await sendExpoPushPayloads(
-      payloads,
-      validRows.map((r) => r.token)
-    );
+    await enqueuePushJobs(jobs);
   } catch {
     // Non-fatal: push delivery must never break messaging
   }

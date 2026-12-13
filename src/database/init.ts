@@ -14,6 +14,7 @@ export const REQUIRED_TABLES = [
   "voice_messages",
   "message_attachments",
   "device_push_tokens",
+  "push_delivery_jobs",
   "user_reports",
   "message_statuses",
   "calls",
@@ -381,6 +382,38 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         UNIQUE (user_id, token)
       );
       CREATE INDEX IF NOT EXISTS idx_device_push_tokens_user_id ON device_push_tokens (user_id);
+    `,
+  },
+  {
+    table: "push_delivery_jobs",
+    sql: `
+      CREATE TABLE IF NOT EXISTS push_delivery_jobs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token VARCHAR(255) NOT NULL,
+        payload JSONB NOT NULL,
+        message_id UUID REFERENCES messages(id) ON DELETE CASCADE,
+        dedupe_key VARCHAR(255),
+        status VARCHAR(20) NOT NULL DEFAULT 'pending'
+          CHECK (status IN ('pending', 'sending', 'sent', 'dead')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_error VARCHAR(255),
+        provider_ticket_id VARCHAR(255),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_push_delivery_jobs_due
+        ON push_delivery_jobs (next_attempt_at, created_at)
+        WHERE status IN ('pending', 'sending');
+      CREATE INDEX IF NOT EXISTS idx_push_delivery_jobs_user
+        ON push_delivery_jobs (user_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_push_delivery_jobs_message_dedupe
+        ON push_delivery_jobs (user_id, token, message_id)
+        WHERE message_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_push_delivery_jobs_key_dedupe
+        ON push_delivery_jobs (user_id, token, dedupe_key)
+        WHERE dedupe_key IS NOT NULL;
     `,
   },
   {
