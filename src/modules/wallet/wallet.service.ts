@@ -21,9 +21,9 @@ import type {
  * so concurrent withdrawals/credits can never double-spend or race.
  * Withdrawals deduct immediately and remain `pending` until an admin
  * approves (transaction completed) or rejects (amount refunded).
- * The only credit path today is admin disbursement (operations payout
- * of earnings) — no payment-purchase rail exists, so `Add` money is
- * UI-only in the app until one is integrated.
+ * Wallet deposits (`wallet.deposit.service.ts`) are the manual
+ * top-up rail: users submit a bKash/Nagad transaction ID and the
+ * balance is only credited after Super Admin verification.
  */
 
 export const MIN_WITHDRAWAL_POISHA = 500 * 100;
@@ -35,7 +35,7 @@ const METHOD_LABELS: Record<WithdrawalMethod, string> = {
   bank: "Bank",
 };
 
-function toPoisha(amountBdt: number): number {
+export function toPoisha(amountBdt: number): number {
   if (!Number.isFinite(amountBdt)) {
     throw new AppError("Invalid amount", 400, "INVALID_AMOUNT");
   }
@@ -525,6 +525,64 @@ export async function debitWalletBalance(
       input.amountPoisha,
       balanceAfter,
       input.status ?? "completed",
+      input.referenceId ?? null,
+    ]
+  );
+  return {
+    transactionId: txnRes.rows[0].id,
+    balanceAfterPoisha: balanceAfter,
+  };
+}
+
+export interface WalletCreditInput {
+  userId: string;
+  amountPoisha: number;
+  category: WalletTransactionCategory;
+  title: string;
+  referenceId?: string | null;
+  method?: WithdrawalMethod | null;
+  note?: string | null;
+}
+
+/**
+ * Credits `amountPoisha` into a wallet inside the caller's transaction
+ * (same row-locking discipline as `debitWalletBalance`): locks the
+ * wallet row, updates the balance and writes the credit ledger row
+ * atomically. Any failure rolls the caller's whole transaction back,
+ * so a credit can never persist without its ledger row (or the
+ * caller's own writes, e.g. a deposit approval). Used by the manual
+ * deposit approval flow (`category: 'deposit'`).
+ */
+export async function creditWalletBalance(
+  client: PoolClient,
+  input: WalletCreditInput
+): Promise<{ transactionId: string; balanceAfterPoisha: number }> {
+  if (!Number.isSafeInteger(input.amountPoisha) || input.amountPoisha <= 0) {
+    throw new AppError("Invalid amount", 400, "INVALID_AMOUNT");
+  }
+  const wallet = await lockWallet(client, input.userId);
+  const currentBalance = Number(wallet.balance_poisha);
+  const balanceAfter = currentBalance + input.amountPoisha;
+  await client.query(
+    "UPDATE wallets SET balance_poisha = $2::bigint, updated_at = NOW() WHERE id = $1",
+    [wallet.id, balanceAfter]
+  );
+  const txnRes = await client.query<{ id: string }>(
+    `INSERT INTO wallet_transactions
+       (wallet_id, user_id, kind, category, title, amount_poisha,
+        balance_after_poisha, status, method, note, reference_id)
+     VALUES ($1, $2, 'credit', $3, $4, $5::bigint, $6::bigint,
+             'completed', $7, $8, $9::uuid)
+     RETURNING id`,
+    [
+      wallet.id,
+      input.userId,
+      input.category,
+      input.title,
+      input.amountPoisha,
+      balanceAfter,
+      input.method ?? null,
+      input.note ?? null,
       input.referenceId ?? null,
     ]
   );

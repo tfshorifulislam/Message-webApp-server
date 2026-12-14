@@ -10,6 +10,18 @@ import {
   submitWithdrawalHandler,
 } from "./wallet.controller";
 import {
+  createDepositRequestHandler,
+  getDepositRequestByIdHandler,
+  listDepositPaymentMethodsHandler,
+  listDepositRequestsHandler,
+} from "./wallet.deposit.controller";
+import {
+  createDepositRequestSchema,
+  depositPaymentMethodsQuerySchema,
+  depositRequestIdParamSchema,
+  depositRequestsQuerySchema,
+} from "./wallet.deposit.validation";
+import {
   adminCreditSchema,
   reviewWithdrawalSchema,
   submitWithdrawalSchema,
@@ -50,6 +62,30 @@ router.post(
   requireAdmin,
   validate({ body: adminCreditSchema }),
   creditWalletHandler
+);
+
+router.get(
+  "/deposit/payment-methods",
+  validate({ query: depositPaymentMethodsQuerySchema }),
+  listDepositPaymentMethodsHandler
+);
+
+router.post(
+  "/deposit/requests",
+  validate({ body: createDepositRequestSchema }),
+  createDepositRequestHandler
+);
+
+router.get(
+  "/deposit/requests",
+  validate({ query: depositRequestsQuerySchema }),
+  listDepositRequestsHandler
+);
+
+router.get(
+  "/deposit/requests/:depositRequestId",
+  validate({ params: depositRequestIdParamSchema }),
+  getDepositRequestByIdHandler
 );
 
 export default router;
