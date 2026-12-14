@@ -10,8 +10,10 @@ import {
   getStatusByIdHandler,
   getStatusImageHandler,
   getStatusReactionsHandler,
+  listDaySummaryHandler,
   listMyStatusesHandler,
   listPublicStatusesHandler,
+  markStatusViewedHandler,
   shareStatusHandler,
   toggleStatusReactionHandler,
 } from "./statuses.controller";
@@ -37,6 +39,10 @@ router.get(
 );
 
 router.get("/me", listMyStatusesHandler);
+
+// Active-Day summary for the Home story strip. Registered before
+// "/:statusId" so "days" is never parsed as a status id.
+router.get("/days/summary", listDaySummaryHandler);
 
 router.post(
   "/video/authorize",
@@ -94,6 +100,13 @@ router.post(
   "/:statusId/reaction",
   validate({ params: statusIdParamSchema, body: toggleStatusReactionSchema }),
   toggleStatusReactionHandler
+);
+
+// Record a Day view (per-user viewed state for the story strip rings).
+router.post(
+  "/:statusId/view",
+  validate({ params: statusIdParamSchema }),
+  markStatusViewedHandler
 );
 
 // Owner-only paginated list of users who liked ("love"-reacted to) a status

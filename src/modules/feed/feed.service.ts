@@ -241,6 +241,7 @@ const STATUS_SELECT_COLUMNS = `
 const FEED_ELIGIBILITY = `
   s.deleted_at IS NULL
   AND s.visibility = 'public'
+  AND (s.expires_at IS NULL OR s.expires_at > NOW())
   AND u.is_active = TRUE
   AND NOT EXISTS (
     SELECT 1 FROM user_relationships ur
@@ -596,6 +597,7 @@ const ACCESSIBLE_POSTS_CTE = `
   WHERE s.id = ANY($2::uuid[])
     AND s.deleted_at IS NULL
     AND s.visibility = 'public'
+    AND (s.expires_at IS NULL OR s.expires_at > NOW())
     AND u.is_active = TRUE
     AND s.user_id <> $1
     AND NOT EXISTS (

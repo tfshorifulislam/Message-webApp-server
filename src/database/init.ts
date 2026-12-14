@@ -21,6 +21,7 @@ export const REQUIRED_TABLES = [
   "call_participants",
   "user_statuses",
   "status_reactions",
+  "status_views",
   "music_tracks",
   "friendship_requests",
   "mutual_friendships",
@@ -504,7 +505,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         image_byte_size INTEGER,
         image_data BYTEA,
         visibility VARCHAR(20) NOT NULL DEFAULT 'public' CHECK (visibility = 'public'),
-        expires_at TIMESTAMPTZ,
+        expires_at TIMESTAMPTZ DEFAULT (NOW() + INTERVAL '24 hours'),
         comment_count INTEGER NOT NULL DEFAULT 0 CHECK (comment_count >= 0),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         deleted_at TIMESTAMPTZ
@@ -513,6 +514,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       CREATE INDEX IF NOT EXISTS idx_user_statuses_user_id ON user_statuses (user_id, created_at DESC) WHERE deleted_at IS NULL;
       ALTER TABLE user_statuses DROP CONSTRAINT IF EXISTS user_statuses_type_check;
       ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_type_check CHECK (type IN ('text', 'image', 'video'));
+      ALTER TABLE user_statuses ALTER COLUMN expires_at SET DEFAULT (NOW() + INTERVAL '24 hours');
       ALTER TABLE user_statuses
         ADD COLUMN IF NOT EXISTS video_public_id TEXT,
         ADD COLUMN IF NOT EXISTS video_url TEXT,
@@ -540,6 +542,22 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         UNIQUE (status_id, user_id)
       );
       CREATE INDEX IF NOT EXISTS idx_status_reactions_status_id ON status_reactions (status_id);
+    `,
+  },
+  {
+    // Per-user viewed state for the Home Day story strip (text/image
+    // statuses inside their 24h lifetime). One row per (status, viewer);
+    // written by POST /statuses/:statusId/view and read by the Day
+    // summary endpoint so ring state persists across devices.
+    table: "status_views",
+    sql: `
+      CREATE TABLE IF NOT EXISTS status_views (
+        status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        viewed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (status_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_status_views_user_id ON status_views (user_id);
     `,
   },
   {

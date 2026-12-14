@@ -183,6 +183,7 @@ const POST_GATE_SQL = `
   FROM user_statuses s
   JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
   WHERE s.id = $1 AND s.deleted_at IS NULL AND s.visibility = 'public'
+    AND (s.expires_at IS NULL OR s.expires_at > NOW())
 `;
 
 function assertValidContent(content: string): string {

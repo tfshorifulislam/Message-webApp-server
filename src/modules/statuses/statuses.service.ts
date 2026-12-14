@@ -239,6 +239,17 @@ async function resolveValidatedMusicSelection(
   return { trackId: track.id, startSeconds: start, endSeconds: end };
 }
 
+/**
+ * Statuses (posts and the Home "Day" story strip, which reuses them) are
+ * ephemeral: `expires_at` defaults to NOW() + 24 hours at the database
+ * level (see the user_statuses schema in database/init.ts), so every
+ * insert path gets the same 24h lifetime without repeating it. The read
+ * paths below enforce that expiry. Rows created before the default
+ * existed have a NULL `expires_at` and stay visible (treated as
+ * non-expiring) so existing feed content is not retroactively hidden.
+ */
+const ACTIVE_STATUS_WHERE = "(s.expires_at IS NULL OR s.expires_at > NOW())";
+
 export async function createTextStatus(
   userId: string,
   input: {
@@ -393,6 +404,7 @@ export async function listPublicStatuses(options: {
   const conditions = [
     "s.deleted_at IS NULL",
     "s.visibility = 'public'",
+    ACTIVE_STATUS_WHERE,
   ];
   const filterParams: unknown[] = [];
 
@@ -533,9 +545,10 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
      LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
-      WHERE s.user_id = $1
-        AND s.deleted_at IS NULL
-      ORDER BY s.created_at DESC`,
+       WHERE s.user_id = $1
+         AND s.deleted_at IS NULL
+         AND ${ACTIVE_STATUS_WHERE}
+       ORDER BY s.created_at DESC`,
     [userId]
   );
 
@@ -596,9 +609,10 @@ export async function getStatusById(
       FROM user_statuses s
       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
       LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
-      WHERE s.id = $1
-        AND s.deleted_at IS NULL
-        AND s.visibility = 'public'`,
+       WHERE s.id = $1
+         AND s.deleted_at IS NULL
+         AND ${ACTIVE_STATUS_WHERE}
+         AND s.visibility = 'public'`,
     params
   );
 
@@ -625,6 +639,7 @@ export async function getStatusImageData(statusId: string): Promise<{
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      WHERE s.id = $1
        AND s.deleted_at IS NULL
+       AND ${ACTIVE_STATUS_WHERE}
        AND s.visibility = 'public'`,
     [statusId]
   );
@@ -971,6 +986,126 @@ export async function toggleStatusLoveReaction(
     reactionCount,
     reactedByMe,
   };
+}
+
+export interface DaySummaryDay extends StatusItem {
+  viewedByMe: boolean;
+}
+
+export interface DaySummaryAuthor {
+  author: StatusItem["author"];
+  latestCreatedAt: string;
+  dayCount: number;
+  hasUnviewed: boolean;
+  days: DaySummaryDay[];
+}
+
+// Bounds for the lightweight strip query: newest active text/image
+// statuses only (no media bytes are selected), grouped per author.
+const DAY_SUMMARY_ROW_LIMIT = 300;
+const DAY_SUMMARY_AUTHOR_LIMIT = 50;
+
+/**
+ * Active-Day summary for the Home story strip: one entry per author with
+ * at least one unexpired text/image status in the last 24h (including the
+ * viewer, whose own entry drives the "Your Day" viewer). Selects metadata
+ * and URLs only — never image_data/video bytes — and joins status_views
+ * once to report per-day viewed state. Authors are ordered by their most
+ * recent Day; days within an author are chronological.
+ */
+export async function listActiveDaySummary(
+  viewerUserId: string
+): Promise<DaySummaryAuthor[]> {
+  const res = await query<StatusRow & { viewed_by_me: boolean }>(
+    `SELECT s.id, s.user_id, s.type, s.text_content, s.background_color,
+            s.image_public_id, s.image_url, s.image_mime_type, s.image_byte_size,
+            s.visibility, s.expires_at, s.created_at,
+            u.name AS author_name,
+            u.username AS author_username,
+            u.avatar_url AS author_avatar_url,
+            (sv.status_id IS NOT NULL) AS viewed_by_me
+       FROM user_statuses s
+       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+       LEFT JOIN status_views sv
+         ON sv.status_id = s.id AND sv.user_id = $1
+      WHERE s.deleted_at IS NULL
+        AND s.visibility = 'public'
+        AND s.type IN ('text', 'image')
+        AND ${ACTIVE_STATUS_WHERE}
+      ORDER BY s.created_at DESC
+      LIMIT ${DAY_SUMMARY_ROW_LIMIT}`,
+    [viewerUserId]
+  );
+
+  const byAuthor = new Map<string, DaySummaryAuthor>();
+  for (const row of res.rows) {
+    let group = byAuthor.get(row.user_id);
+    if (!group) {
+      group = {
+        author: {
+          id: row.user_id,
+          name: row.author_name,
+          username: row.author_username,
+          avatarUrl: row.author_avatar_url,
+        },
+        latestCreatedAt: row.created_at.toISOString(),
+        dayCount: 0,
+        hasUnviewed: false,
+        days: [],
+      };
+      byAuthor.set(row.user_id, group);
+    }
+    const viewedByMe = Boolean(row.viewed_by_me);
+    group.days.push({ ...mapStatusRow(row), viewedByMe });
+    group.dayCount = group.days.length;
+    if (!viewedByMe) group.hasUnviewed = true;
+  }
+
+  const groups = Array.from(byAuthor.values()).slice(
+    0,
+    DAY_SUMMARY_AUTHOR_LIMIT
+  );
+  for (const group of groups) {
+    group.days.reverse();
+  }
+  return groups;
+}
+
+/**
+ * Records that the viewer has seen a status in the Day viewer. One
+ * INSERT ... SELECT (no-op on repeat via the PK) so a missing, deleted,
+ * private, or expired status yields no row and maps to 404 — unless the
+ * viewer had already viewed it, which stays a 200.
+ */
+export async function markStatusViewed(
+  statusId: string,
+  userId: string
+): Promise<{ statusId: string; viewed: true }> {
+  const inserted = await query<{ status_id: string }>(
+    `INSERT INTO status_views (status_id, user_id)
+     SELECT s.id, $2
+       FROM user_statuses s
+       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+      WHERE s.id = $1
+        AND s.deleted_at IS NULL
+        AND s.visibility = 'public'
+        AND ${ACTIVE_STATUS_WHERE}
+     ON CONFLICT (status_id, user_id) DO NOTHING
+     RETURNING status_id`,
+    [statusId, userId]
+  );
+
+  if (!inserted.rows[0]) {
+    const existing = await query<{ ok: number }>(
+      `SELECT 1 AS ok FROM status_views WHERE status_id = $1 AND user_id = $2`,
+      [statusId, userId]
+    );
+    if (!existing.rows[0]) {
+      throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
+    }
+  }
+
+  return { statusId, viewed: true };
 }
 
 /**

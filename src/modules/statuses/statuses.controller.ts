@@ -9,9 +9,11 @@ import {
   deleteOwnStatus,
   getStatusById,
   getStatusImageData,
+  listActiveDaySummary,
   listMyStatuses,
   listPublicStatuses,
   listStatusReactions,
+  markStatusViewed,
   sharePublicStatus,
   toggleStatusLoveReaction,
 } from "./statuses.service";
@@ -107,6 +109,31 @@ export const listMyStatusesHandler = asyncHandler(
     res.status(200).json({
       success: true,
       data: items,
+    });
+  }
+);
+
+export const listDaySummaryHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const groups = await listActiveDaySummary(authUser.id);
+
+    res.status(200).json({
+      success: true,
+      data: groups,
+    });
+  }
+);
+
+export const markStatusViewedHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = String(req.params.statusId);
+    const result = await markStatusViewed(statusId, authUser.id);
+
+    res.status(200).json({
+      success: true,
+      data: result,
     });
   }
 );

@@ -421,7 +421,9 @@ describe("Feed impressions", () => {
         postIds: [posts.PA1, posts.PA1, posts.E1, posts.D1, posts.O1, posts.X1, MISSING_UUID],
       });
     expect(res.status).toBe(200);
-    expect(res.body.data.recordedCount).toBe(2);
+    // Only PA1 is accessible: E1 is expired (24h status lifetime is now
+    // enforced server-side), D1 deleted, O1 the viewer's own post, X1 blocked.
+    expect(res.body.data.recordedCount).toBe(1);
 
     const repeat = await request(app)
       .post("/api/feed/impressions")

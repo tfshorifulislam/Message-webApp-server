@@ -723,6 +723,7 @@ export async function fetchSponsoredCandidates(
        AND s.user_id <> $1
        AND s.deleted_at IS NULL
        AND s.visibility = 'public'
+       AND (s.expires_at IS NULL OR s.expires_at > NOW())
        AND u.is_active = TRUE
        AND NOT EXISTS (
          SELECT 1 FROM user_relationships ur
