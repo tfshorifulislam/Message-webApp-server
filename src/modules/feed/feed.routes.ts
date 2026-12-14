@@ -5,13 +5,11 @@ import {
   getFeedHandler,
   getFeedPreferencesHandler,
   hideFeedPostHandler,
-  recordFeedImpressionsHandler,
   updateFeedPreferencesHandler,
 } from "./feed.controller";
 import {
   feedPostIdParamSchema,
   feedQuerySchema,
-  recordImpressionsSchema,
   updateFeedPreferencesSchema,
 } from "./feed.validation";
 
@@ -19,12 +17,6 @@ const router = Router();
 router.use(authenticate);
 
 router.get("/", validate({ query: feedQuerySchema }), getFeedHandler);
-
-router.post(
-  "/impressions",
-  validate({ body: recordImpressionsSchema }),
-  recordFeedImpressionsHandler
-);
 
 router.get("/preferences", getFeedPreferencesHandler);
 

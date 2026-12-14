@@ -30,7 +30,6 @@ import {
   FeedPage,
   FeedPreferences,
   HidePostResult,
-  RecordImpressionsResult,
   UpdateFeedPreferencesInput,
 } from "./feed.types";
 
@@ -230,6 +229,7 @@ const STATUS_SELECT_COLUMNS = `
   u.name AS author_name,
   u.username AS author_username,
   u.avatar_url AS author_avatar_url,
+  u.verified_until AS author_verified_until,
   (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
   s.comment_count,
   EXISTS (
@@ -237,7 +237,7 @@ const STATUS_SELECT_COLUMNS = `
     WHERE sr2.status_id = s.id AND sr2.user_id = $1
   ) AS reacted_by_me`;
 
-/** Eligibility shared by feed candidates, impressions and hide checks. */
+/** Eligibility shared by feed candidates and hide checks. */
 const FEED_ELIGIBILITY = `
   s.deleted_at IS NULL
   AND s.visibility = 'public'
@@ -320,26 +320,6 @@ async function fetchFeedCandidates(
     params
   );
   return res.rows;
-}
-
-/**
- * Status ids from the candidate set that the viewer has already been
- * shown. Impressions are a ranking signal (demotion), never an exclusion:
- * excluding them permanently would empty the feed on every refresh once
- * the client records impressions for everything it displayed.
- */
-async function fetchPreviouslySeenStatusIds(
-  userId: string,
-  candidateIds: string[]
-): Promise<Set<string>> {
-  if (candidateIds.length === 0) return new Set();
-  const res = await query<{ status_id: string }>(
-    `SELECT status_id
-     FROM feed_impressions
-     WHERE user_id = $1 AND status_id = ANY($2::uuid[])`,
-    [userId, candidateIds]
-  );
-  return new Set(res.rows.map((row) => row.status_id));
 }
 
 interface ViewerHistoryRow {
@@ -493,10 +473,6 @@ export async function getPersonalizedFeed(
     fetchFeedCandidates(userId, options.type),
     fetchViewerHistory(userId),
   ]);
-  const previouslySeenIds = await fetchPreviouslySeenStatusIds(
-    userId,
-    candidates.map((row) => row.id)
-  );
 
   const nowMs = Date.now();
   const ranked: RankedEntry[] = [];
@@ -529,7 +505,6 @@ export async function getPersonalizedFeed(
       authorInteractionCount: history.authorAffinity.get(row.user_id) ?? 0,
       reactionCount: Number(row.reaction_count ?? 0),
       ageHours: Math.max(0, (nowMs - createdAtMs) / 3_600_000),
-      previouslySeen: previouslySeenIds.has(row.id),
     };
 
     const score = scoreFeedCandidate(signals);
@@ -581,11 +556,11 @@ export async function getPersonalizedFeed(
 }
 
 /* ------------------------------------------------------------------ */
-/* Impressions & hide                                                  */
+/* Hide                                                                */
 /* ------------------------------------------------------------------ */
 
 /**
- * Accessible-post predicate for impression/hide writes: the post must
+ * Accessible-post predicate for hide writes: the post must
  * exist, be public, unexpired, undeleted, authored by an active user,
  * not be the viewer's own post and not be blocked in either direction.
  * `$1` is the viewer id, `$2` the candidate id list.
@@ -608,24 +583,6 @@ const ACCESSIBLE_POSTS_CTE = `
           OR (ur.user_one_id = s.user_id AND ur.user_two_id = $1)
         )
     )`;
-
-export async function recordFeedImpressions(
-  userId: string,
-  postIds: string[]
-): Promise<RecordImpressionsResult> {
-  const uniquePostIds = [...new Set(postIds)];
-
-  const res = await query<{ status_id: string }>(
-    `INSERT INTO feed_impressions (user_id, status_id)
-     SELECT $1, accessible.id
-     FROM (${ACCESSIBLE_POSTS_CTE}) AS accessible
-     ON CONFLICT (user_id, status_id) DO NOTHING
-     RETURNING status_id`,
-    [userId, uniquePostIds]
-  );
-
-  return { recordedCount: res.rowCount ?? 0 };
-}
 
 export async function hideFeedPost(
   userId: string,

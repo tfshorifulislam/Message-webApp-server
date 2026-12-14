@@ -5,7 +5,6 @@ import {
   getFeedPreferences,
   getPersonalizedFeed,
   hideFeedPost,
-  recordFeedImpressions,
   updateFeedPreferences,
 } from "./feed.service";
 
@@ -27,17 +26,6 @@ export const getFeedHandler = asyncHandler(
           ? requestedType
           : undefined,
     });
-    res.status(200).json({ success: true, data: result });
-  }
-);
-
-export const recordFeedImpressionsHandler = asyncHandler(
-  async (req: Request, res: Response) => {
-    const authUser = getAuthenticatedUser(req);
-    const result = await recordFeedImpressions(
-      authUser.id,
-      (req.body?.postIds as string[] | undefined) ?? []
-    );
     res.status(200).json({ success: true, data: result });
   }
 );

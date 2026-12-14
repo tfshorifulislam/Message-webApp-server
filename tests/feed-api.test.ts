@@ -225,10 +225,6 @@ describe("Feed API security and validation", () => {
   it("requires authentication on every route", async () => {
     expect((await request(app).get("/api/feed")).status).toBe(401);
     expect(
-      (await request(app).post("/api/feed/impressions").send({ postIds: [posts.PA1] }))
-        .status
-    ).toBe(401);
-    expect(
       (await request(app).post(`/api/feed/${posts.PA1}/hide`)).status
     ).toBe(401);
     expect((await request(app).get("/api/feed/preferences")).status).toBe(401);
@@ -238,28 +234,10 @@ describe("Feed API security and validation", () => {
     ).toBe(401);
   });
 
-  it("validates limit, cursor and impression payloads", async () => {
+  it("validates limit and cursor", async () => {
     expect((await getFeed(users.viewerA, "?limit=51")).status).toBe(400);
     expect((await getFeed(users.viewerA, "?limit=0")).status).toBe(400);
     expect((await getFeed(users.viewerA, "?cursor=garbage")).status).toBe(400);
-
-    const empty = await request(app)
-      .post("/api/feed/impressions")
-      .set(auth(users.viewerA))
-      .send({ postIds: [] });
-    expect(empty.status).toBe(400);
-
-    const badId = await request(app)
-      .post("/api/feed/impressions")
-      .set(auth(users.viewerA))
-      .send({ postIds: ["not-a-uuid"] });
-    expect(badId.status).toBe(400);
-
-    const tooMany = await request(app)
-      .post("/api/feed/impressions")
-      .set(auth(users.viewerA))
-      .send({ postIds: Array.from({ length: 101 }, () => posts.PA1) });
-    expect(tooMany.status).toBe(400);
   });
 });
 
@@ -306,6 +284,31 @@ describe("Feed classification and personalized ranking", () => {
     const h2 = findItem(feedE, posts.H2);
     expect(h2?.feedSource).toBe("recommended");
     expect(h2?.recommendationReason).toBe("Based on posts you've liked");
+  });
+
+  it("reports author isVerified from verified_until in feed items", async () => {
+    try {
+      await pool.query(
+        `UPDATE users SET verified_until = NOW() + INTERVAL '1 day' WHERE id = $1`,
+        [users.publicAuthor.id]
+      );
+      const active = await getFeed(users.viewerA);
+      expect(active.status).toBe(200);
+      expect(findItem(active, posts.PA1)?.author?.isVerified).toBe(true);
+      expect(findItem(active, posts.PA1)?.author?.verifiedUntil).toBeTruthy();
+
+      await pool.query(
+        `UPDATE users SET verified_until = NOW() - INTERVAL '1 day' WHERE id = $1`,
+        [users.publicAuthor.id]
+      );
+      const expired = await getFeed(users.viewerA);
+      expect(findItem(expired, posts.PA1)?.author?.isVerified).toBe(false);
+    } finally {
+      await pool.query(
+        `UPDATE users SET verified_until = NULL WHERE id = $1`,
+        [users.publicAuthor.id]
+      );
+    }
   });
 });
 
@@ -409,64 +412,6 @@ describe("Feed preferences", () => {
     const feedC = await getFeed(users.viewerC);
     expect(findItem(feedC, posts.PA2)).toBeUndefined();
     expect(findItem(feedC, posts.PA1)).toBeTruthy();
-  });
-});
-
-describe("Feed impressions", () => {
-  it("records only accessible posts, de-duplicated, in one batch", async () => {
-    const res = await request(app)
-      .post("/api/feed/impressions")
-      .set(auth(users.viewerA))
-      .send({
-        postIds: [posts.PA1, posts.PA1, posts.E1, posts.D1, posts.O1, posts.X1, MISSING_UUID],
-      });
-    expect(res.status).toBe(200);
-    // Only PA1 is accessible: E1 is expired (24h status lifetime is now
-    // enforced server-side), D1 deleted, O1 the viewer's own post, X1 blocked.
-    expect(res.body.data.recordedCount).toBe(1);
-
-    const repeat = await request(app)
-      .post("/api/feed/impressions")
-      .set(auth(users.viewerA))
-      .send({ postIds: [posts.PA1] });
-    expect(repeat.status).toBe(200);
-    expect(repeat.body.data.recordedCount).toBe(0);
-  });
-
-  it("previously seen posts reappear on refresh, demoted below unseen posts", async () => {
-    const feedA = await getFeed(users.viewerA);
-    const idsA = feedA.body.data.items.map((i: { id: string }) => i.id);
-
-    // PA1 was impressed above: a fresh feed request still returns it...
-    expect(idsA).toContain(posts.PA1);
-    expect(findItem(feedA, posts.PA1)?.feedSource).toBe("recommended");
-    // ...but the seen demotion drops it below the unseen PA2 for A.
-    expect(idsA.indexOf(posts.PA2)).toBeLessThan(idsA.indexOf(posts.PA1));
-
-    // For B (never impressed PA1), recency keeps PA1 ahead of PA2.
-    const feedB = await getFeed(users.viewerB);
-    const idsB = feedB.body.data.items.map((i: { id: string }) => i.id);
-    expect(idsB.indexOf(posts.PA1)).toBeLessThan(idsB.indexOf(posts.PA2));
-  });
-
-  it("refresh does not return an empty feed after every post was impressed", async () => {
-    // Regression: mobile records an impression for every post that becomes
-    // 60% visible. Previously those posts were permanently excluded, so a
-    // refresh after viewing everything returned an empty feed.
-    const allFixturePosts = [posts.M1, posts.H2, posts.PA1, posts.PA2, posts.PA3, posts.H1];
-    const recorded = await request(app)
-      .post("/api/feed/impressions")
-      .set(auth(users.viewerB))
-      .send({ postIds: allFixturePosts });
-    expect(recorded.status).toBe(200);
-    expect(recorded.body.data.recordedCount).toBe(6);
-
-    const refreshed = await getFeed(users.viewerB);
-    expect(refreshed.status).toBe(200);
-    expect(refreshed.body.data.items.length).toBeGreaterThan(0);
-    for (const postId of allFixturePosts) {
-      expect(findItem(refreshed, postId), postId).toBeTruthy();
-    }
   });
 });
 

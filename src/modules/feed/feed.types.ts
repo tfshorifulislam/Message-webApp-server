@@ -25,10 +25,6 @@ export interface UpdateFeedPreferencesInput {
   excludedTopics?: string[];
 }
 
-export interface RecordImpressionsResult {
-  recordedCount: number;
-}
-
 export interface HidePostResult {
   postId: string;
   hidden: true;
