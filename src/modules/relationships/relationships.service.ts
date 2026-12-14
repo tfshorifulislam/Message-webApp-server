@@ -6,6 +6,10 @@ import type {
   MessageRequestStatus,
   RelationshipStatus,
 } from "../conversations/conversations.types";
+import {
+  isVerifiedUntilActive,
+  verifiedUntilToIso,
+} from "../subscription/verified-status";
 import type { PublicUser } from "../users/users.types";
 import {
   buildPairKey,
@@ -241,8 +245,9 @@ export async function listBlockedUsers(
     username: string;
     avatar_url: string | null;
     bio: string;
+    verified_until: Date | null;
   }>(
-    `SELECT u.id, u.name, u.username, u.avatar_url, u.bio
+    `SELECT u.id, u.name, u.username, u.avatar_url, u.bio, u.verified_until
      FROM user_relationships ur
      JOIN users u
        ON u.id = CASE
@@ -263,6 +268,8 @@ export async function listBlockedUsers(
     username: row.username,
     avatarUrl: row.avatar_url,
     bio: row.bio,
+    isVerified: isVerifiedUntilActive(row.verified_until),
+    verifiedUntil: verifiedUntilToIso(row.verified_until),
     online: false,
     lastSeen: null,
     isBlocked: true,

@@ -19,6 +19,12 @@ export interface PublicUser {
    * endpoints only (`GET /users/me`, `PATCH /users/me`,
    * `GET /users/:username`); absent on search/contacts/list payloads. */
   mutualCount?: number;
+  /** Effective Verified Profile status: true only while the paid monthly
+   * subscription is active (`users.verified_until` in the future,
+   * backend time). Expired subscriptions always read false. */
+  isVerified?: boolean;
+  /** Subscription expiry timestamp, or null when never verified. */
+  verifiedUntil?: string | null;
   isBlocked?: boolean;
   blockedByMe?: boolean;
 }

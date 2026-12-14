@@ -3,6 +3,8 @@ export interface PostCommentAuthor {
   name: string;
   username: string;
   avatarUrl: string | null;
+  isVerified?: boolean;
+  verifiedUntil?: string | null;
 }
 
 export interface PostCommentMention {

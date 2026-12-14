@@ -9,6 +9,9 @@ export interface StatusAuthor {
   name: string;
   username: string;
   avatarUrl: string | null;
+  /** Effective Verified Profile status (paid subscription active). */
+  isVerified?: boolean;
+  verifiedUntil?: string | null;
 }
 
 export interface StatusMusicSelection {
@@ -59,6 +62,8 @@ export interface StatusLiker {
     name: string;
     username: string;
     avatarUrl: string | null;
+    isVerified?: boolean;
+    verifiedUntil?: string | null;
   };
   reaction: string;
   reactedAt: string;

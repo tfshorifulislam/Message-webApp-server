@@ -3,6 +3,10 @@ import { config } from "../../config";
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
 import { AppError } from "../../utils/app-error";
+import {
+  isVerifiedUntilActive,
+  verifiedUntilToIso,
+} from "../subscription/verified-status";
 import { assertConversationParticipant } from "../conversations/conversations.service";
 import {
   getMusicTrackById,
@@ -110,6 +114,7 @@ export interface StatusRow {
   author_name: string;
   author_username: string;
   author_avatar_url: string | null;
+  author_verified_until?: Date | null;
   reaction_count?: number | string;
   comment_count?: number | string;
   reacted_by_me?: boolean;
@@ -208,6 +213,8 @@ export function mapStatusRow(row: StatusRow): StatusItem {
       name: row.author_name,
       username: row.author_username,
       avatarUrl: row.author_avatar_url,
+      isVerified: isVerifiedUntilActive(row.author_verified_until),
+      verifiedUntil: verifiedUntilToIso(row.author_verified_until),
     },
   };
 }
@@ -475,7 +482,7 @@ export async function listPublicStatuses(options: {
        mt.play_count AS mt_play_count,
        u.name AS author_name,
        u.username AS author_username,
-       u.avatar_url AS author_avatar_url,
+       u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
        ${reactedExpr} AS reacted_by_me
@@ -538,7 +545,7 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
        mt.play_count AS mt_play_count,
        u.name AS author_name,
        u.username AS author_username,
-       u.avatar_url AS author_avatar_url,
+       u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
        EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me
@@ -602,7 +609,7 @@ export async function getStatusById(
        mt.play_count AS mt_play_count,
        u.name AS author_name,
        u.username AS author_username,
-       u.avatar_url AS author_avatar_url,
+       u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
        ${reactedExpr} AS reacted_by_me
@@ -1022,7 +1029,7 @@ export async function listActiveDaySummary(
             s.visibility, s.expires_at, s.created_at,
             u.name AS author_name,
             u.username AS author_username,
-            u.avatar_url AS author_avatar_url,
+            u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
             (sv.status_id IS NOT NULL) AS viewed_by_me
        FROM user_statuses s
        JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
@@ -1047,6 +1054,8 @@ export async function listActiveDaySummary(
           name: row.author_name,
           username: row.author_username,
           avatarUrl: row.author_avatar_url,
+          isVerified: isVerifiedUntilActive(row.author_verified_until),
+          verifiedUntil: verifiedUntilToIso(row.author_verified_until),
         },
         latestCreatedAt: row.created_at.toISOString(),
         dayCount: 0,
@@ -1146,6 +1155,7 @@ export async function listStatusReactions(
     name: string;
     username: string;
     avatar_url: string | null;
+    verified_until: Date | null;
     reaction: string;
     reacted_at: Date;
   }>(
@@ -1154,6 +1164,7 @@ export async function listStatusReactions(
        u.name,
        u.username,
        u.avatar_url,
+       u.verified_until,
        sr.reaction,
        sr.created_at AS reacted_at
      FROM status_reactions sr
@@ -1171,6 +1182,8 @@ export async function listStatusReactions(
         name: row.name,
         username: row.username,
         avatarUrl: row.avatar_url,
+        isVerified: isVerifiedUntilActive(row.verified_until),
+        verifiedUntil: verifiedUntilToIso(row.verified_until),
       },
       reaction: row.reaction,
       reactedAt: new Date(row.reacted_at).toISOString(),

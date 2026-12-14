@@ -41,7 +41,8 @@ export const REQUIRED_TABLES = [
   "wallet_transactions",
   "withdrawal_requests",
   "payment_method_configs",
-  "wallet_deposit_requests",
+"wallet_deposit_requests",
+"verification_payment_requests",
   "schema_migrations",
 ] as const;
 
@@ -77,6 +78,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         role VARCHAR(20) NOT NULL DEFAULT 'member'
           CHECK (role IN ('admin', 'member')),
         is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+        verified_until TIMESTAMPTZ,
         last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -88,6 +90,10 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
           CHECK (role IN ('admin', 'member'));
       ALTER TABLE users
         ADD COLUMN IF NOT EXISTS is_verified BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS verified_until TIMESTAMPTZ;
+      CREATE INDEX IF NOT EXISTS idx_users_verified_until
+        ON users (verified_until);
       CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
       CREATE INDEX IF NOT EXISTS idx_users_name_lower ON users (LOWER(name));
     `,
@@ -1037,6 +1043,37 @@ Important: Send the money first, then submit this form.',
         ON wallet_deposit_requests (user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_wallet_deposit_requests_status_created
         ON wallet_deposit_requests (status, created_at DESC);
+    `,
+  },
+  {
+    table: "verification_payment_requests",
+    sql: `
+      CREATE TABLE IF NOT EXISTS verification_payment_requests (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        amount_poisha BIGINT NOT NULL CHECK (amount_poisha = 15000),
+        payment_method VARCHAR(20) NOT NULL CHECK (
+          payment_method IN ('bkash', 'nagad')
+        ),
+        transaction_id VARCHAR(64) NOT NULL UNIQUE,
+        status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (
+          status IN ('pending', 'approved', 'rejected')
+        ),
+        rejection_reason TEXT,
+        verified_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        verified_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_verification_payment_requests_user_created
+        ON verification_payment_requests (user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_verification_payment_requests_status_created
+        ON verification_payment_requests (status, created_at DESC);
+      UPDATE users u
+      SET verified_until = cs.expires_at
+      FROM creator_subscriptions cs
+      WHERE cs.user_id = u.id
+        AND u.verified_until IS NULL;
     `,
   },
   {

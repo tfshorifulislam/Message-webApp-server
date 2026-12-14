@@ -221,8 +221,14 @@ describe("subscription expiry and monetization integration", () => {
       .post("/api/subscription/purchase")
       .set(auth(expiredUser))
       .expect(200);
+    // `users.verified_until` is the badge source of truth; expiry is the
+    // same instant in both columns (every activation writes both).
     await pool.query(
       `UPDATE creator_subscriptions SET expires_at = NOW() - INTERVAL '1 day' WHERE user_id = $1`,
+      [expiredUser.id]
+    );
+    await pool.query(
+      `UPDATE users SET verified_until = NOW() - INTERVAL '1 day' WHERE id = $1`,
       [expiredUser.id]
     );
 

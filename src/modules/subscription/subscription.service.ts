@@ -12,6 +12,7 @@ import type {
   SubscriptionStatus,
   SubscriptionStatusResult,
 } from "./subscription.types";
+import { verifiedDaysRemaining, verifiedUntilToIso } from "./verified-status";
 
 const SUBSCRIPTION_PLAN: SubscriptionPlan = "verified_creator";
 const SUBSCRIPTION_AMOUNT_BDT = 150;
@@ -52,36 +53,44 @@ export function getSubscriptionPlan(): SubscriptionPlanInfo {
 export async function getSubscriptionStatus(
   userId: string
 ): Promise<SubscriptionStatusResult> {
-  const res = await query<SubscriptionRow>(
-    `SELECT id, user_id, plan, expires_at, created_at, updated_at
-     FROM creator_subscriptions WHERE user_id = $1`,
+  const res = await query<SubscriptionRow & { verified_until: Date | null }>(
+    `SELECT cs.id, cs.user_id, cs.plan, cs.expires_at, cs.created_at,
+            cs.updated_at, u.verified_until
+     FROM users u
+     LEFT JOIN creator_subscriptions cs ON cs.user_id = u.id
+     WHERE u.id = $1`,
     [userId]
   );
   const row = res.rows[0];
-  if (!row) {
+  const verifiedUntil = verifiedUntilToIso(row?.verified_until ?? null);
+
+  // `users.verified_until` is the source of truth for the badge expiry;
+  // `creator_subscriptions.expires_at` (written together with it by every
+  // activation path) is only a fallback for rows predating the column.
+  const effectiveExpiry =
+    row?.verified_until ?? row?.expires_at ?? null;
+
+  if (!effectiveExpiry) {
     return {
       plan: null,
       status: "expired",
       expiresAt: null,
+      verifiedUntil,
       isActive: false,
       daysRemaining: 0,
     };
   }
 
-  const now = new Date();
-  const expiresAt = row.expires_at;
-  const isActive = expiresAt > now;
+  const isActive = effectiveExpiry > new Date();
   const status: SubscriptionStatus = isActive ? "active" : "expired";
-  const daysRemaining = isActive
-    ? Math.max(0, Math.ceil((expiresAt.getTime() - now.getTime()) / 86_400_000))
-    : 0;
 
   return {
-    plan: row.plan,
+    plan: SUBSCRIPTION_PLAN,
     status,
-    expiresAt: expiresAt.toISOString(),
+    expiresAt: effectiveExpiry.toISOString(),
+    verifiedUntil,
     isActive,
-    daysRemaining,
+    daysRemaining: verifiedDaysRemaining(effectiveExpiry),
   };
 }
 
@@ -134,8 +143,24 @@ export async function purchaseSubscription(
       [userId]
     );
     const row = existing.rows[0];
-    const isCurrentlyActive = Boolean(row) && row.expires_at > now;
-    const baseExpiry = isCurrentlyActive ? row.expires_at : now;
+
+    // `users.verified_until` is kept in sync with the subscription expiry
+    // by every activation path; lock it here too and extend from the later
+    // of the two so an early renewal never loses remaining validity.
+    const lockedUser = await client.query<{ verified_until: Date | null }>(
+      "SELECT verified_until FROM users WHERE id = $1 FOR UPDATE",
+      [userId]
+    );
+    const verifiedUntil = lockedUser.rows[0]?.verified_until ?? null;
+
+    const activeExpiries = [row?.expires_at, verifiedUntil].filter(
+      (value): value is Date => value instanceof Date && value > now
+    );
+    const isCurrentlyActive = activeExpiries.length > 0;
+    const baseExpiry =
+      activeExpiries.length > 0
+        ? new Date(Math.max(...activeExpiries.map((d) => d.getTime())))
+        : now;
     const newExpiry = new Date(
       baseExpiry.getTime() + SUBSCRIPTION_DAYS * 86_400_000
     );
@@ -157,7 +182,12 @@ export async function purchaseSubscription(
          SET plan = EXCLUDED.plan,
              expires_at = EXCLUDED.expires_at,
              updated_at = NOW()`,
-      [userId, SUBSCRIPTION_PLAN, newExpiry]
+       [userId, SUBSCRIPTION_PLAN, newExpiry]
+    );
+
+    await client.query(
+      "UPDATE users SET verified_until = $2 WHERE id = $1",
+      [userId, newExpiry]
     );
 
     const debitInput: WalletDebitInput = {
@@ -174,6 +204,7 @@ export async function purchaseSubscription(
     return {
       status: "active",
       expiresAt: newExpiry.toISOString(),
+      verifiedUntil: newExpiry.toISOString(),
       balance: (currentBalance - amountPoisha) / 100,
       balancePoisha: currentBalance - amountPoisha,
       transactionId: debit.transactionId,

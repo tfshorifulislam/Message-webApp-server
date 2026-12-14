@@ -1,4 +1,5 @@
 import { query } from "../../config/database";
+import { isVerifiedUntilActive } from "../subscription/verified-status";
 import { AppError } from "../../utils/app-error";
 import type { DashboardInsights, DashboardPeriod } from "./dashboard.types";
 
@@ -78,8 +79,11 @@ export async function getDashboardInsights(
          AND mf.created_at < $3`,
       [userId, period.from, period.to]
     ),
-    query<{ is_verified: boolean }>(
-      "SELECT is_verified FROM users WHERE id = $1",
+    query<{ verified_until: Date | null; expires_at: Date | null }>(
+      `SELECT u.verified_until, cs.expires_at
+       FROM users u
+       LEFT JOIN creator_subscriptions cs ON cs.user_id = u.id
+       WHERE u.id = $1`,
       [userId]
     ),
   ]);
@@ -89,6 +93,12 @@ export async function getDashboardInsights(
     newMutuals: Number(mutualsRes.rows[0]?.count ?? 0),
     periodStart: period.from.toISOString(),
     periodEnd: period.to.toISOString(),
-    verified: Boolean(userRes.rows[0]?.is_verified),
+    // Effective verification only: the paid monthly subscription
+    // (`users.verified_until` in the future; legacy subscription row as
+    // fallback), never the admin `is_verified` flag. Expired
+    // subscriptions read as unverified on every request.
+    verified: isVerifiedUntilActive(
+      userRes.rows[0]?.verified_until ?? userRes.rows[0]?.expires_at ?? null
+    ),
   };
 }

@@ -3,6 +3,10 @@ import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
 import {
+  isVerifiedUntilActive,
+  verifiedUntilToIso,
+} from "../subscription/verified-status";
+import {
   OwnUserProfile,
   PublicUser,
   UpdateProfileInput,
@@ -57,6 +61,7 @@ interface UserRow {
   avatar_url: string | null;
   bio: string;
   privacy_settings?: unknown;
+  verified_until: Date | null;
   last_seen: Date;
   created_at: Date;
 }
@@ -73,6 +78,8 @@ function mapPublicUser(
     username: row.username,
     avatarUrl: row.avatar_url,
     bio: row.bio,
+    isVerified: isVerifiedUntilActive(row.verified_until),
+    verifiedUntil: verifiedUntilToIso(row.verified_until),
     online: isBlocked ? false : isUserOnline(row.id),
     lastSeen: isBlocked ? null : row.last_seen.toISOString(),
     ...(isBlocked
@@ -110,7 +117,7 @@ async function getMutualCountForUser(userId: string): Promise<number> {
 
 export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
   const result = await query<UserRow>(
-    `SELECT id, name, email, username, avatar_url, bio, privacy_settings, last_seen, created_at
+    `SELECT id, name, email, username, avatar_url, bio, privacy_settings, verified_until, last_seen, created_at
      FROM users
      WHERE id = $1 AND is_active = TRUE`,
     [userId]
@@ -166,7 +173,7 @@ export async function updateOwnProfile(
     `UPDATE users
      SET ${updates.join(", ")}, updated_at = NOW()
      WHERE id = $${values.length} AND is_active = TRUE
-     RETURNING id, name, email, username, avatar_url, bio, last_seen, created_at`,
+     RETURNING id, name, email, username, avatar_url, bio, verified_until, last_seen, created_at`,
     values
   );
 
@@ -191,7 +198,7 @@ export async function searchUsers(
 
   if (!cleaned) {
     const result = await query<UserRow>(
-      `SELECT id, name, email, username, avatar_url, bio, last_seen, created_at
+      `SELECT id, name, email, username, avatar_url, bio, verified_until, last_seen, created_at
        FROM users
        WHERE id != $1 AND is_active = TRUE
        ORDER BY last_seen DESC
@@ -205,7 +212,7 @@ export async function searchUsers(
 
   const pattern = `%${cleaned}%`;
   const result = await query<UserRow>(
-    `SELECT id, name, email, username, avatar_url, bio, last_seen, created_at
+    `SELECT id, name, email, username, avatar_url, bio, verified_until, last_seen, created_at
      FROM users
      WHERE id != $1
        AND is_active = TRUE
@@ -227,7 +234,7 @@ export async function getUserByUsername(
   currentUserId?: string
 ): Promise<PublicUser> {
   const result = await query<UserRow>(
-    `SELECT id, name, email, username, avatar_url, bio, last_seen, created_at
+    `SELECT id, name, email, username, avatar_url, bio, verified_until, last_seen, created_at
      FROM users
      WHERE LOWER(username) = LOWER($1) AND is_active = TRUE`,
     [username]
@@ -252,7 +259,7 @@ export async function getUserByUsername(
 export async function getRecentContacts(currentUserId: string): Promise<PublicUser[]> {
   const [result, blockMap] = await Promise.all([
     query<UserRow>(
-      `SELECT DISTINCT u.id, u.name, u.email, u.username, u.avatar_url, u.bio, u.last_seen, u.created_at,
+      `SELECT DISTINCT u.id, u.name, u.email, u.username, u.avatar_url, u.bio, u.verified_until, u.last_seen, u.created_at,
               c.updated_at AS conversation_updated_at
        FROM conversation_participants cp_self
        JOIN conversations c ON c.id = cp_self.conversation_id

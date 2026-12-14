@@ -3,6 +3,10 @@ import type { PoolClient } from "pg";
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
 import { AppError } from "../../utils/app-error";
+import {
+  isVerifiedUntilActive,
+  verifiedUntilToIso,
+} from "../subscription/verified-status";
 import { createCommentNotification } from "../notifications/notifications.service";
 import { sendPushToUsers } from "../notifications/push.service";
 import {
@@ -34,6 +38,7 @@ interface PostCommentRow {
   author_name: string | null;
   author_username: string | null;
   author_avatar_url: string | null;
+  author_verified_until: Date | null;
   reply_count: number | string;
   mentioned_users: Array<{ id: string; username: string }>;
 }
@@ -53,6 +58,7 @@ const COMMENT_SELECT = `
     u.name AS author_name,
     u.username AS author_username,
     u.avatar_url AS author_avatar_url,
+    u.verified_until AS author_verified_until,
     (
       SELECT COUNT(*)::int FROM post_comments r
       WHERE r.parent_comment_id = c.id
@@ -101,6 +107,8 @@ function mapCommentRow(row: PostCommentRow, viewerUserId: string): PostCommentIt
             name: row.author_name ?? "",
             username: row.author_username,
             avatarUrl: row.author_avatar_url,
+            isVerified: isVerifiedUntilActive(row.author_verified_until),
+            verifiedUntil: verifiedUntilToIso(row.author_verified_until),
           }
         : null,
     mentionedUsers: isDeleted ? [] : row.mentioned_users ?? [],

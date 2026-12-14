@@ -14,7 +14,8 @@ import type {
  *  3. At least 5 published reels. Reels in this app are video statuses
  *     (the Reels surface is the video-only status feed), so this counts
  *     the user's public, non-deleted video statuses.
- *  4. Verified account (`users.is_verified`).
+ *  4. Verified account (paid monthly Verified Profile subscription,
+ *     `users.verified_until` in the future).
  */
 export const REQUIRED_MUTUALS = 300;
 export const REQUIRED_ACCOUNT_AGE_DAYS = 90;
@@ -63,8 +64,8 @@ export async function getMonetizationEligibility(
        WHERE user_one_id = $1 OR user_two_id = $1`,
       [userId]
     ),
-    query<{ created_at: Date }>(
-      "SELECT created_at FROM users WHERE id = $1",
+    query<{ created_at: Date; verified_until: Date | null }>(
+      "SELECT created_at, verified_until FROM users WHERE id = $1",
       [userId]
     ),
     query<{ expires_at: Date }>(
@@ -85,14 +86,20 @@ export async function getMonetizationEligibility(
     ? Math.max(0, Math.floor((Date.now() - createdAt.getTime()) / DAY_MS))
     : 0;
   const subscriptionRow = subscriptionRes.rows[0];
-  // The monetization "verified" criterion is the paid Verified Creator
-  // subscription. Admin profile verification (users.is_verified) is
-  // preserved as a separate feature and is not a monetization criterion.
-  // Automatic expiry: a subscription is verified only while expires_at is
-  // in the future (backend UTC time), computed on every request.
+  // The monetization "verified" criterion is the paid monthly Verified
+  // Profile subscription. Admin profile verification (users.is_verified)
+  // is preserved as a separate feature and is not a monetization
+  // criterion. Automatic expiry: a subscription is verified only while
+  // its expiry is in the future (backend time), computed on every
+  // request. `users.verified_until` is the source of truth (kept in sync
+  // with the subscription row by every activation path); the subscription
+  // row is only a fallback for rows predating the column.
   const now = new Date();
+  const verifiedUntil = userRes.rows[0]?.verified_until ?? null;
   const isVerified =
-    Boolean(subscriptionRow) && subscriptionRow.expires_at > now;
+    verifiedUntil !== null
+      ? verifiedUntil > now
+      : Boolean(subscriptionRow) && subscriptionRow.expires_at > now;
   const reelCount = Number(reelsRes.rows[0]?.count ?? 0);
 
   const criteria: MonetizationCriterion[] = [
