@@ -36,8 +36,7 @@ export const REQUIRED_TABLES = [
   "ad_impressions",
   "ad_clicks",
   "monetization_requests",
-  "user_activity_sessions",
-  "user_daily_active_seconds",
+  "creator_subscriptions",
   "wallets",
   "wallet_transactions",
   "withdrawal_requests",
@@ -858,43 +857,21 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
     `,
   },
   {
-    table: "user_activity_sessions",
+    table: "creator_subscriptions",
     sql: `
-      CREATE TABLE IF NOT EXISTS user_activity_sessions (
+      CREATE TABLE IF NOT EXISTS creator_subscriptions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        status VARCHAR(20) NOT NULL DEFAULT 'open' CHECK (
-          status IN ('open', 'ended', 'superseded')
-        ),
-        credited_seconds INTEGER NOT NULL DEFAULT 0 CHECK (credited_seconds >= 0),
-        last_sequence BIGINT NOT NULL DEFAULT 0 CHECK (last_sequence >= 0),
-        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        last_heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        ended_at TIMESTAMPTZ,
+        user_id UUID NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+        plan VARCHAR(40) NOT NULL DEFAULT 'verified_creator'
+          CHECK (plan IN ('verified_creator')),
+        expires_at TIMESTAMPTZ NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_user_activity_sessions_user_open_unique
-        ON user_activity_sessions (user_id)
-        WHERE status = 'open';
-      CREATE INDEX IF NOT EXISTS idx_user_activity_sessions_user_started
-        ON user_activity_sessions (user_id, started_at DESC);
-    `,
-  },
-  {
-    table: "user_daily_active_seconds",
-    sql: `
-      CREATE TABLE IF NOT EXISTS user_daily_active_seconds (
-        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        activity_date DATE NOT NULL,
-        credited_seconds INTEGER NOT NULL DEFAULT 0 CHECK (credited_seconds >= 0),
-        qualified_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        PRIMARY KEY (user_id, activity_date)
-      );
-      CREATE INDEX IF NOT EXISTS idx_user_daily_active_seconds_user_date
-        ON user_daily_active_seconds (user_id, activity_date DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_creator_subscriptions_user_unique
+        ON creator_subscriptions (user_id);
+      CREATE INDEX IF NOT EXISTS idx_creator_subscriptions_expires_at
+        ON creator_subscriptions (expires_at);
     `,
   },
   {
@@ -918,7 +895,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         kind VARCHAR(10) NOT NULL CHECK (kind IN ('credit', 'debit')),
         category VARCHAR(30) NOT NULL CHECK (
-          category IN ('withdrawal', 'refund', 'admin_credit', 'ad_campaign')
+          category IN ('withdrawal', 'refund', 'admin_credit', 'ad_campaign', 'subscription')
         ),
         title VARCHAR(120) NOT NULL,
         amount_poisha BIGINT NOT NULL CHECK (amount_poisha > 0),
@@ -937,6 +914,12 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ON wallet_transactions (user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_wallet_transactions_wallet_created
         ON wallet_transactions (wallet_id, created_at DESC);
+      ALTER TABLE wallet_transactions
+        DROP CONSTRAINT IF EXISTS wallet_transactions_category_check;
+      ALTER TABLE wallet_transactions
+        ADD CONSTRAINT wallet_transactions_category_check CHECK (
+          category IN ('withdrawal', 'refund', 'admin_credit', 'ad_campaign', 'subscription')
+        );
     `,
   },
   {

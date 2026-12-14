@@ -5,7 +5,8 @@ export type WalletTransactionCategory =
   | "withdrawal"
   | "refund"
   | "admin_credit"
-  | "ad_campaign";
+  | "ad_campaign"
+  | "subscription";
 export type WalletTransactionStatus =
   | "pending"
   | "completed"

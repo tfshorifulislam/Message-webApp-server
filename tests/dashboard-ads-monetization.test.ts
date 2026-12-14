@@ -1,4 +1,4 @@
-import request from "supertest";
+﻿import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app";
 import { closeDatabasePool, pool } from "../src/config/database";
@@ -66,10 +66,6 @@ beforeAll(async () => {
   users.other = await createUser("other");
   users.admin = await createUser("admin");
   users.eligible = await createUser("eligible");
-  users.heartbeat = await createUser("heartbeat");
-  users.multiSession = await createUser("multisession");
-  users.windowUser = await createUser("windowuser");
-  users.eventsOnly = await createUser("eventsonly");
 
   await pool.query("UPDATE users SET role = 'admin' WHERE id = $1", [
     users.admin.id,
@@ -101,13 +97,12 @@ beforeAll(async () => {
   adPostId = await createPost(users.advertiser, "text", "promoted post");
   organicPostId = await createPost(users.other, "text", "organic post");
 
-  // Monetization fixtures for the eligible user: 200-day-old account,
-  // 1,000 mutuals, 5 public videos, and exactly 10 qualifying active
-  // days (UTC) inside the trailing 30-day window. A 59-minute day and a
-  // qualifying day 31 days ago must NOT add to the count, and neither
-  // must the activity-event posts created below.
+  // Monetization fixtures for the eligible user: 200-day-old account
+  // (>= 90 days), 1,000 mutuals (>= 300), 5 public videos/reels, and a
+  // verified account â€” all four current criteria met.
   await pool.query(
-    `UPDATE users SET created_at = NOW() - INTERVAL '200 days'
+    `UPDATE users SET created_at = NOW() - INTERVAL '200 days',
+                        is_verified = TRUE
      WHERE id = $1`,
     [users.eligible.id]
   );
@@ -130,26 +125,15 @@ beforeAll(async () => {
   for (let i = 0; i < 5; i += 1) {
     await createPost(users.eligible, "video", `eligible video ${i}`);
   }
+
+  // The monetization "verified" criterion is now the paid Verified
+  // Creator subscription. Give the eligible user an active 30-day
+  // subscription so all four criteria can be met.
   await pool.query(
-    `INSERT INTO user_daily_active_seconds
-       (user_id, activity_date, credited_seconds, qualified_at)
-     SELECT $1,
-            (NOW() AT TIME ZONE 'UTC')::date - g,
-            3600,
-            NOW()
-     FROM generate_series(0, 9) AS g`,
+    `INSERT INTO creator_subscriptions (user_id, expires_at)
+     VALUES ($1, NOW() + INTERVAL '30 days')`,
     [users.eligible.id]
   );
-  await pool.query(
-    `INSERT INTO user_daily_active_seconds
-       (user_id, activity_date, credited_seconds)
-     VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date - 10, 3599),
-            ($1, (NOW() AT TIME ZONE 'UTC')::date - 31, 3600)`,
-    [users.eligible.id]
-  );
-  for (let i = 0; i < 10; i += 1) {
-    await createPost(users.eligible, "text", `eligible noise event ${i}`);
-  }
 });
 
 afterAll(async () => {
@@ -423,9 +407,12 @@ describe("monetization", () => {
       .expect(200);
     expect(res.body.data.eligible).toBe(false);
     expect(res.body.data.mutuals).toBe(1); // the dashboard fixture mutual
-    expect(res.body.data.requiredMutuals).toBeGreaterThan(1);
-    expect(res.body.data.activeDays).toBe(0);
-    expect(res.body.data.requiredActiveDays).toBe(10);
+    expect(res.body.data.requiredMutuals).toBe(300);
+    expect(res.body.data.requiredAccountAgeDays).toBe(90);
+    expect(res.body.data.reelCount).toBe(0);
+    expect(res.body.data.requiredReelCount).toBe(5);
+    expect(res.body.data.isVerified).toBe(false);
+    expect(res.body.data).not.toHaveProperty("activeDays");
     expect(res.body.data).not.toHaveProperty("isActiveUser");
     expect(res.body.data.criteria).toHaveLength(4);
     expect(
@@ -433,13 +420,22 @@ describe("monetization", () => {
         (c: { key: string }) => c.key === "account_age"
       )?.met
     ).toBe(false);
-    const activeDaysCriterion = res.body.data.criteria.find(
-      (c: { key: string }) => c.key === "active_days"
+    const reelsCriterion = res.body.data.criteria.find(
+      (c: { key: string }) => c.key === "reels"
     );
-    expect(activeDaysCriterion).toMatchObject({
-      label: "Active Days: 0/10",
+    expect(reelsCriterion).toMatchObject({
+      label: "5 Reels",
       current: 0,
-      required: 10,
+      required: 5,
+      met: false,
+    });
+    const verifiedCriterion = res.body.data.criteria.find(
+      (c: { key: string }) => c.key === "verified"
+    );
+    expect(verifiedCriterion).toMatchObject({
+      label: "Verified Account",
+      current: 0,
+      required: 1,
       met: false,
     });
   });
@@ -457,22 +453,29 @@ describe("monetization", () => {
       .set(auth(users.eligible))
       .expect(200);
     expect(res.body.data.mutuals).toBe(1000);
+    expect(res.body.data.requiredMutuals).toBe(300);
     expect(res.body.data.accountAgeDays).toBeGreaterThanOrEqual(180);
-    expect(res.body.data.videoCount).toBe(5);
-    // Exactly the 10 seeded qualifying days count: the 59-minute day,
-    // the day 31 days ago, and the 10 text posts contribute nothing.
-    expect(res.body.data.activeDays).toBe(10);
-    expect(res.body.data.requiredActiveDays).toBe(10);
-    expect(res.body.data.activeDaysWindowDays).toBe(30);
-    expect(res.body.data.activeDayRequiredSeconds).toBe(3600);
-    expect(res.body.data.todayActiveSeconds).toBe(3600);
-    expect(res.body.data.todayQualified).toBe(true);
+    expect(res.body.data.requiredAccountAgeDays).toBe(90);
+    expect(res.body.data.reelCount).toBe(5);
+    expect(res.body.data.requiredReelCount).toBe(5);
+    expect(res.body.data.isVerified).toBe(true);
+    expect(res.body.data).not.toHaveProperty("activeDays");
     expect(res.body.data).not.toHaveProperty("isActiveUser");
     expect(
       res.body.data.criteria.find(
-        (c: { key: string }) => c.key === "active_days"
+        (c: { key: string }) => c.key === "reels"
       )
-    ).toMatchObject({ label: "Active Days: 10/10", met: true });
+    ).toMatchObject({ label: "5 Reels", current: 5, required: 5, met: true });
+    expect(
+      res.body.data.criteria.find(
+        (c: { key: string }) => c.key === "verified"
+      )
+    ).toMatchObject({
+      label: "Verified Account",
+      current: 1,
+      required: 1,
+      met: true,
+    });
     expect(res.body.data.eligible).toBe(true);
   });
 
@@ -541,248 +544,3 @@ describe("monetization", () => {
   });
 });
 
-describe("monetization active days (foreground heartbeats)", () => {
-  // Simulates server wall-clock time passing between heartbeats. The
-  // client API itself never sends durations or timestamps.
-  async function backdateSession(sessionId: string, seconds: number) {
-    await pool.query(
-      `UPDATE user_activity_sessions
-       SET last_heartbeat_at = NOW() - make_interval(secs => $2::double precision)
-       WHERE id = $1`,
-      [sessionId, seconds]
-    );
-  }
-
-  async function startSession(user: TestUser): Promise<string> {
-    const res = await request(app)
-      .post("/api/monetization/activity/session/start")
-      .set(auth(user))
-      .send({})
-      .expect(201);
-    expect(res.body.data.status).toBe("open");
-    expect(res.body.data.creditedSeconds).toBe(0);
-    return res.body.data.sessionId as string;
-  }
-
-  function heartbeat(
-    user: TestUser,
-    body: Record<string, unknown>,
-    expectedStatus = 200
-  ) {
-    return request(app)
-      .post("/api/monetization/activity/heartbeat")
-      .set(auth(user))
-      .send(body)
-      .expect(expectedStatus);
-  }
-
-  it("requires authentication for activity endpoints", async () => {
-    await request(app)
-      .post("/api/monetization/activity/session/start")
-      .send({})
-      .expect(401);
-    await request(app)
-      .post("/api/monetization/activity/heartbeat")
-      .send({
-        sessionId: "123e4567-e89b-12d3-a456-426614174000",
-        sequence: 1,
-      })
-      .expect(401);
-  });
-
-  it("does not count posts, reactions, or last_seen as active days", async () => {
-    for (let i = 0; i < 12; i += 1) {
-      await createPost(users.eventsOnly, "text", `noise post ${i}`);
-    }
-    const targetPostId = await createPost(
-      users.owner,
-      "text",
-      "reaction target"
-    );
-    await pool.query(
-      `INSERT INTO status_reactions (status_id, user_id)
-       VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-      [targetPostId, users.eventsOnly.id]
-    );
-
-    const res = await request(app)
-      .get("/api/monetization/eligibility")
-      .set(auth(users.eventsOnly))
-      .expect(200);
-    expect(res.body.data.activeDays).toBe(0);
-    expect(res.body.data.todayActiveSeconds).toBe(0);
-  });
-
-  it("credits only server-measured elapsed time, capped per heartbeat", async () => {
-    const sessionId = await startSession(users.heartbeat);
-
-    const first = await heartbeat(users.heartbeat, { sessionId, sequence: 1 });
-    expect(first.body.data.creditedSeconds).toBeLessThanOrEqual(5);
-    expect(first.body.data.todayQualified).toBe(false);
-
-    await backdateSession(sessionId, 30);
-    const second = await heartbeat(users.heartbeat, {
-      sessionId,
-      sequence: 2,
-    });
-    expect(second.body.data.creditedSeconds).toBeGreaterThanOrEqual(29);
-    expect(second.body.data.creditedSeconds).toBeLessThanOrEqual(31);
-    expect(second.body.data.todayActiveSeconds).toBeGreaterThanOrEqual(29);
-
-    // A one-hour gap (background/killed app) earns at most the 60s cap.
-    await backdateSession(sessionId, 3600);
-    const third = await heartbeat(users.heartbeat, {
-      sessionId,
-      sequence: 3,
-    });
-    expect(third.body.data.creditedSeconds).toBe(60);
-
-    // Replayed sequence numbers are rejected and credit nothing.
-    await heartbeat(users.heartbeat, { sessionId, sequence: 3 }, 409);
-
-    // Client-claimed durations are rejected outright.
-    await heartbeat(
-      users.heartbeat,
-      { sessionId, sequence: 4, durationSeconds: 3600 },
-      400
-    );
-
-    // Idle foreground time (no interaction) credits zero.
-    await backdateSession(sessionId, 30);
-    const idle = await heartbeat(users.heartbeat, {
-      sessionId,
-      sequence: 4,
-      interactive: false,
-    });
-    expect(idle.body.data.creditedSeconds).toBe(0);
-
-    // Accumulate the rest of today's hour across further heartbeats:
-    // multiple intervals/sessions on one day reach 60 minutes together.
-    await pool.query(
-      `UPDATE user_daily_active_seconds SET credited_seconds = 3540
-       WHERE user_id = $1
-         AND activity_date = (NOW() AT TIME ZONE 'UTC')::date`,
-      [users.heartbeat.id]
-    );
-    await backdateSession(sessionId, 30);
-    const partial = await heartbeat(users.heartbeat, {
-      sessionId,
-      sequence: 5,
-    });
-    expect(partial.body.data.todayQualified).toBe(false);
-
-    await backdateSession(sessionId, 60);
-    const qualified = await heartbeat(users.heartbeat, {
-      sessionId,
-      sequence: 6,
-    });
-    expect(qualified.body.data.todayActiveSeconds).toBe(3600);
-    expect(qualified.body.data.todayQualified).toBe(true);
-    expect(qualified.body.data.activeDays).toBe(1);
-
-    // Further heartbeats the same day never create a second active day.
-    const extra = await heartbeat(users.heartbeat, {
-      sessionId,
-      sequence: 7,
-    });
-    expect(extra.body.data.todayActiveSeconds).toBe(3600);
-    expect(extra.body.data.activeDays).toBe(1);
-
-    const eligibility = await request(app)
-      .get("/api/monetization/eligibility")
-      .set(auth(users.heartbeat))
-      .expect(200);
-    expect(eligibility.body.data.activeDays).toBe(1);
-    expect(
-      eligibility.body.data.criteria.find(
-        (c: { key: string }) => c.key === "active_days"
-      )?.label
-    ).toBe("Active Days: 1/10");
-  });
-
-  it("accumulates across sessions, supersedes the open session, and ends idempotently", async () => {
-    await pool.query(
-      `INSERT INTO user_daily_active_seconds
-         (user_id, activity_date, credited_seconds)
-       VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date, 1800)
-       ON CONFLICT (user_id, activity_date) DO NOTHING`,
-      [users.multiSession.id]
-    );
-
-    const firstSessionId = await startSession(users.multiSession);
-    await backdateSession(firstSessionId, 30);
-    const firstBeat = await heartbeat(users.multiSession, {
-      sessionId: firstSessionId,
-      sequence: 1,
-    });
-    expect(firstBeat.body.data.todayActiveSeconds).toBeGreaterThanOrEqual(1829);
-
-    // Starting a new session supersedes the previous open one.
-    const secondSessionId = await startSession(users.multiSession);
-    await heartbeat(
-      users.multiSession,
-      { sessionId: firstSessionId, sequence: 2 },
-      409
-    );
-
-    await backdateSession(secondSessionId, 30);
-    const secondBeat = await heartbeat(users.multiSession, {
-      sessionId: secondSessionId,
-      sequence: 1,
-    });
-    expect(secondBeat.body.data.todayActiveSeconds).toBeGreaterThanOrEqual(1859);
-
-    const ended = await request(app)
-      .post("/api/monetization/activity/session/end")
-      .set(auth(users.multiSession))
-      .send({ sessionId: secondSessionId, sequence: 2 })
-      .expect(200);
-    expect(ended.body.data.status).toBe("ended");
-
-    const endedAgain = await request(app)
-      .post("/api/monetization/activity/session/end")
-      .set(auth(users.multiSession))
-      .send({ sessionId: secondSessionId })
-      .expect(200);
-    expect(endedAgain.body.data.creditedSeconds).toBe(0);
-
-    await heartbeat(
-      users.multiSession,
-      { sessionId: secondSessionId, sequence: 3 },
-      409
-    );
-
-    // Another user cannot heartbeat someone else's session.
-    await heartbeat(users.owner, { sessionId: secondSessionId, sequence: 1 }, 404);
-  });
-
-  it("counts the trailing-window boundary day and excludes older or short days", async () => {
-    await pool.query(
-      `INSERT INTO user_daily_active_seconds
-         (user_id, activity_date, credited_seconds)
-       VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date - 29, 3600),
-              ($1, (NOW() AT TIME ZONE 'UTC')::date - 30, 3600),
-              ($1, (NOW() AT TIME ZONE 'UTC')::date - 1, 3599),
-              ($1, (NOW() AT TIME ZONE 'UTC')::date - 2, 3600)`,
-      [users.windowUser.id]
-    );
-
-    const res = await request(app)
-      .get("/api/monetization/eligibility")
-      .set(auth(users.windowUser))
-      .expect(200);
-    // today-29 (boundary, inside) + today-2 qualify; today-30 is outside
-    // the trailing 30 days and the 3599s day is below 60 minutes.
-    expect(res.body.data.activeDays).toBe(2);
-
-    // The (user_id, activity_date) primary key blocks duplicate rows.
-    await expect(
-      pool.query(
-        `INSERT INTO user_daily_active_seconds
-           (user_id, activity_date, credited_seconds)
-         VALUES ($1, (NOW() AT TIME ZONE 'UTC')::date - 2, 3600)`,
-        [users.windowUser.id]
-      )
-    ).rejects.toMatchObject({ code: "23505" });
-  });
-});
