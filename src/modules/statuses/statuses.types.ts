@@ -40,8 +40,10 @@ export interface StatusItem {
   expiresAt: string | null;
   createdAt: string;
   reactionCount: number;
+  repostCount: number;
   commentCount: number;
   reactedByMe: boolean;
+  repostedByMe: boolean;
   music: StatusMusicSelection | null;
   author: StatusAuthor;
 }

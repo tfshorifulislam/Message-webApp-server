@@ -16,6 +16,7 @@ import {
   markStatusViewed,
   sharePublicStatus,
   toggleStatusLoveReaction,
+  toggleStatusRepost,
 } from "./statuses.service";
 
 export const createTextStatusHandler = asyncHandler(
@@ -231,6 +232,42 @@ export const toggleStatusReactionHandler = asyncHandler(
       authUser.id,
       desiredReacted
     );
+
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const toggleStatusRepostHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = String(req.params.statusId);
+    const desiredReposted =
+      typeof req.body?.reposted === "boolean"
+        ? req.body.reposted
+        : typeof req.body?.repost === "boolean"
+          ? req.body.repost
+          : undefined;
+    const result = await toggleStatusRepost(
+      statusId,
+      authUser.id,
+      desiredReposted
+    );
+
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const undoStatusRepostHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = String(req.params.statusId);
+    const result = await toggleStatusRepost(statusId, authUser.id, false);
 
     res.status(200).json({
       success: true,

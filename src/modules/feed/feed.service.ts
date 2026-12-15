@@ -235,7 +235,12 @@ const STATUS_SELECT_COLUMNS = `
   EXISTS (
     SELECT 1 FROM status_reactions sr2
     WHERE sr2.status_id = s.id AND sr2.user_id = $1
-  ) AS reacted_by_me`;
+  ) AS reacted_by_me,
+  (SELECT COUNT(*)::int FROM status_reposts srp WHERE srp.status_id = s.id) AS repost_count,
+  EXISTS (
+    SELECT 1 FROM status_reposts srp2
+    WHERE srp2.status_id = s.id AND srp2.user_id = $1
+  ) AS reposted_by_me`;
 
 /** Eligibility shared by feed candidates and hide checks. */
 const FEED_ELIGIBILITY = `

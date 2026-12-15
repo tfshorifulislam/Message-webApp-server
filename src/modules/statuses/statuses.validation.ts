@@ -57,6 +57,16 @@ export const toggleStatusReactionSchema = z.object({
   reacted: z.boolean().optional(),
 });
 
+// Body is optional: POST without a desired state toggles the repost.
+// `repost` is accepted as an alias of `reposted`.
+export const toggleStatusRepostSchema = z
+  .object({
+    reposted: z.boolean().optional(),
+    repost: z.boolean().optional(),
+  })
+  .optional()
+  .default({});
+
 export const listStatusReactionsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: z.coerce.number().int().min(1).max(100).optional().default(30),

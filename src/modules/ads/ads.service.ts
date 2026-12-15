@@ -595,6 +595,10 @@ export async function listMyEligiblePosts(
           WHERE sr.status_id = s.id) AS reaction_count,
          EXISTS (SELECT 1 FROM status_reactions sr2
                  WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me,
+         (SELECT COUNT(*)::int FROM status_reposts srp
+          WHERE srp.status_id = s.id) AS repost_count,
+         EXISTS (SELECT 1 FROM status_reposts srp2
+                 WHERE srp2.status_id = s.id AND srp2.user_id = $1) AS reposted_by_me,
          EXISTS (SELECT 1 FROM ad_campaigns c
                  WHERE c.post_id = s.id
                    AND c.status IN ('pending', 'active', 'paused'))
@@ -674,7 +678,12 @@ const SPONSORED_SELECT_COLUMNS = `
   EXISTS (
     SELECT 1 FROM status_reactions sr2
     WHERE sr2.status_id = s.id AND sr2.user_id = $1
-  ) AS reacted_by_me`;
+  ) AS reacted_by_me,
+  (SELECT COUNT(*)::int FROM status_reposts srp WHERE srp.status_id = s.id) AS repost_count,
+  EXISTS (
+    SELECT 1 FROM status_reposts srp2
+    WHERE srp2.status_id = s.id AND srp2.user_id = $1
+  ) AS reposted_by_me`;
 
 /**
  * Eligible sponsored candidates for a viewer: approved (active),

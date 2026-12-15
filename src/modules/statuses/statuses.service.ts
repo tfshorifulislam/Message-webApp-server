@@ -116,8 +116,10 @@ export interface StatusRow {
   author_avatar_url: string | null;
   author_verified_until?: Date | null;
   reaction_count?: number | string;
+  repost_count?: number | string;
   comment_count?: number | string;
   reacted_by_me?: boolean;
+  reposted_by_me?: boolean;
   music_track_id?: string | null;
   music_start_seconds?: number | null;
   music_end_seconds?: number | null;
@@ -205,8 +207,10 @@ export function mapStatusRow(row: StatusRow): StatusItem {
     expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
     createdAt: row.created_at.toISOString(),
     reactionCount: Number(row.reaction_count ?? 0),
+    repostCount: Number(row.repost_count ?? 0),
     commentCount: Number(row.comment_count ?? 0),
     reactedByMe: Boolean(row.reacted_by_me),
+    repostedByMe: Boolean(row.reposted_by_me),
     music,
     author: {
       id: row.user_id,
@@ -443,6 +447,9 @@ export async function listPublicStatuses(options: {
   const reactedExpr = viewerUserId
     ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $${listParams.push(viewerUserId)})`
     : "FALSE";
+  const repostedExpr = viewerUserId
+    ? `EXISTS (SELECT 1 FROM status_reposts srp2 WHERE srp2.status_id = s.id AND srp2.user_id = $${listParams.push(viewerUserId)})`
+    : "FALSE";
 
   const rowsRes = await query<StatusRow>(
     `SELECT
@@ -485,7 +492,9 @@ export async function listPublicStatuses(options: {
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
-       ${reactedExpr} AS reacted_by_me
+       ${reactedExpr} AS reacted_by_me,
+       (SELECT COUNT(*)::int FROM status_reposts srp WHERE srp.status_id = s.id) AS repost_count,
+       ${repostedExpr} AS reposted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
@@ -548,7 +557,9 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
-       EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me
+       EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me,
+       (SELECT COUNT(*)::int FROM status_reposts srp WHERE srp.status_id = s.id) AS repost_count,
+       EXISTS (SELECT 1 FROM status_reposts srp2 WHERE srp2.status_id = s.id AND srp2.user_id = $1) AS reposted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
      LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
@@ -569,6 +580,9 @@ export async function getStatusById(
   const params: unknown[] = [statusId];
   const reactedExpr = viewerUserId
     ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $${params.push(viewerUserId)})`
+    : "FALSE";
+  const repostedExpr = viewerUserId
+    ? `EXISTS (SELECT 1 FROM status_reposts srp2 WHERE srp2.status_id = s.id AND srp2.user_id = $${params.push(viewerUserId)})`
     : "FALSE";
 
   const res = await query<StatusRow>(
@@ -612,7 +626,9 @@ export async function getStatusById(
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
-       ${reactedExpr} AS reacted_by_me
+       ${reactedExpr} AS reacted_by_me,
+       (SELECT COUNT(*)::int FROM status_reposts srp WHERE srp.status_id = s.id) AS repost_count,
+       ${repostedExpr} AS reposted_by_me
       FROM user_statuses s
       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
       LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
@@ -992,6 +1008,92 @@ export async function toggleStatusLoveReaction(
     statusId,
     reactionCount,
     reactedByMe,
+  };
+}
+
+/**
+ * Repost toggle shared by Status (text/image) and Reels (video) posts —
+ * both are `user_statuses` rows, so one endpoint serves both pages.
+ * One row per (status, user) in `status_reposts` (PK) prevents duplicate
+ * reposts; omitting `desiredReposted` toggles, `true`/`false` set the
+ * state idempotently. The status is resolved through getStatusById first,
+ * preserving the existing 404 behavior for missing/deleted/expired or
+ * inaccessible posts.
+ */
+export async function toggleStatusRepost(
+  statusId: string,
+  userId: string,
+  desiredReposted?: boolean
+): Promise<{
+  statusId: string;
+  reposted: boolean;
+  repostedByMe: boolean;
+  isReposted: boolean;
+  repostCount: number;
+}> {
+  await getStatusById(statusId, userId);
+
+  await withTransaction(async (client) => {
+    const insertRepost = () =>
+      client.query(
+        `INSERT INTO status_reposts (status_id, user_id)
+         VALUES ($1, $2)
+         ON CONFLICT (status_id, user_id) DO NOTHING`,
+        [statusId, userId]
+      );
+
+    if (desiredReposted === true) {
+      await insertRepost();
+    } else if (desiredReposted === false) {
+      await client.query(
+        `DELETE FROM status_reposts
+         WHERE status_id = $1 AND user_id = $2`,
+        [statusId, userId]
+      );
+    } else {
+      const deleted = await client.query(
+        `DELETE FROM status_reposts
+         WHERE status_id = $1 AND user_id = $2
+         RETURNING status_id`,
+        [statusId, userId]
+      );
+      if (!deleted.rowCount || deleted.rowCount === 0) {
+        await insertRepost();
+      }
+    }
+  });
+
+  const summary = await query<{
+    repost_count: number | string;
+    reposted_by_me: boolean;
+  }>(
+    `SELECT
+       COUNT(*)::int AS repost_count,
+       EXISTS (
+         SELECT 1 FROM status_reposts
+         WHERE status_id = $1 AND user_id = $2
+       ) AS reposted_by_me
+     FROM status_reposts
+     WHERE status_id = $1`,
+    [statusId, userId]
+  );
+
+  const repostCount = Number(summary.rows[0]?.repost_count ?? 0);
+  const repostedByMe = Boolean(summary.rows[0]?.reposted_by_me);
+
+  getSocketIO()?.emit("status:repost:updated", {
+    statusId,
+    repostCount,
+    userId,
+    reposted: repostedByMe,
+  });
+
+  return {
+    statusId,
+    reposted: repostedByMe,
+    repostedByMe,
+    isReposted: repostedByMe,
+    repostCount,
   };
 }
 

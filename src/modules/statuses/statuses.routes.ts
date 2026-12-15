@@ -16,6 +16,8 @@ import {
   markStatusViewedHandler,
   shareStatusHandler,
   toggleStatusReactionHandler,
+  toggleStatusRepostHandler,
+  undoStatusRepostHandler,
 } from "./statuses.controller";
 import {
   authorizeVideoStatusSchema,
@@ -26,6 +28,7 @@ import {
   shareStatusSchema,
   statusIdParamSchema,
   toggleStatusReactionSchema,
+  toggleStatusRepostSchema,
   uploadImageStatusQuerySchema,
 } from "./statuses.validation";
 
@@ -100,6 +103,20 @@ router.post(
   "/:statusId/reaction",
   validate({ params: statusIdParamSchema, body: toggleStatusReactionSchema }),
   toggleStatusReactionHandler
+);
+
+// Repost toggle for both Status and Reels (video) posts. POST toggles
+// (or sets state via `{ reposted }`); DELETE explicitly undoes a repost.
+router.post(
+  "/:statusId/repost",
+  validate({ params: statusIdParamSchema, body: toggleStatusRepostSchema }),
+  toggleStatusRepostHandler
+);
+
+router.delete(
+  "/:statusId/repost",
+  validate({ params: statusIdParamSchema }),
+  undoStatusRepostHandler
 );
 
 // Record a Day view (per-user viewed state for the story strip rings).

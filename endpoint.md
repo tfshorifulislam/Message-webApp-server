@@ -892,6 +892,35 @@ Socket: `post:comment:updated` (broadcast) —
 
 ---
 
+### 67. Repost Status / Reel
+
+One endpoint for both the Status page (text/image posts) and Reels
+(video posts) — both are `user_statuses` rows. Authentication required.
+One repost per user per post (duplicate reposts are idempotent, never
+double-counted). Missing, deleted, expired, or inaccessible posts return
+`404 STATUS_NOT_FOUND`.
+
+#### POST /api/statuses/:statusId/repost
+
+Toggles the caller's repost. Optional body `{ reposted: boolean }`
+(`repost` alias accepted) sets the state explicitly/idempotently;
+no body toggles.
+
+#### DELETE /api/statuses/:statusId/repost
+
+Explicitly undoes the caller's repost (idempotent).
+
+Response (`200 OK`):
+```json
+{ "success": true, "data": { "statusId": "uuid", "reposted": true, "repostedByMe": true, "isReposted": true, "repostCount": 3 } }
+```
+
+Status/feed/reel items also expose `repostCount` and `repostedByMe`
+(viewer-specific). Socket: `status:repost:updated` (broadcast) —
+`{ statusId, repostCount, userId, reposted }`.
+
+---
+
 ## Socket.IO Events
 
 **Connection URL:** `http://localhost:8000` (or `BACKEND_URL`)  
