@@ -37,18 +37,31 @@ import {
  * Personalized feed over existing statuses.
  *
  * Candidate generation is bounded: the newest MUTUAL_CANDIDATE_LIMIT posts
- * from mutual friends plus the newest PUBLIC_CANDIDATE_LIMIT public posts
- * are fetched with two indexed, eligibility-filtered queries, enriched with
- * a bounded slice of the viewer's reaction history, then scored and ranked
- * in process. The store stays stateless (Postgres only), so this maps
- * cleanly onto a future Redis/Kafka serving path.
+ * from mutual friends, the newest PUBLIC_CANDIDATE_LIMIT public posts, and
+ * the newest REPOST_CANDIDATE_LIMIT reposts (by other users) are fetched
+ * with indexed, eligibility-filtered queries, enriched with a bounded
+ * slice of the viewer's reaction history, then scored and ranked in
+ * process. Reposted posts keep their original author/content/media and
+ * are de-duplicated against the original post so each post appears once.
+ * The store stays stateless (Postgres only), so this maps cleanly onto a
+ * future Redis/Kafka serving path.
  */
 
 export const MUTUAL_CANDIDATE_LIMIT = 150;
 export const PUBLIC_CANDIDATE_LIMIT = 200;
+export const REPOST_CANDIDATE_LIMIT = 200;
 export const VIEWER_HISTORY_LIMIT = 500;
 
-type FeedCandidateRow = StatusRow & { is_mutual: boolean };
+type FeedCandidateRow = StatusRow & {
+  is_mutual: boolean;
+  /** Repost attribution; NULL columns for original (non-repost) rows. */
+  reposter_id: string | null;
+  reposter_name: string | null;
+  reposter_username: string | null;
+  reposter_avatar_url: string | null;
+  reposted_at: Date | null;
+  is_repost: boolean;
+};
 
 interface RankedEntry {
   item: FeedItem;
@@ -257,6 +270,69 @@ const FEED_ELIGIBILITY = `
       )
   )`;
 
+/** Posts the viewer hid never surface — as originals or via reposts. */
+const FEED_NOT_HIDDEN = `
+  AND NOT EXISTS (
+    SELECT 1 FROM feed_hidden_posts fh WHERE fh.user_id = $1 AND fh.status_id = s.id
+  )`;
+
+/** Posts with a live sponsored campaign are delivered as sponsored only. */
+const FEED_NOT_LIVE_CAMPAIGN = `
+  AND NOT EXISTS (
+    SELECT 1 FROM ad_campaigns ac
+    WHERE ac.post_id = s.id AND ac.status = 'active'
+      AND ac.start_at <= NOW() AND ac.end_at > NOW()
+      AND (SELECT COUNT(*) FROM ad_impressions ai3
+           WHERE ai3.campaign_id = ac.id) < ac.budget
+  )`;
+
+/** Reposter columns for original-post branches (no repost attribution). */
+const NO_REPOST_ATTRIBUTION = `
+  , NULL::uuid AS reposter_id
+  , NULL::text AS reposter_name
+  , NULL::text AS reposter_username
+  , NULL::text AS reposter_avatar_url
+  , NULL::timestamptz AS reposted_at
+  , FALSE AS is_repost`;
+
+/** Activity time used for ranking/cursors: repost time when reposted. */
+function candidateActivityMs(row: FeedCandidateRow): number {
+  if (row.is_repost && row.reposted_at) {
+    return new Date(row.reposted_at).getTime();
+  }
+  return new Date(row.created_at).getTime();
+}
+
+/**
+ * Preference order when the same post arrives from several branches
+ * (original, and/or reposted by different users): a repost representation
+ * wins over the original, then the freshest activity, then mutual.
+ */
+function isPreferredCandidate(
+  candidate: FeedCandidateRow,
+  incumbent: FeedCandidateRow
+): boolean {
+  if (Boolean(candidate.is_repost) !== Boolean(incumbent.is_repost)) {
+    return Boolean(candidate.is_repost);
+  }
+  const candidateMs = candidateActivityMs(candidate);
+  const incumbentMs = candidateActivityMs(incumbent);
+  if (candidateMs !== incumbentMs) return candidateMs > incumbentMs;
+  return Boolean(candidate.is_mutual) && !incumbent.is_mutual;
+}
+
+/** Collapse candidates to one entry per post id (repost-aware). */
+function dedupeFeedCandidates(rows: FeedCandidateRow[]): FeedCandidateRow[] {
+  const byId = new Map<string, FeedCandidateRow>();
+  for (const row of rows) {
+    const incumbent = byId.get(row.id);
+    if (!incumbent || isPreferredCandidate(row, incumbent)) {
+      byId.set(row.id, row);
+    }
+  }
+  return [...byId.values()];
+}
+
 async function fetchFeedCandidates(
   userId: string,
   type?: "text" | "image" | "video"
@@ -265,6 +341,7 @@ async function fetchFeedCandidates(
     userId,
     MUTUAL_CANDIDATE_LIMIT,
     PUBLIC_CANDIDATE_LIMIT,
+    REPOST_CANDIDATE_LIMIT,
   ];
   const typeCondition = type ? `AND s.type = $${params.push(type)}` : "";
   const res = await query<FeedCandidateRow>(
@@ -277,54 +354,73 @@ async function fetchFeedCandidates(
     )
     SELECT * FROM (
       (
-        SELECT ${STATUS_SELECT_COLUMNS}, TRUE AS is_mutual
+        SELECT ${STATUS_SELECT_COLUMNS}, TRUE AS is_mutual${NO_REPOST_ATTRIBUTION}
         FROM user_statuses s
         JOIN users u ON u.id = s.user_id
         LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
         WHERE ${FEED_ELIGIBILITY}
           AND s.user_id <> $1
           AND s.user_id IN (SELECT author_id FROM mutual_authors)
-          AND NOT EXISTS (
-            SELECT 1 FROM feed_hidden_posts fh WHERE fh.user_id = $1 AND fh.status_id = s.id
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM ad_campaigns ac
-            WHERE ac.post_id = s.id AND ac.status = 'active'
-              AND ac.start_at <= NOW() AND ac.end_at > NOW()
-              AND (SELECT COUNT(*) FROM ad_impressions ai3
-                   WHERE ai3.campaign_id = ac.id) < ac.budget
-          )
+          ${FEED_NOT_HIDDEN}
+          ${FEED_NOT_LIVE_CAMPAIGN}
           ${typeCondition}
         ORDER BY s.created_at DESC
         LIMIT $2
       )
       UNION ALL
       (
-        SELECT ${STATUS_SELECT_COLUMNS}, FALSE AS is_mutual
+        SELECT ${STATUS_SELECT_COLUMNS}, FALSE AS is_mutual${NO_REPOST_ATTRIBUTION}
         FROM user_statuses s
         JOIN users u ON u.id = s.user_id
         LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
         WHERE ${FEED_ELIGIBILITY}
           AND s.user_id <> $1
           AND s.user_id NOT IN (SELECT author_id FROM mutual_authors)
-          AND NOT EXISTS (
-            SELECT 1 FROM feed_hidden_posts fh WHERE fh.user_id = $1 AND fh.status_id = s.id
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM ad_campaigns ac
-            WHERE ac.post_id = s.id AND ac.status = 'active'
-              AND ac.start_at <= NOW() AND ac.end_at > NOW()
-              AND (SELECT COUNT(*) FROM ad_impressions ai3
-                   WHERE ai3.campaign_id = ac.id) < ac.budget
-          )
+          ${FEED_NOT_HIDDEN}
+          ${FEED_NOT_LIVE_CAMPAIGN}
           ${typeCondition}
         ORDER BY s.created_at DESC
         LIMIT $3
       )
+      UNION ALL
+      (
+        SELECT ${STATUS_SELECT_COLUMNS},
+          (
+            s.user_id IN (SELECT author_id FROM mutual_authors)
+            OR rp.user_id IN (SELECT author_id FROM mutual_authors)
+          ) AS is_mutual,
+          rp.user_id AS reposter_id,
+          ru.name AS reposter_name,
+          ru.username AS reposter_username,
+          ru.avatar_url AS reposter_avatar_url,
+          rp.created_at AS reposted_at,
+          TRUE AS is_repost
+        FROM status_reposts rp
+        JOIN user_statuses s ON s.id = rp.status_id
+        JOIN users u ON u.id = s.user_id
+        JOIN users ru ON ru.id = rp.user_id AND ru.is_active = TRUE
+        LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
+        WHERE ${FEED_ELIGIBILITY}
+          AND s.user_id <> $1
+          AND rp.user_id <> $1
+          AND NOT EXISTS (
+            SELECT 1 FROM user_relationships ur2
+            WHERE ur2.status = 'blocked'
+              AND (
+                (ur2.user_one_id = $1 AND ur2.user_two_id = rp.user_id)
+                OR (ur2.user_one_id = rp.user_id AND ur2.user_two_id = $1)
+              )
+          )
+          ${FEED_NOT_HIDDEN}
+          ${FEED_NOT_LIVE_CAMPAIGN}
+          ${typeCondition}
+        ORDER BY rp.created_at DESC
+        LIMIT $4
+      )
     ) AS candidates`,
     params
   );
-  return res.rows;
+  return dedupeFeedCandidates(res.rows);
 }
 
 interface ViewerHistoryRow {
@@ -498,6 +594,12 @@ export async function getPersonalizedFeed(
 
     const explicitMatches = findTopicMatches(topics, preferences.interests);
     const createdAtMs = new Date(row.created_at).getTime();
+    // Reposted entries rank (and paginate) by when the repost happened;
+    // the item itself still carries the original post's createdAt.
+    const activityMs =
+      row.is_repost && row.reposted_at
+        ? new Date(row.reposted_at).getTime()
+        : createdAtMs;
     const signals: FeedCandidateSignals = {
       isMutual: Boolean(row.is_mutual),
       explicitInterestMatch: explicitMatches[0] ?? null,
@@ -509,7 +611,7 @@ export async function getPersonalizedFeed(
       ),
       authorInteractionCount: history.authorAffinity.get(row.user_id) ?? 0,
       reactionCount: Number(row.reaction_count ?? 0),
-      ageHours: Math.max(0, (nowMs - createdAtMs) / 3_600_000),
+      ageHours: Math.max(0, (nowMs - activityMs) / 3_600_000),
     };
 
     const score = scoreFeedCandidate(signals);
@@ -517,13 +619,26 @@ export async function getPersonalizedFeed(
 
     ranked.push({
       score,
-      createdAtMs,
+      createdAtMs: activityMs,
       id: row.id,
       item: {
         ...mapStatusRow(row),
         feedSource: classification.feedSource,
         ...(classification.recommendationReason
           ? { recommendationReason: classification.recommendationReason }
+          : {}),
+        ...(row.is_repost && row.reposter_id
+          ? {
+              repostedBy: {
+                id: row.reposter_id,
+                name: row.reposter_name ?? "",
+                username: row.reposter_username ?? "",
+                avatarUrl: row.reposter_avatar_url,
+              },
+              ...(row.reposted_at
+                ? { repostedAt: new Date(row.reposted_at).toISOString() }
+                : {}),
+            }
           : {}),
       },
     });

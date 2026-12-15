@@ -919,6 +919,16 @@ Status/feed/reel items also expose `repostCount` and `repostedByMe`
 (viewer-specific). Socket: `status:repost:updated` (broadcast) —
 `{ statusId, repostCount, userId, reposted }`.
 
+Feed (`GET /api/feed`): eligible reposts by other users surface the
+original post (original author, content and media unchanged — no
+duplicate post is created) exactly once per feed, attributed via
+`repostedBy: { id, name, username, avatarUrl }` and `repostedAt`
+(ISO timestamp of the shown repost). The freshest eligible repost wins
+when several users reposted the same post; blocked authors/reposters,
+hidden, expired and deleted posts are excluded as for originals, and
+reposted items rank by repost time. Items that are not reposts have no
+`repostedBy` field.
+
 ---
 
 ## Socket.IO Events

@@ -582,6 +582,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         PRIMARY KEY (status_id, user_id)
       );
       CREATE INDEX IF NOT EXISTS idx_status_reposts_user_id ON status_reposts (user_id);
+      CREATE INDEX IF NOT EXISTS idx_status_reposts_created_at ON status_reposts (created_at DESC);
     `,
   },
   {
