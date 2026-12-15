@@ -13,6 +13,7 @@ import {
   listDaySummaryHandler,
   listMyStatusesHandler,
   listPublicStatusesHandler,
+  listUserRepostsHandler,
   markStatusViewedHandler,
   shareStatusHandler,
   toggleStatusReactionHandler,
@@ -23,6 +24,7 @@ import {
   authorizeVideoStatusSchema,
   createTextStatusSchema,
   createVideoStatusSchema,
+  listRepostsQuerySchema,
   listStatusReactionsQuerySchema,
   listStatusesQuerySchema,
   shareStatusSchema,
@@ -46,6 +48,15 @@ router.get("/me", listMyStatusesHandler);
 // Active-Day summary for the Home story strip. Registered before
 // "/:statusId" so "days" is never parsed as a status id.
 router.get("/days/summary", listDaySummaryHandler);
+
+// Profile Reposts: paginated posts reposted by `userId` (defaults to the
+// viewer). Registered before "/:statusId" so "reposts" is never parsed
+// as a status id.
+router.get(
+  "/reposts",
+  validate({ query: listRepostsQuerySchema }),
+  listUserRepostsHandler
+);
 
 router.post(
   "/video/authorize",

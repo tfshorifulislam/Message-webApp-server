@@ -48,6 +48,23 @@ export interface StatusItem {
   author: StatusAuthor;
 }
 
+export interface StatusRepostItem extends StatusItem {
+  /** The user whose repost surfaced this item (the profile owner). */
+  repostedBy: StatusAuthor;
+  /** When the repost happened (ISO timestamp). */
+  repostedAt: string;
+}
+
+export interface PaginatedStatusReposts {
+  items: StatusRepostItem[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
 export interface PaginatedStatuses {
   items: StatusItem[];
   pagination: {

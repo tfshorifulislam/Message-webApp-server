@@ -72,6 +72,13 @@ export const listStatusReactionsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional().default(30),
 });
 
+// Profile reposts: `userId` defaults to the viewer when omitted.
+export const listRepostsQuerySchema = z.object({
+  userId: z.string().uuid("Invalid user ID").optional(),
+  page: z.coerce.number().int().min(1).optional().default(1),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(20),
+});
+
 export const MAX_STATUS_VIDEO_BYTES = 100 * 1024 * 1024;
 export const MAX_STATUS_VIDEO_DURATION_SECONDS = 60;
 

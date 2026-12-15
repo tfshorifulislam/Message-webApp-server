@@ -910,6 +910,21 @@ no body toggles.
 
 Explicitly undoes the caller's repost (idempotent).
 
+#### GET /api/statuses/reposts
+
+Profile Reposts list: Status and Reel posts reposted by one user,
+newest repost first. Authentication required.
+
+- Query: `userId` (UUID, optional — defaults to the viewer), `page`
+  (default 1), `limit` (default 20, max 100).
+- Response (`200 OK`): `{ success: true, data: StatusRepostItem[], pagination: { page, limit, total, totalPages } }`
+  where each item is the original post (`author` = original author,
+  content/media unchanged) plus `repostedBy: { id, name, username, avatarUrl }`,
+  `repostedAt` (ISO), `repostCount` and viewer-relative `repostedByMe`.
+- Missing/inactive `userId`: `404 USER_NOT_FOUND`. Viewer↔target blocked
+  (either direction): `403 RELATIONSHIP_BLOCKED`. Posts by authors blocked
+  with the viewer, deleted, expired or non-public posts are excluded.
+
 Response (`200 OK`):
 ```json
 { "success": true, "data": { "statusId": "uuid", "reposted": true, "repostedByMe": true, "isReposted": true, "repostCount": 3 } }

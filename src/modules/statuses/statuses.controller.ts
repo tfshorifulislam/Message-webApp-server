@@ -13,6 +13,7 @@ import {
   listMyStatuses,
   listPublicStatuses,
   listStatusReactions,
+  listUserReposts,
   markStatusViewed,
   sharePublicStatus,
   toggleStatusLoveReaction,
@@ -110,6 +111,31 @@ export const listMyStatusesHandler = asyncHandler(
     res.status(200).json({
       success: true,
       data: items,
+    });
+  }
+);
+
+export const listUserRepostsHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const targetUserId =
+      typeof req.query.userId === "string" && req.query.userId.length > 0
+        ? req.query.userId
+        : authUser.id;
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 20);
+
+    const result = await listUserReposts({
+      targetUserId,
+      viewerUserId: authUser.id,
+      page,
+      limit,
+    });
+
+    res.status(200).json({
+      success: true,
+      data: result.items,
+      pagination: result.pagination,
     });
   }
 );
