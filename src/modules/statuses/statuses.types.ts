@@ -40,29 +40,10 @@ export interface StatusItem {
   expiresAt: string | null;
   createdAt: string;
   reactionCount: number;
-  repostCount: number;
   commentCount: number;
   reactedByMe: boolean;
-  repostedByMe: boolean;
   music: StatusMusicSelection | null;
   author: StatusAuthor;
-}
-
-export interface StatusRepostItem extends StatusItem {
-  /** The user whose repost surfaced this item (the profile owner). */
-  repostedBy: StatusAuthor;
-  /** When the repost happened (ISO timestamp). */
-  repostedAt: string;
-}
-
-export interface PaginatedStatusReposts {
-  items: StatusRepostItem[];
-  pagination: {
-    page: number;
-    limit: number;
-    total: number;
-    totalPages: number;
-  };
 }
 
 export interface PaginatedStatuses {

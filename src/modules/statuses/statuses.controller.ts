@@ -13,11 +13,9 @@ import {
   listMyStatuses,
   listPublicStatuses,
   listStatusReactions,
-  listUserReposts,
   markStatusViewed,
   sharePublicStatus,
   toggleStatusLoveReaction,
-  toggleStatusRepost,
 } from "./statuses.service";
 
 export const createTextStatusHandler = asyncHandler(
@@ -111,31 +109,6 @@ export const listMyStatusesHandler = asyncHandler(
     res.status(200).json({
       success: true,
       data: items,
-    });
-  }
-);
-
-export const listUserRepostsHandler = asyncHandler(
-  async (req: Request, res: Response) => {
-    const authUser = getAuthenticatedUser(req);
-    const targetUserId =
-      typeof req.query.userId === "string" && req.query.userId.length > 0
-        ? req.query.userId
-        : authUser.id;
-    const page = Number(req.query.page || 1);
-    const limit = Number(req.query.limit || 20);
-
-    const result = await listUserReposts({
-      targetUserId,
-      viewerUserId: authUser.id,
-      page,
-      limit,
-    });
-
-    res.status(200).json({
-      success: true,
-      data: result.items,
-      pagination: result.pagination,
     });
   }
 );
@@ -258,42 +231,6 @@ export const toggleStatusReactionHandler = asyncHandler(
       authUser.id,
       desiredReacted
     );
-
-    res.status(200).json({
-      success: true,
-      data: result,
-    });
-  }
-);
-
-export const toggleStatusRepostHandler = asyncHandler(
-  async (req: Request, res: Response) => {
-    const authUser = getAuthenticatedUser(req);
-    const statusId = String(req.params.statusId);
-    const desiredReposted =
-      typeof req.body?.reposted === "boolean"
-        ? req.body.reposted
-        : typeof req.body?.repost === "boolean"
-          ? req.body.repost
-          : undefined;
-    const result = await toggleStatusRepost(
-      statusId,
-      authUser.id,
-      desiredReposted
-    );
-
-    res.status(200).json({
-      success: true,
-      data: result,
-    });
-  }
-);
-
-export const undoStatusRepostHandler = asyncHandler(
-  async (req: Request, res: Response) => {
-    const authUser = getAuthenticatedUser(req);
-    const statusId = String(req.params.statusId);
-    const result = await toggleStatusRepost(statusId, authUser.id, false);
 
     res.status(200).json({
       success: true,

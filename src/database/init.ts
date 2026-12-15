@@ -22,7 +22,6 @@ export const REQUIRED_TABLES = [
   "user_statuses",
   "status_reactions",
   "status_views",
-  "status_reposts",
   "music_tracks",
   "friendship_requests",
   "mutual_friendships",
@@ -566,23 +565,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         PRIMARY KEY (status_id, user_id)
       );
       CREATE INDEX IF NOT EXISTS idx_status_views_user_id ON status_views (user_id);
-    `,
-  },
-  {
-    // Reposts for Status and Reels (video) posts. One row per
-    // (status, user) — the PK makes duplicate reposts by the same user
-    // impossible; written by POST /statuses/:statusId/repost (toggle)
-    // and removed by toggling again or DELETE on the same route.
-    table: "status_reposts",
-    sql: `
-      CREATE TABLE IF NOT EXISTS status_reposts (
-        status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
-        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        PRIMARY KEY (status_id, user_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_status_reposts_user_id ON status_reposts (user_id);
-      CREATE INDEX IF NOT EXISTS idx_status_reposts_created_at ON status_reposts (created_at DESC);
     `,
   },
   {

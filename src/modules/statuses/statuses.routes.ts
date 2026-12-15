@@ -13,24 +13,19 @@ import {
   listDaySummaryHandler,
   listMyStatusesHandler,
   listPublicStatusesHandler,
-  listUserRepostsHandler,
   markStatusViewedHandler,
   shareStatusHandler,
   toggleStatusReactionHandler,
-  toggleStatusRepostHandler,
-  undoStatusRepostHandler,
 } from "./statuses.controller";
 import {
   authorizeVideoStatusSchema,
   createTextStatusSchema,
   createVideoStatusSchema,
-  listRepostsQuerySchema,
   listStatusReactionsQuerySchema,
   listStatusesQuerySchema,
   shareStatusSchema,
   statusIdParamSchema,
   toggleStatusReactionSchema,
-  toggleStatusRepostSchema,
   uploadImageStatusQuerySchema,
 } from "./statuses.validation";
 
@@ -48,15 +43,6 @@ router.get("/me", listMyStatusesHandler);
 // Active-Day summary for the Home story strip. Registered before
 // "/:statusId" so "days" is never parsed as a status id.
 router.get("/days/summary", listDaySummaryHandler);
-
-// Profile Reposts: paginated posts reposted by `userId` (defaults to the
-// viewer). Registered before "/:statusId" so "reposts" is never parsed
-// as a status id.
-router.get(
-  "/reposts",
-  validate({ query: listRepostsQuerySchema }),
-  listUserRepostsHandler
-);
 
 router.post(
   "/video/authorize",
@@ -114,20 +100,6 @@ router.post(
   "/:statusId/reaction",
   validate({ params: statusIdParamSchema, body: toggleStatusReactionSchema }),
   toggleStatusReactionHandler
-);
-
-// Repost toggle for both Status and Reels (video) posts. POST toggles
-// (or sets state via `{ reposted }`); DELETE explicitly undoes a repost.
-router.post(
-  "/:statusId/repost",
-  validate({ params: statusIdParamSchema, body: toggleStatusRepostSchema }),
-  toggleStatusRepostHandler
-);
-
-router.delete(
-  "/:statusId/repost",
-  validate({ params: statusIdParamSchema }),
-  undoStatusRepostHandler
 );
 
 // Record a Day view (per-user viewed state for the story strip rings).

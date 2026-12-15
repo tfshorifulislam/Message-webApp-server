@@ -14,7 +14,6 @@ import {
 } from "../music/music.service";
 import { MusicLanguage } from "../music/music.types";
 import { createStatusLikeNotification } from "../notifications/notifications.service";
-import { getRelationshipBetweenUsers } from "../relationships/relationships.queries";
 import {
   createSignedVideoStatusUploadAuth,
   deleteCloudinaryAsset,
@@ -25,11 +24,8 @@ import {
 } from "../messages/cloudinary.service";
 import {
   PaginatedStatusLikers,
-  PaginatedStatusReposts,
   PaginatedStatuses,
-  StatusAuthor,
   StatusItem,
-  StatusRepostItem,
   StatusType,
   StatusVisibility,
 } from "./statuses.types";
@@ -120,10 +116,8 @@ export interface StatusRow {
   author_avatar_url: string | null;
   author_verified_until?: Date | null;
   reaction_count?: number | string;
-  repost_count?: number | string;
   comment_count?: number | string;
   reacted_by_me?: boolean;
-  reposted_by_me?: boolean;
   music_track_id?: string | null;
   music_start_seconds?: number | null;
   music_end_seconds?: number | null;
@@ -211,10 +205,8 @@ export function mapStatusRow(row: StatusRow): StatusItem {
     expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
     createdAt: row.created_at.toISOString(),
     reactionCount: Number(row.reaction_count ?? 0),
-    repostCount: Number(row.repost_count ?? 0),
     commentCount: Number(row.comment_count ?? 0),
     reactedByMe: Boolean(row.reacted_by_me),
-    repostedByMe: Boolean(row.reposted_by_me),
     music,
     author: {
       id: row.user_id,
@@ -451,9 +443,6 @@ export async function listPublicStatuses(options: {
   const reactedExpr = viewerUserId
     ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $${listParams.push(viewerUserId)})`
     : "FALSE";
-  const repostedExpr = viewerUserId
-    ? `EXISTS (SELECT 1 FROM status_reposts srp2 WHERE srp2.status_id = s.id AND srp2.user_id = $${listParams.push(viewerUserId)})`
-    : "FALSE";
 
   const rowsRes = await query<StatusRow>(
     `SELECT
@@ -496,9 +485,7 @@ export async function listPublicStatuses(options: {
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
-       ${reactedExpr} AS reacted_by_me,
-       (SELECT COUNT(*)::int FROM status_reposts srp WHERE srp.status_id = s.id) AS repost_count,
-       ${repostedExpr} AS reposted_by_me
+       ${reactedExpr} AS reacted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
@@ -561,9 +548,7 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
-       EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me,
-       (SELECT COUNT(*)::int FROM status_reposts srp WHERE srp.status_id = s.id) AS repost_count,
-       EXISTS (SELECT 1 FROM status_reposts srp2 WHERE srp2.status_id = s.id AND srp2.user_id = $1) AS reposted_by_me
+       EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
      LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
@@ -584,9 +569,6 @@ export async function getStatusById(
   const params: unknown[] = [statusId];
   const reactedExpr = viewerUserId
     ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $${params.push(viewerUserId)})`
-    : "FALSE";
-  const repostedExpr = viewerUserId
-    ? `EXISTS (SELECT 1 FROM status_reposts srp2 WHERE srp2.status_id = s.id AND srp2.user_id = $${params.push(viewerUserId)})`
     : "FALSE";
 
   const res = await query<StatusRow>(
@@ -630,9 +612,7 @@ export async function getStatusById(
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
-       ${reactedExpr} AS reacted_by_me,
-       (SELECT COUNT(*)::int FROM status_reposts srp WHERE srp.status_id = s.id) AS repost_count,
-       ${repostedExpr} AS reposted_by_me
+       ${reactedExpr} AS reacted_by_me
       FROM user_statuses s
       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
       LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
@@ -1012,253 +992,6 @@ export async function toggleStatusLoveReaction(
     statusId,
     reactionCount,
     reactedByMe,
-  };
-}
-
-/**
- * Repost toggle shared by Status (text/image) and Reels (video) posts —
- * both are `user_statuses` rows, so one endpoint serves both pages.
- * One row per (status, user) in `status_reposts` (PK) prevents duplicate
- * reposts; omitting `desiredReposted` toggles, `true`/`false` set the
- * state idempotently. The status is resolved through getStatusById first,
- * preserving the existing 404 behavior for missing/deleted/expired or
- * inaccessible posts.
- */
-export async function toggleStatusRepost(
-  statusId: string,
-  userId: string,
-  desiredReposted?: boolean
-): Promise<{
-  statusId: string;
-  reposted: boolean;
-  repostedByMe: boolean;
-  isReposted: boolean;
-  repostCount: number;
-}> {
-  await getStatusById(statusId, userId);
-
-  await withTransaction(async (client) => {
-    const insertRepost = () =>
-      client.query(
-        `INSERT INTO status_reposts (status_id, user_id)
-         VALUES ($1, $2)
-         ON CONFLICT (status_id, user_id) DO NOTHING`,
-        [statusId, userId]
-      );
-
-    if (desiredReposted === true) {
-      await insertRepost();
-    } else if (desiredReposted === false) {
-      await client.query(
-        `DELETE FROM status_reposts
-         WHERE status_id = $1 AND user_id = $2`,
-        [statusId, userId]
-      );
-    } else {
-      const deleted = await client.query(
-        `DELETE FROM status_reposts
-         WHERE status_id = $1 AND user_id = $2
-         RETURNING status_id`,
-        [statusId, userId]
-      );
-      if (!deleted.rowCount || deleted.rowCount === 0) {
-        await insertRepost();
-      }
-    }
-  });
-
-  const summary = await query<{
-    repost_count: number | string;
-    reposted_by_me: boolean;
-  }>(
-    `SELECT
-       COUNT(*)::int AS repost_count,
-       EXISTS (
-         SELECT 1 FROM status_reposts
-         WHERE status_id = $1 AND user_id = $2
-       ) AS reposted_by_me
-     FROM status_reposts
-     WHERE status_id = $1`,
-    [statusId, userId]
-  );
-
-  const repostCount = Number(summary.rows[0]?.repost_count ?? 0);
-  const repostedByMe = Boolean(summary.rows[0]?.reposted_by_me);
-
-  getSocketIO()?.emit("status:repost:updated", {
-    statusId,
-    repostCount,
-    userId,
-    reposted: repostedByMe,
-  });
-
-  return {
-    statusId,
-    reposted: repostedByMe,
-    repostedByMe,
-    isReposted: repostedByMe,
-    repostCount,
-  };
-}
-
-/**
- * Paginated list of Status/Reel posts reposted by one user (Profile
- * Reposts tab), newest repost first. Each item is the original post
- * (content, media, author unchanged) plus repost attribution
- * (`repostedBy` = the target user, `repostedAt`), the viewer's own
- * repost state (`repostedByMe`) and the post's total `repostCount`.
- *
- * Privacy follows the existing status/feed rules: the original post must
- * be public, undeleted, unexpired and authored by an active user, and
- * posts by authors blocked with the viewer (either direction) are
- * excluded. A missing/inactive target user is 404 USER_NOT_FOUND; a
- * blocked viewer↔target relationship is 403 RELATIONSHIP_BLOCKED.
- */
-export async function listUserReposts(options: {
-  targetUserId: string;
-  viewerUserId: string;
-  page: number;
-  limit: number;
-}): Promise<PaginatedStatusReposts> {
-  const { targetUserId, viewerUserId, page, limit } = options;
-  const offset = (page - 1) * limit;
-
-  const targetRes = await query<{
-    id: string;
-    name: string;
-    username: string;
-    avatar_url: string | null;
-    verified_until: Date | null;
-  }>(
-    `SELECT id, name, username, avatar_url, verified_until
-     FROM users
-     WHERE id = $1 AND is_active = TRUE`,
-    [targetUserId]
-  );
-  const target = targetRes.rows[0];
-  if (!target) {
-    throw new AppError("User not found", 404, "USER_NOT_FOUND");
-  }
-
-  if (targetUserId !== viewerUserId) {
-    const relationship = await getRelationshipBetweenUsers(
-      viewerUserId,
-      targetUserId
-    );
-    if (relationship?.status === "blocked") {
-      throw new AppError(
-        "You cannot view reposts for this user",
-        403,
-        "RELATIONSHIP_BLOCKED"
-      );
-    }
-  }
-
-  // $1 = target (reposter), $2 = viewer (block check against the author).
-  const WHERE_CLAUSE = `
-     rp.user_id = $1
-     AND s.deleted_at IS NULL
-     AND s.visibility = 'public'
-     AND ${ACTIVE_STATUS_WHERE}
-     AND NOT EXISTS (
-       SELECT 1 FROM user_relationships ur
-       WHERE ur.status = 'blocked'
-         AND (
-           (ur.user_one_id = $2 AND ur.user_two_id = s.user_id)
-           OR (ur.user_one_id = s.user_id AND ur.user_two_id = $2)
-         )
-     )`;
-
-  const countRes = await query<{ total: string }>(
-    `SELECT COUNT(*)::text AS total
-     FROM status_reposts rp
-     JOIN user_statuses s ON s.id = rp.status_id
-     JOIN users au ON au.id = s.user_id AND au.is_active = TRUE
-     WHERE ${WHERE_CLAUSE}`,
-    [targetUserId, viewerUserId]
-  );
-  const total = Number(countRes.rows[0]?.total || 0);
-  const totalPages = Math.max(1, Math.ceil(total / limit));
-
-  const rowsRes = await query<StatusRow & { reposted_at: Date }>(
-    `SELECT
-       s.id,
-       s.user_id,
-       s.type,
-       s.text_content,
-       s.background_color,
-       s.image_public_id,
-       s.image_url,
-       s.image_mime_type,
-       s.image_byte_size,
-       s.video_public_id,
-       s.video_url,
-       s.video_mime_type,
-       s.video_byte_size,
-       s.video_duration_seconds,
-       s.video_width,
-       s.video_height,
-       s.visibility,
-       s.expires_at,
-       s.created_at,
-       s.music_track_id,
-       s.music_start_seconds,
-       s.music_end_seconds,
-       mt.title AS mt_title,
-       mt.artist AS mt_artist,
-       mt.language AS mt_language,
-       mt.genre AS mt_genre,
-       mt.mood AS mt_mood,
-       mt.duration_seconds AS mt_duration_seconds,
-       mt.audio_url AS mt_audio_url,
-       mt.cover_image_url AS mt_cover_image_url,
-       mt.license_type AS mt_license_type,
-       mt.source AS mt_source,
-       mt.is_trending AS mt_is_trending,
-       mt.play_count AS mt_play_count,
-       u.name AS author_name,
-       u.username AS author_username,
-       u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
-       (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
-       s.comment_count,
-       EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $2) AS reacted_by_me,
-       (SELECT COUNT(*)::int FROM status_reposts srp WHERE srp.status_id = s.id) AS repost_count,
-       EXISTS (SELECT 1 FROM status_reposts srp2 WHERE srp2.status_id = s.id AND srp2.user_id = $2) AS reposted_by_me,
-       rp.created_at AS reposted_at
-     FROM status_reposts rp
-     JOIN user_statuses s ON s.id = rp.status_id
-     JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
-     JOIN users ru ON ru.id = rp.user_id AND ru.is_active = TRUE
-     LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
-     WHERE ${WHERE_CLAUSE}
-     ORDER BY rp.created_at DESC, s.id DESC
-     LIMIT $3 OFFSET $4`,
-    [targetUserId, viewerUserId, limit, offset]
-  );
-
-  const repostedBy: StatusAuthor = {
-    id: target.id,
-    name: target.name,
-    username: target.username,
-    avatarUrl: target.avatar_url,
-    isVerified: isVerifiedUntilActive(target.verified_until),
-    verifiedUntil: verifiedUntilToIso(target.verified_until),
-  };
-
-  const items: StatusRepostItem[] = rowsRes.rows.map((row) => ({
-    ...mapStatusRow(row),
-    repostedBy,
-    repostedAt: new Date(row.reposted_at).toISOString(),
-  }));
-
-  return {
-    items,
-    pagination: {
-      page,
-      limit,
-      total,
-      totalPages,
-    },
   };
 }
 
