@@ -2,12 +2,15 @@ import { describe, expect, it } from "vitest";
 import {
   classifyFeedCandidate,
   compareRankedCandidates,
+  countLearnedTopicMatches,
+  diversifyRankedEntries,
   extractStatusTopics,
   FEED_RANKING_WEIGHTS,
   FeedCandidateSignals,
   findTopicMatches,
   isAfterCursor,
   learnedTermSet,
+  learnedWeightedTerms,
   normalizeTopic,
   normalizeTopics,
   scoreFeedCandidate,
@@ -129,6 +132,247 @@ describe("classifyFeedCandidate", () => {
       authorInteractionCount: 1,
     });
     expect(plain).toEqual({ feedSource: "public" });
+  });
+});
+
+describe("comment / view / mutual-engagement affinity", () => {
+  it("rewards author comments more than likes, capped", () => {
+    const oneComment = scoreFeedCandidate({
+      ...baseSignals,
+      authorCommentCount: 1,
+    });
+    const oneLike = scoreFeedCandidate({
+      ...baseSignals,
+      authorInteractionCount: 1,
+    });
+    expect(oneComment).toBeGreaterThan(oneLike);
+    expect(
+      scoreFeedCandidate({ ...baseSignals, authorCommentCount: 99 })
+    ).toBe(
+      scoreFeedCandidate({
+        ...baseSignals,
+        authorCommentCount: FEED_RANKING_WEIGHTS.authorCommentInteractionCap,
+      })
+    );
+  });
+
+  it("rewards Day views weakly, capped", () => {
+    const oneView = scoreFeedCandidate({
+      ...baseSignals,
+      authorViewCount: 1,
+    });
+    expect(oneView).toBeGreaterThan(scoreFeedCandidate(baseSignals));
+    expect(oneView).toBeLessThan(
+      scoreFeedCandidate({ ...baseSignals, authorInteractionCount: 1 })
+    );
+    expect(scoreFeedCandidate({ ...baseSignals, authorViewCount: 99 })).toBe(
+      scoreFeedCandidate({
+        ...baseSignals,
+        authorViewCount: FEED_RANKING_WEIGHTS.authorViewInteractionCap,
+      })
+    );
+  });
+
+  it("rewards distinct mutual-friend engagers, capped", () => {
+    const two = scoreFeedCandidate({
+      ...baseSignals,
+      mutualEngagementCount: 2,
+    });
+    expect(two).toBeGreaterThan(scoreFeedCandidate(baseSignals));
+    expect(scoreFeedCandidate({ ...baseSignals, mutualEngagementCount: 99 })).toBe(
+      scoreFeedCandidate({
+        ...baseSignals,
+        mutualEngagementCount: FEED_RANKING_WEIGHTS.mutualEngagementCap,
+      })
+    );
+  });
+
+  it("classifies mutual-engagement and comment-author posts as recommended", () => {
+    const byFriends = classifyFeedCandidate({
+      ...baseSignals,
+      mutualEngagementCount: 2,
+    });
+    expect(byFriends.feedSource).toBe("recommended");
+    expect(byFriends.recommendationReason).toBeTruthy();
+
+    const byComments = classifyFeedCandidate({
+      ...baseSignals,
+      authorCommentCount: 2,
+    });
+    expect(byComments.feedSource).toBe("recommended");
+    expect(byComments.recommendationReason).toBe(
+      "From an author you interact with"
+    );
+
+    // A single comment alone stays public, like a single like did.
+    expect(
+      classifyFeedCandidate({ ...baseSignals, authorCommentCount: 1 })
+    ).toEqual({ feedSource: "public" });
+  });
+});
+
+describe("learned topic grading, discovery and reported authors", () => {
+  it("gives a fuller boost for more distinct learned-term matches", () => {
+    const one = scoreFeedCandidate({
+      ...baseSignals,
+      hasLearnedTopicMatch: true,
+      learnedTopicMatchStrength: 1,
+    });
+    const two = scoreFeedCandidate({
+      ...baseSignals,
+      hasLearnedTopicMatch: true,
+      learnedTopicMatchStrength: 2,
+    });
+    const five = scoreFeedCandidate({
+      ...baseSignals,
+      hasLearnedTopicMatch: true,
+      learnedTopicMatchStrength: 5,
+    });
+    expect(two).toBeGreaterThan(one);
+    expect(five).toBe(two);
+    // Full learned boost (12) plus discovery boost (5): no author affinity.
+    expect(two - scoreFeedCandidate(baseSignals)).toBeCloseTo(
+      FEED_RANKING_WEIGHTS.learnedTopicMatch +
+        FEED_RANKING_WEIGHTS.discoveryRelevance,
+      5
+    );
+  });
+
+  it("adds a small discovery boost for relevant posts from new creators", () => {
+    const discovered = scoreFeedCandidate({
+      ...baseSignals,
+      explicitInterestMatch: "technology",
+      explicitInterestMatchCount: 1,
+    });
+    const established = scoreFeedCandidate({
+      ...baseSignals,
+      explicitInterestMatch: "technology",
+      explicitInterestMatchCount: 1,
+      authorInteractionCount: 1,
+    });
+    // Affinity still outweighs the discovery boost.
+    expect(established).toBeGreaterThan(discovered);
+    expect(discovered - scoreFeedCandidate(baseSignals)).toBeCloseTo(
+      FEED_RANKING_WEIGHTS.explicitInterestMatch +
+        FEED_RANKING_WEIGHTS.discoveryRelevance,
+      5
+    );
+  });
+
+  it("demotes posts by reported authors without hiding them", () => {
+    const reported = scoreFeedCandidate({
+      ...baseSignals,
+      isReportedAuthor: true,
+    });
+    expect(reported).toBeLessThan(scoreFeedCandidate(baseSignals));
+    expect(scoreFeedCandidate(baseSignals) - reported).toBeCloseTo(
+      FEED_RANKING_WEIGHTS.reportedAuthorPenalty,
+      5
+    );
+  });
+
+  it("counts comments toward capped engagement quality", () => {
+    const commented = scoreFeedCandidate({
+      ...baseSignals,
+      commentCount: 500,
+    });
+    const quiet = scoreFeedCandidate(baseSignals);
+    expect(commented).toBeGreaterThan(quiet);
+    expect(commented - quiet).toBeLessThanOrEqual(
+      FEED_RANKING_WEIGHTS.engagementQuality + 1e-9
+    );
+  });
+
+  it("learns plain content words at half weight, excluding stopwords and types", () => {
+    const weighted = learnedWeightedTerms(
+      extractStatusTopics({
+        type: "text",
+        textContent: "New technology gadgets are here for the win",
+        musicGenre: null,
+        musicMood: null,
+        musicLanguage: null,
+      })
+    );
+    expect(weighted.get("technology")).toBe(0.5);
+    expect(weighted.get("gadgets")).toBe(0.5);
+    expect(weighted.has("the")).toBe(false);
+    expect(weighted.has("are")).toBe(false);
+    expect(weighted.has("text")).toBe(false);
+    // The legacy hashtag/phrase-only term set is unchanged.
+    expect(learnedTermSet(extractStatusTopics({
+      type: "text",
+      textContent: "New technology gadgets",
+      musicGenre: null,
+      musicMood: null,
+      musicLanguage: null,
+    })).has("technology")).toBe(false);
+  });
+
+  it("grades matches by distinct terms and accumulated weight", () => {
+    const topics = extractStatusTopics({
+      type: "text",
+      textContent: "technology and gadgets #tech",
+      musicGenre: null,
+      musicMood: null,
+      musicLanguage: null,
+    });
+    const weak = new Map([["technology", 0.5]]);
+    expect(countLearnedTopicMatches(topics, weak, [])).toBeCloseTo(0.5);
+    const strong = new Map([
+      ["technology", 3],
+      ["gadgets", 2],
+      ["tech", 1],
+    ]);
+    expect(countLearnedTopicMatches(topics, strong, [])).toBe(3);
+  });
+});
+
+describe("diversifyRankedEntries", () => {
+  const entry = (
+    id: string,
+    authorId: string,
+    type: string,
+    score: number,
+    createdAtMs: number
+  ) => ({ id, authorId, type, score, createdAtMs });
+
+  it("interleaves authors instead of stacking consecutive posts", () => {
+    const diversified = diversifyRankedEntries([
+      entry("a1", "author-a", "text", 100, 300),
+      entry("a2", "author-a", "text", 99, 200),
+      entry("a3", "author-a", "text", 98, 100),
+      entry("b1", "author-b", "text", 97, 400),
+    ]);
+    const ordered = [...diversified]
+      .sort(compareRankedCandidates)
+      .map((e) => e.id);
+    expect(ordered).toEqual(["a1", "b1", "a2", "a3"]);
+  });
+
+  it("keeps the first post per author/type at its base score and caps penalties", () => {
+    const many = Array.from({ length: 12 }, (_, i) =>
+      entry(`a${i}`, "author-a", "text", 200 - i, 1000 - i)
+    );
+    const diversified = diversifyRankedEntries(many);
+    const byId = new Map(diversified.map((e) => [e.id, e.score]));
+    expect(byId.get("a0")).toBe(200);
+    expect(byId.get("a1")).toBeCloseTo(200 - 1 - 4 - 1, 5);
+    // Author penalty caps at 20 and type penalty at 10.
+    expect(byId.get("a11")).toBeCloseTo(189 - 20 - 10, 5);
+  });
+
+  it("spreads media types at the top of the ranking", () => {
+    const diversified = diversifyRankedEntries([
+      entry("t1", "a", "text", 100, 300),
+      entry("t2", "b", "text", 99, 200),
+      entry("v1", "c", "video", 90, 100),
+    ]);
+    const ordered = [...diversified]
+      .sort(compareRankedCandidates)
+      .map((e) => e.id);
+    // t2 loses 1 type point (99 -> 98), still above v1, but the gap closes.
+    expect(ordered).toEqual(["t1", "t2", "v1"]);
+    expect(diversified.find((e) => e.id === "t2")?.score).toBe(98);
   });
 });
 

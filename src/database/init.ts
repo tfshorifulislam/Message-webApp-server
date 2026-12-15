@@ -437,6 +437,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       CREATE INDEX IF NOT EXISTS idx_user_reports_reported_user ON user_reports (reported_user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_user_reports_reporter ON user_reports (reporter_id);
     `,
   },
   {
@@ -549,6 +550,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         UNIQUE (status_id, user_id)
       );
       CREATE INDEX IF NOT EXISTS idx_status_reactions_status_id ON status_reactions (status_id);
+      CREATE INDEX IF NOT EXISTS idx_status_reactions_user_created ON status_reactions (user_id, created_at DESC);
     `,
   },
   {

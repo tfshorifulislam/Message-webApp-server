@@ -15,15 +15,43 @@ export const FEED_RANKING_WEIGHTS = {
   explicitInterestMatchCap: 2,
   /** Flat boost when a post matches topics learned from past likes. */
   learnedTopicMatch: 12,
+  /** Distinct weighted learned-term matches needed for the full boost. */
+  learnedTopicMatchesForFullBoost: 2,
   /** Points per past reaction to the author (capped). */
   authorInteraction: 6,
   authorInteractionCap: 5,
+  /** Points per past comment on the author's posts (capped). */
+  authorCommentInteraction: 9,
+  authorCommentInteractionCap: 4,
+  /** Points per past Day view of the author's posts (capped). */
+  authorViewInteraction: 2,
+  authorViewInteractionCap: 5,
+  /** Points per distinct mutual friend who reacted to / commented on the post (capped). */
+  mutualEngagement: 8,
+  mutualEngagementCap: 3,
+  /**
+   * Small boost for interest-relevant posts from creators the viewer has
+   * never interacted with, so relevant new creators can be discovered.
+   */
+  discoveryRelevance: 5,
+  /** Penalty for posts by authors the viewer has explicitly reported. */
+  reportedAuthorPenalty: 40,
   /** Scaled by log1p(reactionCount) / log1p(engagementQualityScale). */
   engagementQuality: 10,
   engagementQualityScale: 100,
   /** Decays exponentially with post age. */
   recency: 20,
   recencyHalfLifeHours: 8,
+  /**
+   * Diversity penalties applied by diversifyRankedEntries: each additional
+   * post by the same author (or of the same type) already placed higher in
+   * the ranking lowers this post's score, interleaving creators and types
+   * instead of stacking one author's posts consecutively.
+   */
+  sameAuthorPenaltyPerPost: 4,
+  sameAuthorPenaltyCap: 20,
+  sameTypePenaltyPerPost: 1,
+  sameTypePenaltyCap: 10,
 } as const;
 
 export interface FeedCandidateSignals {
@@ -33,9 +61,25 @@ export interface FeedCandidateSignals {
   /** Number of matched explicit interests (before capping). */
   explicitInterestMatchCount: number;
   hasLearnedTopicMatch: boolean;
+  /**
+   * Graded learned-topic match: sum of min(1, learned weight) over matched
+   * terms. More distinct matched terms = stronger relevance. Falls back to
+   * hasLearnedTopicMatch (one match) when omitted by older callers.
+   */
+  learnedTopicMatchStrength?: number;
   /** How many statuses by this author the viewer reacted to in the past. */
   authorInteractionCount: number;
+  /** How many statuses by this author the viewer commented on (decayed). */
+  authorCommentCount?: number;
+  /** How many statuses by this author the viewer opened in the Day viewer (decayed). */
+  authorViewCount?: number;
+  /** Distinct mutual friends who reacted to or commented on this post. */
+  mutualEngagementCount?: number;
+  /** True when the viewer has reported this author. */
+  isReportedAuthor?: boolean;
   reactionCount: number;
+  /** Active comment count on this post. */
+  commentCount?: number;
   ageHours: number;
 }
 
@@ -62,17 +106,54 @@ export function scoreFeedCandidate(signals: FeedCandidateSignals): number {
     w.explicitInterestMatch *
     Math.min(signals.explicitInterestMatchCount, w.explicitInterestMatchCap);
 
-  if (signals.hasLearnedTopicMatch) {
-    score += w.learnedTopicMatch;
+  const learnedMatches =
+    signals.learnedTopicMatchStrength ??
+    (signals.hasLearnedTopicMatch ? 1 : 0);
+  if (learnedMatches > 0) {
+    score +=
+      w.learnedTopicMatch *
+      Math.min(1, learnedMatches / w.learnedTopicMatchesForFullBoost);
   }
 
+  const authorComments = signals.authorCommentCount ?? 0;
+  const authorViews = signals.authorViewCount ?? 0;
   score +=
     w.authorInteraction *
     Math.min(signals.authorInteractionCount, w.authorInteractionCap);
+  score +=
+    w.authorCommentInteraction *
+    Math.min(authorComments, w.authorCommentInteractionCap);
+  score +=
+    w.authorViewInteraction *
+    Math.min(authorViews, w.authorViewInteractionCap);
+
+  score +=
+    w.mutualEngagement *
+    Math.min(signals.mutualEngagementCount ?? 0, w.mutualEngagementCap);
+
+  // Relevant content from a never-interacted-with creator gets a small
+  // discovery boost; established affinity above still wins on its own.
+  if (
+    (signals.explicitInterestMatchCount > 0 || learnedMatches > 0) &&
+    signals.authorInteractionCount === 0 &&
+    authorComments === 0 &&
+    authorViews === 0
+  ) {
+    score += w.discoveryRelevance;
+  }
+
+  if (signals.isReportedAuthor) {
+    score -= w.reportedAuthorPenalty;
+  }
 
   const engagementScale = Math.log1p(w.engagementQualityScale);
+  // Comments count double: they are a stronger engagement signal than a
+  // reaction, but the term stays capped at engagementQuality points.
+  const effectiveEngagement =
+    Math.max(0, signals.reactionCount) +
+    2 * Math.max(0, signals.commentCount ?? 0);
   const engagement =
-    Math.min(1, Math.log1p(Math.max(0, signals.reactionCount)) / engagementScale) *
+    Math.min(1, Math.log1p(effectiveEngagement) / engagementScale) *
     w.engagementQuality;
   score += engagement;
 
@@ -100,14 +181,27 @@ export function classifyFeedCandidate(
     };
   }
 
-  if (signals.hasLearnedTopicMatch) {
+  if (
+    signals.hasLearnedTopicMatch ||
+    (signals.learnedTopicMatchStrength ?? 0) > 0
+  ) {
     return {
       feedSource: "recommended",
       recommendationReason: "Based on posts you've liked",
     };
   }
 
-  if (signals.authorInteractionCount >= 2) {
+  if ((signals.mutualEngagementCount ?? 0) >= 2) {
+    return {
+      feedSource: "recommended",
+      recommendationReason: "Popular with your friends",
+    };
+  }
+
+  if (
+    signals.authorInteractionCount + (signals.authorCommentCount ?? 0) >=
+    2
+  ) {
     return {
       feedSource: "recommended",
       recommendationReason: "From an author you interact with",
@@ -138,6 +232,47 @@ export function isAfterCursor(
     return candidate.createdAtMs < cursor.createdAtMs;
   }
   return candidate.id < cursor.id;
+}
+
+export interface DiversifiableEntry {
+  score: number;
+  createdAtMs: number;
+  id: string;
+  authorId: string;
+  type: string;
+}
+
+/**
+ * Applies diminishing same-author / same-type penalties based on each
+ * entry's rank among the base-scored candidates. The first post by an
+ * author (and of a type) keeps its score; each later one is penalized a
+ * little more (capped), so sorting by the adjusted score interleaves
+ * creators and media types instead of stacking one author's posts
+ * consecutively. Because the penalty depends only on the candidate set
+ * (not on page boundaries), the adjusted score can safely be stored in
+ * the existing (score, createdAtMs, id) cursor: pagination order is the
+ * adjusted-score order on every request.
+ */
+export function diversifyRankedEntries<T extends DiversifiableEntry>(
+  entries: T[]
+): T[] {
+  const w = FEED_RANKING_WEIGHTS;
+  const sorted = [...entries].sort(compareRankedCandidates);
+  const authorSeen = new Map<string, number>();
+  const typeSeen = new Map<string, number>();
+
+  return sorted.map((entry) => {
+    const authorRank = authorSeen.get(entry.authorId) ?? 0;
+    const typeRank = typeSeen.get(entry.type) ?? 0;
+    authorSeen.set(entry.authorId, authorRank + 1);
+    typeSeen.set(entry.type, typeRank + 1);
+
+    const penalty =
+      Math.min(w.sameAuthorPenaltyCap, w.sameAuthorPenaltyPerPost * authorRank) +
+      Math.min(w.sameTypePenaltyCap, w.sameTypePenaltyPerPost * typeRank);
+    if (penalty === 0) return entry;
+    return { ...entry, score: round6(entry.score - penalty) };
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -294,4 +429,78 @@ export function topicsIntersectTerms(
     if (topics.text.includes(term)) return true;
   }
   return false;
+}
+
+/**
+ * Common function words excluded from learned plain-word terms: they occur
+ * in almost every post and carry no topical signal.
+ */
+const LEARNED_TERM_STOPWORDS = new Set([
+  "the", "and", "for", "with", "this", "that", "from", "have", "will",
+  "your", "you", "are", "was", "were", "been", "being", "into", "over",
+  "under", "about", "after", "before", "when", "where", "which", "while",
+  "there", "here", "what", "who", "how", "all", "any", "can", "could",
+  "should", "would", "may", "might", "must", "shall", "just", "then",
+  "than", "too", "very", "some", "more", "most", "other", "only", "own",
+  "same", "such", "nor", "not", "but", "had", "has", "did", "does", "done",
+  "get", "got", "they", "them", "their", "our", "us", "me", "my", "we",
+]);
+
+/**
+ * Weighted terms learned from one engaged-with status: music phrases and
+ * hashtags are the strongest topical signals (factor 1); plain content
+ * words (length >= 3, not stopwords, not bare post types) also carry
+ * interest signal at half weight, so e.g. frequently engaging with
+ * technology posts can surface more technology posts even without
+ * hashtags. Callers multiply by the interaction weight (kind × recency
+ * decay) and accumulate across the viewer's history.
+ */
+export function learnedWeightedTerms(
+  topics: ExtractedTopics
+): Map<string, number> {
+  const terms = new Map<string, number>();
+  for (const phrase of topics.phrases) {
+    if (!TYPE_TOPIC_TOKENS.has(phrase)) terms.set(phrase, 1);
+  }
+  for (const hashtag of topics.hashtags) {
+    terms.set(hashtag, 1);
+  }
+  for (const token of topics.tokens) {
+    if (terms.has(token)) continue;
+    if (
+      token.length >= 3 &&
+      !TYPE_TOPIC_TOKENS.has(token) &&
+      !LEARNED_TERM_STOPWORDS.has(token)
+    ) {
+      terms.set(token, 0.5);
+    }
+  }
+  return terms;
+}
+
+/**
+ * Graded learned-topic match for a candidate: each distinct matched term
+ * contributes min(1, accumulated weight), so one term the viewer engaged
+ * with once counts less than several repeatedly-engaged terms. Multi-word
+ * learned phrases also match as substrings of the candidate text.
+ */
+export function countLearnedTopicMatches(
+  topics: ExtractedTopics,
+  termWeights: Map<string, number>,
+  multiWordTerms: string[]
+): number {
+  let total = 0;
+  const counted = new Set<string>();
+  for (const term of [...topics.phrases, ...topics.tokens]) {
+    const weight = termWeights.get(term);
+    if (weight === undefined || counted.has(term)) continue;
+    counted.add(term);
+    total += Math.min(1, weight);
+  }
+  for (const term of multiWordTerms) {
+    if (!counted.has(term) && topics.text.includes(term)) {
+      total += 1;
+    }
+  }
+  return total;
 }

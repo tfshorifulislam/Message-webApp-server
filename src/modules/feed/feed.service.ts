@@ -13,11 +13,13 @@ import {
 import {
   classifyFeedCandidate,
   compareRankedCandidates,
+  countLearnedTopicMatches,
+  diversifyRankedEntries,
   extractStatusTopics,
   findTopicMatches,
   FeedCandidateSignals,
   isAfterCursor,
-  learnedTermSet,
+  learnedWeightedTerms,
   MAX_EXCLUDED_TOPICS,
   MAX_INTERESTS,
   normalizeTopics,
@@ -39,22 +41,34 @@ import {
  * Candidate generation is bounded: the newest MUTUAL_CANDIDATE_LIMIT posts
  * from mutual friends plus the newest PUBLIC_CANDIDATE_LIMIT public posts
  * are fetched with two indexed, eligibility-filtered queries, enriched with
- * a bounded slice of the viewer's reaction history, then scored and ranked
- * in process. The store stays stateless (Postgres only), so this maps
+ * bounded slices of the viewer's reaction/comment/Day-view history (with
+ * recency decay), mutual-friend engagement on the candidates, and authors
+ * the viewer reported, then scored, diversity-adjusted and ranked in
+ * process. The store stays stateless (Postgres only), so this maps
  * cleanly onto a future Redis/Kafka serving path.
  */
 
 export const MUTUAL_CANDIDATE_LIMIT = 150;
 export const PUBLIC_CANDIDATE_LIMIT = 200;
 export const VIEWER_HISTORY_LIMIT = 500;
+export const COMMENT_HISTORY_LIMIT = 250;
+export const VIEW_HISTORY_LIMIT = 250;
+
+/** Half-life (days) for recency decay of like/comment/view affinity. */
+const AFFINITY_HALF_LIFE_DAYS = 30;
+/** Relative weight of each interaction kind when learning interests. */
+const HISTORY_KIND_WEIGHTS = { like: 1, comment: 1.5, view: 0.4 } as const;
 
 type FeedCandidateRow = StatusRow & { is_mutual: boolean };
 
 interface RankedEntry {
   item: FeedItem;
+  /** Diversity-adjusted score; this is what the cursor stores. */
   score: number;
   createdAtMs: number;
   id: string;
+  authorId: string;
+  type: string;
 }
 
 /* ------------------------------------------------------------------ */
@@ -324,6 +338,8 @@ async function fetchFeedCandidates(
 
 interface ViewerHistoryRow {
   author_id: string;
+  kind: "like" | "comment" | "view";
+  interacted_at: Date;
   type: string;
   text_content: string | null;
   music_genre: string | null;
@@ -331,35 +347,92 @@ interface ViewerHistoryRow {
   music_language: string | null;
 }
 
-async function fetchViewerHistory(userId: string): Promise<{
+interface ViewerHistory {
+  /** Combined decayed affinity (likes + 1.5×comments + 0.4×views); used for sponsored relevance. */
   authorAffinity: Map<string, number>;
+  authorLikeAffinity: Map<string, number>;
+  authorCommentAffinity: Map<string, number>;
+  authorViewAffinity: Map<string, number>;
   learnedTerms: Set<string>;
   learnedMultiWordTerms: string[];
-}> {
+  learnedTermWeights: Map<string, number>;
+}
+
+/**
+ * Bounded slices of the viewer's existing interaction history: recent
+ * reactions, comments (deleted comments excluded) and Day views from
+ * `status_views` (opened in the Day viewer — an explicit view, never
+ * feed impressions). Each interaction decays with a 30-day half-life so
+ * recent behavior gradually outweighs old behavior, and contributes
+ * kind-weighted terms (hashtags, music phrases, content words) to the
+ * learned interest profile. Interactions the viewer merely did not have
+ * (no row in any slice) never penalize anyone: there is no impression
+ * data to infer ignores from.
+ */
+async function fetchViewerHistory(userId: string): Promise<ViewerHistory> {
   const res = await query<ViewerHistoryRow>(
-    `SELECT
-       s.user_id AS author_id,
-       s.type,
-       s.text_content,
-       mt.genre AS music_genre,
-       mt.mood AS music_mood,
-       mt.language AS music_language
-     FROM status_reactions sr
-     JOIN user_statuses s ON s.id = sr.status_id
-     LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
-     WHERE sr.user_id = $1
-     ORDER BY sr.created_at DESC
-     LIMIT $2`,
-    [userId, VIEWER_HISTORY_LIMIT]
+    `WITH interactions AS (
+       (SELECT s.user_id AS author_id, 'like' AS kind, sr.created_at AS interacted_at,
+               s.type, s.text_content,
+               mt.genre AS music_genre, mt.mood AS music_mood, mt.language AS music_language
+        FROM status_reactions sr
+        JOIN user_statuses s ON s.id = sr.status_id
+        LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
+        WHERE sr.user_id = $1
+        ORDER BY sr.created_at DESC
+        LIMIT $2)
+       UNION ALL
+       (SELECT s.user_id, 'comment', pc.created_at,
+               s.type, s.text_content,
+               mt.genre, mt.mood, mt.language
+        FROM post_comments pc
+        JOIN user_statuses s ON s.id = pc.post_id
+        LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
+        WHERE pc.user_id = $1 AND pc.deleted_at IS NULL
+        ORDER BY pc.created_at DESC
+        LIMIT $3)
+       UNION ALL
+       (SELECT s.user_id, 'view', sv.viewed_at,
+               s.type, s.text_content,
+               mt.genre, mt.mood, mt.language
+        FROM status_views sv
+        JOIN user_statuses s ON s.id = sv.status_id
+        LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
+        WHERE sv.user_id = $1
+        ORDER BY sv.viewed_at DESC
+        LIMIT $4)
+     )
+     SELECT author_id, kind, interacted_at, type, text_content,
+            music_genre, music_mood, music_language
+     FROM interactions`,
+    [userId, VIEWER_HISTORY_LIMIT, COMMENT_HISTORY_LIMIT, VIEW_HISTORY_LIMIT]
   );
 
   const authorAffinity = new Map<string, number>();
-  const learnedTerms = new Set<string>();
+  const authorLikeAffinity = new Map<string, number>();
+  const authorCommentAffinity = new Map<string, number>();
+  const authorViewAffinity = new Map<string, number>();
+  const learnedTermWeights = new Map<string, number>();
+  const nowMs = Date.now();
+
+  const addAffinity = (map: Map<string, number>, authorId: string, value: number) => {
+    map.set(authorId, (map.get(authorId) ?? 0) + value);
+  };
+
   for (const row of res.rows) {
-    authorAffinity.set(
-      row.author_id,
-      (authorAffinity.get(row.author_id) ?? 0) + 1
+    const ageDays = Math.max(
+      0,
+      (nowMs - new Date(row.interacted_at).getTime()) / 86_400_000
     );
+    const decay = Math.pow(0.5, ageDays / AFFINITY_HALF_LIFE_DAYS);
+    const kindWeight = HISTORY_KIND_WEIGHTS[row.kind];
+
+    if (row.kind === "like") addAffinity(authorLikeAffinity, row.author_id, decay);
+    else if (row.kind === "comment")
+      addAffinity(authorCommentAffinity, row.author_id, decay);
+    else addAffinity(authorViewAffinity, row.author_id, decay);
+    addAffinity(authorAffinity, row.author_id, decay * kindWeight);
+
     const topics = extractStatusTopics({
       type: row.type,
       textContent: row.text_content,
@@ -367,15 +440,83 @@ async function fetchViewerHistory(userId: string): Promise<{
       musicMood: row.music_mood,
       musicLanguage: row.music_language,
     });
-    for (const term of learnedTermSet(topics)) {
-      learnedTerms.add(term);
+    for (const [term, factor] of learnedWeightedTerms(topics)) {
+      learnedTermWeights.set(
+        term,
+        (learnedTermWeights.get(term) ?? 0) + factor * kindWeight * decay
+      );
     }
   }
+
+  const learnedTerms = new Set(learnedTermWeights.keys());
   const learnedMultiWordTerms = [...learnedTerms].filter((term) =>
     term.includes(" ")
   );
 
-  return { authorAffinity, learnedTerms, learnedMultiWordTerms };
+  return {
+    authorAffinity,
+    authorLikeAffinity,
+    authorCommentAffinity,
+    authorViewAffinity,
+    learnedTerms,
+    learnedMultiWordTerms,
+    learnedTermWeights,
+  };
+}
+
+/**
+ * Distinct mutual friends who reacted to or commented on each candidate
+ * (one grouped query over the bounded candidate id list; no per-post
+ * queries). Posts the viewer's friends engage with are more relevant to
+ * the viewer even when the author is not a mutual friend.
+ */
+async function fetchMutualEngagement(
+  userId: string,
+  candidateIds: string[]
+): Promise<Map<string, number>> {
+  const engagement = new Map<string, number>();
+  if (candidateIds.length === 0) return engagement;
+
+  const res = await query<{ status_id: string; engagers: number | string }>(
+    `WITH mutual_authors AS (
+       SELECT CASE WHEN mf.user_one_id = $1 THEN mf.user_two_id ELSE mf.user_one_id END AS author_id
+       FROM mutual_friendships mf
+       WHERE mf.user_one_id = $1 OR mf.user_two_id = $1
+     ),
+     engagers AS (
+       SELECT sr.status_id, sr.user_id
+       FROM status_reactions sr
+       WHERE sr.status_id = ANY($2::uuid[])
+         AND sr.user_id IN (SELECT author_id FROM mutual_authors)
+       UNION
+       SELECT pc.post_id, pc.user_id
+       FROM post_comments pc
+       WHERE pc.post_id = ANY($2::uuid[])
+         AND pc.deleted_at IS NULL
+         AND pc.user_id IN (SELECT author_id FROM mutual_authors)
+     )
+     SELECT status_id, COUNT(DISTINCT user_id)::int AS engagers
+     FROM engagers
+     GROUP BY status_id`,
+    [userId, candidateIds]
+  );
+
+  for (const row of res.rows) {
+    engagement.set(row.status_id, Number(row.engagers));
+  }
+  return engagement;
+}
+
+/** Authors the viewer has explicitly reported (user-level reports). */
+async function fetchReportedAuthorIds(userId: string): Promise<Set<string>> {
+  const res = await query<{ reported_user_id: string }>(
+    `SELECT DISTINCT reported_user_id
+     FROM user_reports
+     WHERE reporter_id = $1
+     LIMIT 500`,
+    [userId]
+  );
+  return new Set(res.rows.map((row) => row.reported_user_id));
 }
 
 /* ------------------------------------------------------------------ */
@@ -468,14 +609,20 @@ export async function getPersonalizedFeed(
     ? decodeFeedCursor(options.cursor)
     : null;
 
-  const [preferences, candidates, history] = await Promise.all([
-    getFeedPreferences(userId),
-    fetchFeedCandidates(userId, options.type),
-    fetchViewerHistory(userId),
-  ]);
+  const [preferences, candidates, history, reportedAuthorIds] =
+    await Promise.all([
+      getFeedPreferences(userId),
+      fetchFeedCandidates(userId, options.type),
+      fetchViewerHistory(userId),
+      fetchReportedAuthorIds(userId),
+    ]);
+  const mutualEngagement = await fetchMutualEngagement(
+    userId,
+    candidates.map((row) => row.id)
+  );
 
   const nowMs = Date.now();
-  const ranked: RankedEntry[] = [];
+  const entries: RankedEntry[] = [];
 
   for (const row of candidates) {
     const topics = extractStatusTopics({
@@ -493,27 +640,36 @@ export async function getPersonalizedFeed(
 
     const explicitMatches = findTopicMatches(topics, preferences.interests);
     const createdAtMs = new Date(row.created_at).getTime();
+    const learnedTopicMatchStrength = countLearnedTopicMatches(
+      topics,
+      history.learnedTermWeights,
+      history.learnedMultiWordTerms
+    );
     const signals: FeedCandidateSignals = {
       isMutual: Boolean(row.is_mutual),
       explicitInterestMatch: explicitMatches[0] ?? null,
       explicitInterestMatchCount: explicitMatches.length,
-      hasLearnedTopicMatch: topicsIntersectTerms(
-        topics,
-        history.learnedTerms,
-        history.learnedMultiWordTerms
-      ),
-      authorInteractionCount: history.authorAffinity.get(row.user_id) ?? 0,
+      hasLearnedTopicMatch: learnedTopicMatchStrength > 0,
+      learnedTopicMatchStrength,
+      authorInteractionCount: history.authorLikeAffinity.get(row.user_id) ?? 0,
+      authorCommentCount: history.authorCommentAffinity.get(row.user_id) ?? 0,
+      authorViewCount: history.authorViewAffinity.get(row.user_id) ?? 0,
+      mutualEngagementCount: mutualEngagement.get(row.id) ?? 0,
+      isReportedAuthor: reportedAuthorIds.has(row.user_id),
       reactionCount: Number(row.reaction_count ?? 0),
+      commentCount: Number(row.comment_count ?? 0),
       ageHours: Math.max(0, (nowMs - createdAtMs) / 3_600_000),
     };
 
     const score = scoreFeedCandidate(signals);
     const classification = classifyFeedCandidate(signals);
 
-    ranked.push({
+    entries.push({
       score,
       createdAtMs,
       id: row.id,
+      authorId: row.user_id,
+      type: row.type,
       item: {
         ...mapStatusRow(row),
         feedSource: classification.feedSource,
@@ -524,6 +680,10 @@ export async function getPersonalizedFeed(
     });
   }
 
+  // Same-author / same-type diminishing penalties are baked into the
+  // score before sorting, so the existing tuple cursor (which stores
+  // this adjusted score) paginates the diversified order consistently.
+  const ranked = diversifyRankedEntries(entries);
   ranked.sort(compareRankedCandidates);
 
   const visible = cursorPosition

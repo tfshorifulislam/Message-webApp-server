@@ -504,3 +504,132 @@ describe("Feed cursor pagination", () => {
     expect(res.status).toBe(400);
   });
 });
+
+describe("Feed personalization from comments, mutual engagement and reports", () => {
+  const extraUsers: { commenter?: TestUser; reporter?: TestUser } = {};
+  const extraPosts: { reportedFresh?: string } = {};
+
+  beforeAll(async () => {
+    extraUsers.commenter = await createUser("commenter");
+    extraUsers.reporter = await createUser("reporter");
+    const secondMutual = await createUser("mutual2");
+
+    // Commenter commented three times on publicAuthor's PA3 ("daily
+    // journal entry"): comment affinity for that author, without any
+    // learned-topic overlap for PA2 ("cooking recipes for tonight").
+    for (let i = 0; i < 3; i += 1) {
+      await pool.query(
+        `WITH c AS (SELECT gen_random_uuid() AS id)
+         INSERT INTO post_comments
+           (id, post_id, user_id, parent_comment_id, root_comment_id, content)
+         SELECT c.id, $1, $2, NULL, c.id, $3 FROM c`,
+        [posts.PA3, extraUsers.commenter.id, `thoughtful comment ${i}`]
+      );
+    }
+    // One Day view so the status_views history slice is exercised too.
+    await pool.query(
+      `INSERT INTO status_views (status_id, user_id) VALUES ($1, $2)
+       ON CONFLICT DO NOTHING`,
+      [posts.H1, extraUsers.commenter.id]
+    );
+
+    // viewerA gains a second mutual friend; both mutual friends reacted
+    // to publicAuthor's PA2.
+    const [mfOne, mfTwo] = [users.viewerA.id, secondMutual.id].sort();
+    await pool.query(
+      `INSERT INTO mutual_friendships (user_one_id, user_two_id, accepted_request_id)
+       VALUES ($1, $2, NULL)
+       ON CONFLICT DO NOTHING`,
+      [mfOne, mfTwo]
+    );
+    await pool.query(
+      `INSERT INTO status_reactions (status_id, user_id, reaction)
+       VALUES ($1, $2, 'love'), ($3, $4, 'love')
+       ON CONFLICT DO NOTHING`,
+      [
+        posts.PA2,
+        users.mutualAuthor.id,
+        posts.PA2,
+        secondMutual.id,
+      ]
+    );
+
+    // Reporter explicitly reported publicAuthor (user-level report).
+    await pool.query(
+      `INSERT INTO user_reports (reporter_id, reported_user_id, reason)
+       VALUES ($1, $2, 'spam')`,
+      [extraUsers.reporter!.id, users.publicAuthor.id]
+    );
+
+    // Dedicated fresh post (age 0, safely inside the bounded candidate
+    // window) by an author the reporter also reported, for a controlled
+    // same-post reporter-vs-baseline comparison.
+    const freshAuthor = await createUser("freshreported");
+    const freshPost = await pool.query<{ id: string }>(
+      `INSERT INTO user_statuses
+         (user_id, type, text_content, visibility, expires_at, created_at)
+       VALUES ($1, 'text', 'fresh post by reported author', 'public',
+               NOW() + INTERVAL '23 hours', NOW())
+       RETURNING id`,
+      [freshAuthor.id]
+    );
+    extraPosts.reportedFresh = freshPost.rows[0].id;
+    await pool.query(
+      `INSERT INTO user_reports (reporter_id, reported_user_id, reason)
+       VALUES ($1, $2, 'spam')`,
+      [extraUsers.reporter!.id, freshAuthor.id]
+    );
+  });
+
+  it("boosts authors the viewer comments on", async () => {
+    const feed = await getFeed(extraUsers.commenter!);
+    expect(feed.status).toBe(200);
+    const pa2 = findItem(feed, posts.PA2);
+    expect(pa2?.feedSource).toBe("recommended");
+    expect(pa2?.recommendationReason).toBe(
+      "From an author you interact with"
+    );
+  });
+
+  it("recommends posts engaged with by two mutual friends", async () => {
+    const feed = await getFeed(users.viewerA);
+    expect(feed.status).toBe(200);
+    const pa2 = findItem(feed, posts.PA2);
+    expect(pa2?.feedSource).toBe("recommended");
+    expect(pa2?.recommendationReason).toBe("Popular with your friends");
+  });
+
+  it("demotes reported authors below otherwise-equal posts without hiding them", async () => {
+    // Collect the full paginated ordering (the shared DB may contain
+    // unrelated posts beyond the first page).
+    async function collectAllIds(user: TestUser): Promise<string[]> {
+      const ids: string[] = [];
+      let cursor: string | null = null;
+      for (let page = 0; page < 20; page += 1) {
+        const query = cursor
+          ? `?limit=50&cursor=${encodeURIComponent(cursor)}`
+          : "?limit=50";
+        const res = await getFeed(user, query);
+        expect(res.status).toBe(200);
+        ids.push(...res.body.data.items.map((i: { id: string }) => i.id));
+        if (!res.body.data.hasMore) break;
+        cursor = res.body.data.nextCursor;
+      }
+      return ids;
+    }
+
+    const reporterIds = await collectAllIds(extraUsers.reporter!);
+    const baselineIds = await collectAllIds(users.viewerD);
+    const postId = extraPosts.reportedFresh!;
+
+    // The reported author's fresh post is still reachable for the
+    // reporter (demoted, not excluded), but ranks strictly behind its
+    // position for the unconnected baseline viewer, whose only
+    // difference is the absence of the report.
+    expect(reporterIds).toContain(postId);
+    expect(baselineIds).toContain(postId);
+    expect(reporterIds.indexOf(postId)).toBeGreaterThan(
+      baselineIds.indexOf(postId)
+    );
+  });
+});
