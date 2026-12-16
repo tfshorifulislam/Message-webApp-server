@@ -4,10 +4,6 @@ import { createApp } from "../src/app";
 import { closeDatabasePool, pool } from "../src/config/database";
 import { initializeDatabaseSchema } from "../src/database/init";
 import { PostgresRateLimitStore } from "../src/middleware/postgres-rate-limit.store";
-import {
-  FRIENDSHIP_HOURLY_COUNTER_PREFIX,
-  FRIENDSHIP_WEEKLY_COUNTER_PREFIX,
-} from "../src/middleware/rate-limit.middleware";
 import { signAuthToken } from "../src/utils/jwt";
 
 const app = createApp();
@@ -20,6 +16,7 @@ interface TestUser {
 }
 
 const users: Record<"A" | "B", TestUser> = {} as Record<"A" | "B", TestUser>;
+const targets: TestUser[] = [];
 const createdUserIds: string[] = [];
 
 function auth(user: TestUser) {
@@ -51,54 +48,20 @@ async function send(to: TestUser, recipientId: string) {
     .send({ recipientId });
 }
 
-async function counterRow(prefix: string, userId: string) {
-  const res = await pool.query<{ total_hits: number; reset_time: Date }>(
-    "SELECT total_hits, reset_time FROM rate_limit_counters WHERE key = $1",
-    [`${prefix}${userId}`]
-  );
-  return res.rows[0];
-}
-
-async function expireWindow(prefix: string, userId: string) {
-  await pool.query(
-    `UPDATE rate_limit_counters
-     SET reset_time = NOW() - INTERVAL '1 second'
-     WHERE key = $1`,
-    [`${prefix}${userId}`]
-  );
-}
-
-async function seedHits(prefix: string, userId: string, hits: number) {
-  await pool.query(
-    `INSERT INTO rate_limit_counters (key, total_hits, reset_time)
-     VALUES ($1, $2, NOW() + INTERVAL '7 days')
-     ON CONFLICT (key) DO UPDATE SET
-       total_hits = EXCLUDED.total_hits,
-       reset_time = EXCLUDED.reset_time,
-       updated_at = NOW()`,
-    [`${prefix}${userId}`, hits]
-  );
-}
-
 beforeAll(async () => {
   await initializeDatabaseSchema({ schema: "public" });
-  // Direct table creation in the store is idempotent, but ensure counters
-  // for these fresh users start from a clean slate if re-run.
   users.A = await createUser("a");
   users.B = await createUser("b");
+  for (let i = 1; i <= 32; i += 1) {
+    targets.push(await createUser(`t${i}`));
+  }
 });
 
 afterAll(async () => {
   if (createdUserIds.length > 0) {
     await pool.query(
-      `DELETE FROM rate_limit_counters
-       WHERE key = ANY($1::text[])`,
-      [
-        createdUserIds.flatMap((id) => [
-          `${FRIENDSHIP_HOURLY_COUNTER_PREFIX}${id}`,
-          `${FRIENDSHIP_WEEKLY_COUNTER_PREFIX}${id}`,
-        ]),
-      ]
+      "DELETE FROM friendship_requests WHERE sender_id = ANY($1::uuid[]) OR recipient_id = ANY($1::uuid[])",
+      [createdUserIds]
     );
     await pool.query("DELETE FROM users WHERE id = ANY($1::uuid[])", [
       createdUserIds,
@@ -121,8 +84,6 @@ describe("PostgresRateLimitStore", () => {
       expect(second.totalHits).toBe(2);
       expect(second.resetTime!.getTime()).toBe(first.resetTime!.getTime());
 
-      // Expire the window deterministically (instead of sleeping past a
-      // sub-second window, which DB round-trip latency would make flaky).
       await pool.query(
         `UPDATE rate_limit_counters
          SET reset_time = NOW() - INTERVAL '1 second'
@@ -145,99 +106,78 @@ describe("PostgresRateLimitStore", () => {
   });
 });
 
-describe("Mutual request rate limits (production route)", () => {
-  it("blocks User A on the 31st request within an hour with an hourly 429", async () => {
+describe("Mutual request rolling 7-day limit (production route)", () => {
+  it("allows 30 outgoing requests within an hour (no hourly limit) and rejects the 31st with exact weekly 429", async () => {
     for (let i = 0; i < 30; i += 1) {
-      const res = await send(users.A, users.B.id);
-      // 1st creates the pending request; repeats are duplicates (409) but
-      // still pass through the limiter and must not be 429 yet.
-      expect(res.status).toBe(i === 0 ? 201 : 409);
+      const res = await send(users.A, targets[i].id);
+      expect(res.status).toBe(201);
+      expect(res.headers["x-mutual-weekly-ratelimit-limit"]).toBe("30");
+      expect(res.headers["x-mutual-weekly-ratelimit-remaining"]).toBe(
+        String(29 - i)
+      );
     }
 
-    const blocked = await send(users.A, users.B.id);
+    // Duplicate pending request returns 409, not 429 hourly limit, and does
+    // not change the quota check before it.
+    const dup = await send(users.A, targets[0].id);
+    expect(dup.status).toBe(409);
+
+    const blocked = await send(users.A, targets[30].id);
     expect(blocked.status).toBe(429);
-    expect(blocked.body.error.code).toBe(
-      "FRIENDSHIP_REQUEST_HOURLY_LIMIT_EXCEEDED"
+    expect(blocked.body.error.code).toBe("WEEKLY_MUTUAL_REQUEST_LIMIT_REACHED");
+    expect(blocked.body.error.message).toBe(
+      "Weekly mutual request limit reached"
     );
-    expect(blocked.body.error.message).toContain("hour");
-    expect(blocked.body.error.message).toContain("30");
+    expect(blocked.body.error.message.toLowerCase()).not.toContain("hour");
+    expect(blocked.headers["x-mutual-weekly-ratelimit-limit"]).toBe("30");
+    expect(blocked.headers["x-mutual-weekly-ratelimit-remaining"]).toBe("0");
 
-    expect(
-      (await counterRow(FRIENDSHIP_HOURLY_COUNTER_PREFIX, users.A.id))!
-        .total_hits
-    ).toBe(31);
+    const retryAfter = Number(blocked.headers["retry-after"]);
+    expect(Number.isFinite(retryAfter)).toBe(true);
+    // Oldest of the 30 just-created requests expires ~7 days from now.
+    expect(retryAfter).toBeGreaterThan(6 * 24 * 60 * 60);
   });
 
-  it("User B keeps an independent hourly counter (30 allowed, 31st blocked)", async () => {
-    for (let i = 0; i < 30; i += 1) {
-      const res = await send(users.B, users.A.id);
-      // A's pending request means these are duplicates (409), proving B
-      // passed A's exhausted limiter while keeping his own count.
-      expect(res.status).toBe(409);
-    }
+  it("User B keeps an independent rolling 7-day counter and cancelled requests still count", async () => {
+    const first = await send(users.B, targets[0].id);
+    expect(first.status).toBe(201);
 
-    const blocked = await send(users.B, users.A.id);
-    expect(blocked.status).toBe(429);
-    expect(blocked.body.error.code).toBe(
-      "FRIENDSHIP_REQUEST_HOURLY_LIMIT_EXCEEDED"
+    const cancelRes = await request(app)
+      .post(`/api/friendships/requests/${first.body.data.id}/cancel`)
+      .set(auth(users.B));
+    expect(cancelRes.status).toBe(200);
+
+    // Cancel did not restore quota: remaining should still be 29.
+    const second = await send(users.B, targets[1].id);
+    expect(second.status).toBe(201);
+    expect(second.headers["x-mutual-weekly-ratelimit-remaining"]).toBe("28");
+  });
+
+  it("allows sending again once the oldest request ages outside the rolling 7-day window", async () => {
+    await pool.query(
+      `UPDATE friendship_requests
+       SET created_at = NOW() - INTERVAL '8 days'
+       WHERE id = (
+         SELECT id FROM friendship_requests
+         WHERE sender_id = $1
+         ORDER BY created_at ASC
+         LIMIT 1
+       )`,
+      [users.A.id]
+    );
+
+    const allowed = await send(users.A, targets[30].id);
+    expect(allowed.status).toBe(201);
+    expect(allowed.headers["x-mutual-weekly-ratelimit-remaining"]).toBe("0");
+
+    const blockedAgain = await send(users.A, targets[31].id);
+    expect(blockedAgain.status).toBe(429);
+    expect(blockedAgain.body.error.message).toBe(
+      "Weekly mutual request limit reached"
     );
   });
 
-  it("blocks User A at the weekly limit independently of the hourly window", async () => {
-    // Hourly window expires (counter resets on next hit) while the weekly
-    // counter is seeded at the cap. Next send must hit the weekly limit.
-    await expireWindow(FRIENDSHIP_HOURLY_COUNTER_PREFIX, users.A.id);
-    await seedHits(FRIENDSHIP_WEEKLY_COUNTER_PREFIX, users.A.id, 70);
-
-    const blocked = await send(users.A, users.B.id);
-    expect(blocked.status).toBe(429);
-    expect(blocked.body.error.code).toBe(
-      "FRIENDSHIP_REQUEST_WEEKLY_LIMIT_EXCEEDED"
-    );
-    expect(blocked.body.error.message).toContain("7 days");
-    expect(blocked.body.error.message).toContain("70");
-
-    // Hourly really did reset (its counter restarted), and weekly counts
-    // the blocked attempt too.
-    expect(
-      (await counterRow(FRIENDSHIP_HOURLY_COUNTER_PREFIX, users.A.id))!
-        .total_hits
-    ).toBe(1);
-    expect(
-      (await counterRow(FRIENDSHIP_WEEKLY_COUNTER_PREFIX, users.A.id))!
-        .total_hits
-    ).toBe(71);
-  });
-
-  it("User B's weekly limit remains independent of User A's", async () => {
-    await expireWindow(FRIENDSHIP_HOURLY_COUNTER_PREFIX, users.B.id);
-
-    const res = await send(users.B, users.A.id);
-    // Not weekly-blocked: passes both limiters, fails on duplicate (409).
-    expect(res.status).toBe(409);
-    expect(
-      (await counterRow(FRIENDSHIP_WEEKLY_COUNTER_PREFIX, users.B.id))!
-        .total_hits
-    ).toBeLessThan(70);
-  });
-
-  it("both windows reset after expiry and sending works again", async () => {
-    await expireWindow(FRIENDSHIP_HOURLY_COUNTER_PREFIX, users.A.id);
-    await expireWindow(FRIENDSHIP_WEEKLY_COUNTER_PREFIX, users.A.id);
-
-    const res = await send(users.A, users.B.id);
-    expect(res.status).toBe(409); // duplicate pending, i.e. limiter passed
-    expect(
-      (await counterRow(FRIENDSHIP_HOURLY_COUNTER_PREFIX, users.A.id))!
-        .total_hits
-    ).toBe(1);
-    expect(
-      (await counterRow(FRIENDSHIP_WEEKLY_COUNTER_PREFIX, users.A.id))!
-        .total_hits
-    ).toBe(1);
-  });
-
-  it("unauthenticated requests are rejected with 401 before any limiter", async () => {
+  it("unauthenticated requests are rejected with 401", async () => {
     const res = await request(app)
       .post("/api/friendships/requests")
       .send({ recipientId: users.B.id });

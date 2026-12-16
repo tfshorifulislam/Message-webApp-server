@@ -195,10 +195,39 @@ export async function sendFriendshipRequest(
         [senderId]
       );
       if ((weeklyCountRes.rows[0]?.count ?? 0) >= 30) {
+        const oldestRes = await client.query<{
+          oldest_created_at: Date | string | null;
+        }>(
+          `SELECT MIN(created_at) AS oldest_created_at
+           FROM friendship_requests
+           WHERE sender_id = $1
+             AND created_at >= NOW() - INTERVAL '7 days'`,
+          [senderId]
+        );
+        const oldestCreatedAt = oldestRes.rows[0]?.oldest_created_at;
+        let headers: Record<string, string> = {
+          "X-Mutual-Weekly-RateLimit-Limit": "30",
+          "X-Mutual-Weekly-RateLimit-Remaining": "0",
+        };
+        if (oldestCreatedAt) {
+          const resetMs =
+            new Date(oldestCreatedAt).getTime() + 7 * 24 * 60 * 60 * 1000;
+          const retryAfterSeconds = Math.max(
+            1,
+            Math.ceil((resetMs - Date.now()) / 1000)
+          );
+          headers = {
+            ...headers,
+            "Retry-After": String(retryAfterSeconds),
+            "X-Mutual-Weekly-RateLimit-Reset": String(retryAfterSeconds),
+          };
+        }
         throw new AppError(
           "Weekly mutual request limit reached",
           429,
-          "WEEKLY_MUTUAL_REQUEST_LIMIT_REACHED"
+          "WEEKLY_MUTUAL_REQUEST_LIMIT_REACHED",
+          undefined,
+          headers
         );
       }
 
@@ -690,4 +719,17 @@ export async function getFriendshipStatus(
   }
 
   return { ...base, status: "none", isMutual: false };
+}
+
+export async function getWeeklyMutualRequestCount(
+  senderId: string
+): Promise<number> {
+  const res = await query<{ count: number }>(
+    `SELECT COUNT(*)::int AS count
+     FROM friendship_requests
+     WHERE sender_id = $1
+       AND created_at >= NOW() - INTERVAL '7 days'`,
+    [senderId]
+  );
+  return res.rows[0]?.count ?? 0;
 }

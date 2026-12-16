@@ -19,6 +19,11 @@ export function errorHandler(
   _next: NextFunction
 ): void {
   if (err instanceof AppError) {
+    if (err.headers) {
+      for (const [key, value] of Object.entries(err.headers)) {
+        res.setHeader(key, value);
+      }
+    }
     res.status(err.statusCode).json({
       success: false,
       error: {

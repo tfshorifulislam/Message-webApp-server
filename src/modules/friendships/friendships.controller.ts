@@ -6,6 +6,7 @@ import {
   cancelFriendshipRequest,
   getFriendshipStatus,
   getUnreadIncomingFriendshipRequestsCount,
+  getWeeklyMutualRequestCount,
   listIncomingFriendshipRequests,
   listMutualFriends,
   listOutgoingFriendshipRequests,
@@ -29,6 +30,10 @@ export const sendFriendshipRequestHandler = asyncHandler(
       authUser.id,
       String(req.body.recipientId)
     );
+    const weeklyUsed = await getWeeklyMutualRequestCount(authUser.id);
+    const weeklyRemaining = Math.max(0, 30 - weeklyUsed);
+    res.setHeader("X-Mutual-Weekly-RateLimit-Limit", "30");
+    res.setHeader("X-Mutual-Weekly-RateLimit-Remaining", String(weeklyRemaining));
     res.status(201).json({ success: true, data: request });
   }
 );

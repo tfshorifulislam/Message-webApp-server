@@ -1,6 +1,5 @@
 import { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
-import { friendshipRequestRateLimiter } from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   acceptFriendshipRequestHandler,
@@ -34,12 +33,10 @@ router.get(
 );
 
 // Send a Mutual request (acting user is always the authenticated user).
-// `authenticate` (router.use above) runs first; the rate limiters then key
-// on the authenticated user id: 30/hour and 70/7days per user, backed by
-// the shared PostgreSQL store.
+// `authenticate` (router.use above) runs first; sendFriendshipRequest
+// enforces the authoritative limit of 30 outgoing requests per rolling 7 days.
 router.post(
   "/requests",
-  friendshipRequestRateLimiter,
   validate({ body: sendFriendshipRequestSchema }),
   sendFriendshipRequestHandler
 );

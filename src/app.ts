@@ -25,7 +25,18 @@ export function createApp(): Application {
       credentials: true,
       methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
       allowedHeaders: ["Content-Type", "Authorization", "x-csrf-token", "Range", "If-Range"],
-      exposedHeaders: ["Content-Range", "Accept-Ranges", "Content-Length"],
+      exposedHeaders: [
+        "Content-Range",
+        "Accept-Ranges",
+        "Content-Length",
+        "Retry-After",
+        "RateLimit-Limit",
+        "RateLimit-Remaining",
+        "RateLimit-Reset",
+        "X-Mutual-Weekly-RateLimit-Limit",
+        "X-Mutual-Weekly-RateLimit-Remaining",
+        "X-Mutual-Weekly-RateLimit-Reset",
+      ],
     })
   );
 
