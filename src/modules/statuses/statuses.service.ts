@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import type { PoolClient } from "pg";
 import { config } from "../../config";
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
@@ -256,6 +257,31 @@ async function resolveValidatedMusicSelection(
  * non-expiring) so existing feed content is not retroactively hidden.
  */
 const ACTIVE_STATUS_WHERE = "(s.expires_at IS NULL OR s.expires_at > NOW())";
+const MAX_DAILY_POSTS = 5;
+
+async function assertDailyPostLimitNotReached(
+  client: PoolClient,
+  userId: string
+): Promise<void> {
+  // Serialize concurrent post creations for the same user.
+  await client.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+
+  const countRes = await client.query<{ count: number }>(
+    `SELECT COUNT(*)::int AS count
+     FROM user_statuses
+     WHERE user_id = $1
+       AND (created_at AT TIME ZONE 'Asia/Dhaka')::date = (NOW() AT TIME ZONE 'Asia/Dhaka')::date`,
+    [userId]
+  );
+
+  if ((countRes.rows[0]?.count ?? 0) >= MAX_DAILY_POSTS) {
+    throw new AppError(
+      "Today's post limit reached",
+      429,
+      "DAILY_POST_LIMIT_REACHED"
+    );
+  }
+}
 
 export async function createTextStatus(
   userId: string,
@@ -285,22 +311,25 @@ export async function createTextStatus(
     input.musicEndSeconds
   );
 
-  const inserted = await query<{ id: string }>(
-    `INSERT INTO user_statuses (
-       user_id, type, text_content, background_color, visibility,
-       music_track_id, music_start_seconds, music_end_seconds
-     )
-     VALUES ($1, 'text', $2, $3, 'public', $4, $5, $6)
-     RETURNING id`,
-    [
-      userId,
-      trimmed,
-      input.backgroundColor || DEFAULT_STATUS_BG,
-      music?.trackId ?? null,
-      music?.startSeconds ?? null,
-      music?.endSeconds ?? null,
-    ]
-  );
+  const inserted = await withTransaction(async (client) => {
+    await assertDailyPostLimitNotReached(client, userId);
+    return client.query<{ id: string }>(
+      `INSERT INTO user_statuses (
+         user_id, type, text_content, background_color, visibility,
+         music_track_id, music_start_seconds, music_end_seconds
+       )
+       VALUES ($1, 'text', $2, $3, 'public', $4, $5, $6)
+       RETURNING id`,
+      [
+        userId,
+        trimmed,
+        input.backgroundColor || DEFAULT_STATUS_BG,
+        music?.trackId ?? null,
+        music?.startSeconds ?? null,
+        music?.endSeconds ?? null,
+      ]
+    );
+  });
 
   if (music) {
     void incrementMusicTrackPlayCount(music.trackId).catch(() => {});
@@ -359,24 +388,26 @@ export async function createImageStatus(
     input.musicEndSeconds
   );
 
-  const inserted = await query<{ id: string }>(
-    `INSERT INTO user_statuses (
-       user_id,
-       type,
-       text_content,
-       image_public_id,
-       image_url,
-       image_mime_type,
-       image_byte_size,
-       image_data,
-       visibility,
-       music_track_id,
-       music_start_seconds,
-       music_end_seconds
-     )
-     VALUES ($1, 'image', $2, $3, $4, $5, $6, $7, 'public', $8, $9, $10)
-     RETURNING id`,
-    [
+  const inserted = await withTransaction(async (client) => {
+    await assertDailyPostLimitNotReached(client, userId);
+    return client.query<{ id: string }>(
+      `INSERT INTO user_statuses (
+         user_id,
+         type,
+         text_content,
+         image_public_id,
+         image_url,
+         image_mime_type,
+         image_byte_size,
+         image_data,
+         visibility,
+         music_track_id,
+         music_start_seconds,
+         music_end_seconds
+       )
+       VALUES ($1, 'image', $2, $3, $4, $5, $6, $7, 'public', $8, $9, $10)
+       RETURNING id`,
+      [
       userId,
       caption,
       cloudUpload?.publicId ?? null,
@@ -388,7 +419,8 @@ export async function createImageStatus(
       music?.startSeconds ?? null,
       music?.endSeconds ?? null,
     ]
-  );
+    );
+  });
 
   if (music) {
     void incrementMusicTrackPlayCount(music.trackId).catch(() => {});
@@ -829,6 +861,7 @@ export async function createVideoStatus(
   const caption = input.caption?.trim() || null;
 
   const insertedId = await withTransaction(async (client) => {
+    await assertDailyPostLimitNotReached(client, userId);
     const inserted = await client.query<{ id: string }>(
       `INSERT INTO user_statuses (
          user_id,

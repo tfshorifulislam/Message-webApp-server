@@ -187,6 +187,21 @@ export async function sendFriendshipRequest(
         );
       }
 
+      const weeklyCountRes = await client.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count
+         FROM friendship_requests
+         WHERE sender_id = $1
+           AND created_at >= NOW() - INTERVAL '7 days'`,
+        [senderId]
+      );
+      if ((weeklyCountRes.rows[0]?.count ?? 0) >= 30) {
+        throw new AppError(
+          "Weekly mutual request limit reached",
+          429,
+          "WEEKLY_MUTUAL_REQUEST_LIMIT_REACHED"
+        );
+      }
+
       const insertRes = await client.query<FriendshipRequestRow>(
         `INSERT INTO friendship_requests (sender_id, recipient_id)
          VALUES ($1, $2)
