@@ -160,7 +160,11 @@ export async function updateOwnProfile(
     updates.push(`username = $${values.length}`);
   }
   if (input.bio !== undefined) {
-    values.push(input.bio);
+    const normalizedBio = input.bio.trim();
+    if (normalizedBio.length > 200) {
+      throw new AppError("Bio must be 200 characters or less", 400, "VALIDATION_ERROR");
+    }
+    values.push(normalizedBio);
     updates.push(`bio = $${values.length}`);
   }
   if (input.avatarUrl !== undefined) {

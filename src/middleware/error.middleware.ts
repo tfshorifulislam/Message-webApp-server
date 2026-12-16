@@ -36,11 +36,12 @@ export function errorHandler(
   }
 
   if (err instanceof ZodError) {
+    const firstIssueMessage = err.issues[0]?.message;
     res.status(400).json({
       success: false,
       error: {
         code: "VALIDATION_ERROR",
-        message: "Invalid request data",
+        message: firstIssueMessage || "Invalid request data",
         details: err.issues.map((issue) => ({
           path: issue.path.join("."),
           message: issue.message,

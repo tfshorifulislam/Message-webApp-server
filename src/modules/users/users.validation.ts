@@ -11,7 +11,11 @@ export const updateProfileSchema = z
         message: "Username must be 3-30 characters (letters, numbers, underscores)",
       })
       .optional(),
-    bio: z.string().trim().max(300).optional(),
+    bio: z
+      .string()
+      .trim()
+      .max(200, "Bio must be 200 characters or less")
+      .optional(),
     avatarUrl: z.string().url("Invalid avatar URL").nullable().optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {

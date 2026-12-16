@@ -278,6 +278,47 @@ describe("Callink Backend Integration Tests", () => {
       expect(lookupByOther.status).toBe(200);
       expect(lookupByOther.body.data.mutualCount).toBe(0);
     });
+
+    it("enforces 200-character bio limit, preserves line breaks, and allows clearing bio", async () => {
+      const multiline200 = `${"a".repeat(100)}\n${"b".repeat(99)}`;
+      expect(multiline200.length).toBe(200);
+
+      const okRes = await request(app)
+        .patch("/api/users/me")
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf)
+        .send({ bio: `  ${multiline200}  ` });
+
+      expect(okRes.status).toBe(200);
+      expect(okRes.body.data.bio).toBe(multiline200);
+
+      const overLimitRes = await request(app)
+        .patch("/api/users/me")
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf)
+        .send({ bio: "c".repeat(201) });
+
+      expect(overLimitRes.status).toBe(400);
+      expect(overLimitRes.body.error.code).toBe("VALIDATION_ERROR");
+      expect(overLimitRes.body.error.message).toBe("Bio must be 200 characters or less");
+
+      // Existing bio must remain intact after rejected validation
+      const afterReject = await request(app)
+        .get("/api/users/me")
+        .set("Cookie", userA.cookieHeader);
+      expect(afterReject.status).toBe(200);
+      expect(afterReject.body.data.bio).toBe(multiline200);
+
+      // Clearing bio with empty string removes existing bio
+      const clearRes = await request(app)
+        .patch("/api/users/me")
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf)
+        .send({ bio: "" });
+
+      expect(clearRes.status).toBe(200);
+      expect(clearRes.body.data.bio).toBe("");
+    });
   });
 
   describe("Conversations & CSRF", () => {
