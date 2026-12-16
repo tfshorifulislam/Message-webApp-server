@@ -7,6 +7,7 @@ import {
   createTextStatusHandler,
   createVideoStatusHandler,
   deleteStatusHandler,
+  editStatusCaptionHandler,
   getStatusByIdHandler,
   getStatusImageHandler,
   getStatusReactionsHandler,
@@ -21,6 +22,7 @@ import {
   authorizeVideoStatusSchema,
   createTextStatusSchema,
   createVideoStatusSchema,
+  editStatusCaptionSchema,
   listStatusReactionsQuerySchema,
   listStatusesQuerySchema,
   shareStatusSchema,
@@ -82,6 +84,12 @@ router.get(
   "/:statusId/image",
   validate({ params: statusIdParamSchema }),
   getStatusImageHandler
+);
+
+router.patch(
+  "/:statusId",
+  validate({ params: statusIdParamSchema, body: editStatusCaptionSchema }),
+  editStatusCaptionHandler
 );
 
 router.delete(

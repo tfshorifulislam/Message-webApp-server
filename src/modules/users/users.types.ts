@@ -1,3 +1,5 @@
+import type { PostEditQuota } from "../statuses/statuses.types";
+
 export interface UserPrivacySettings {
   showLastSeen: boolean;
   showOnlineStatus: boolean;
@@ -33,6 +35,7 @@ export interface OwnUserProfile extends PublicUser {
   email: string;
   createdAt: string;
   settings?: UserPrivacySettings;
+  postEditQuota?: PostEditQuota;
 }
 
 export interface UpdateProfileInput {

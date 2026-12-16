@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS users (
   username VARCHAR(50) UNIQUE NOT NULL,
   avatar_url TEXT,
   bio VARCHAR(300) NOT NULL DEFAULT '',
+  post_edit_date DATE,
+  post_edit_count INTEGER NOT NULL DEFAULT 0 CHECK (post_edit_count >= 0),
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),

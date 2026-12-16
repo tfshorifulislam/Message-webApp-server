@@ -73,6 +73,9 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         username VARCHAR(50) UNIQUE NOT NULL,
         avatar_url TEXT,
         bio VARCHAR(300) NOT NULL DEFAULT '',
+        post_edit_date DATE,
+        post_edit_count INTEGER NOT NULL DEFAULT 0
+          CHECK (post_edit_count >= 0),
         is_active BOOLEAN NOT NULL DEFAULT TRUE,
         privacy_settings JSONB NOT NULL DEFAULT '{}'::jsonb,
         role VARCHAR(20) NOT NULL DEFAULT 'member'
@@ -92,6 +95,12 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS is_verified BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE users
         ADD COLUMN IF NOT EXISTS verified_until TIMESTAMPTZ;
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS post_edit_date DATE;
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS post_edit_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE users DROP CONSTRAINT IF EXISTS users_post_edit_count_nonneg;
+      ALTER TABLE users ADD CONSTRAINT users_post_edit_count_nonneg CHECK (post_edit_count >= 0);
       CREATE INDEX IF NOT EXISTS idx_users_verified_until
         ON users (verified_until);
       CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));

@@ -1,6 +1,51 @@
 export type MessageStatusType = "sent" | "delivered" | "read";
 export type MessageContentType = "text" | "image" | "file" | "voice" | "system";
 
+export const ALLOWED_MESSAGE_REACTIONS = [
+  "❤️",
+  "😂",
+  "😮",
+  "😢",
+  "😡",
+  "👍",
+  "👎",
+] as const;
+
+export type AllowedMessageReaction = (typeof ALLOWED_MESSAGE_REACTIONS)[number];
+
+const ALLOWED_REACTION_SET = new Set<string>(ALLOWED_MESSAGE_REACTIONS);
+
+export function normalizeReactionEmoji(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed === "\u2764" ? "❤️" : trimmed;
+}
+
+export function isAllowedReactionEmoji(raw: string): boolean {
+  return ALLOWED_REACTION_SET.has(normalizeReactionEmoji(raw));
+}
+
+export interface MessageReplyPreview {
+  id: string;
+  senderId: string;
+  senderName: string | null;
+  messageType: MessageContentType;
+  content: string;
+  isEncrypted?: boolean;
+  attachment?: {
+    id: string;
+    fileName: string;
+    mimeType: string;
+    byteSize: number;
+  } | null;
+  voice?: {
+    id: string;
+    durationMs: number;
+    mimeType: string;
+  } | null;
+  deletedAt: string | null;
+  isUnavailable?: boolean;
+}
+
 export interface VoiceMessageMetadata {
   id: string;
   mimeType: string;
@@ -37,6 +82,7 @@ export interface MessageResponse {
   conversationId: string;
   senderId: string;
   replyToId: string | null;
+  replyTo?: MessageReplyPreview | null;
   content: string;
   messageType: MessageContentType;
   isEncrypted?: boolean;

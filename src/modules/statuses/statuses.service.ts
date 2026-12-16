@@ -24,8 +24,11 @@ import {
   verifySignedVideoStatusToken,
 } from "../messages/cloudinary.service";
 import {
+  computePostEditQuota,
+  MAX_DAILY_POST_EDITS,
   PaginatedStatusLikers,
   PaginatedStatuses,
+  PostEditQuota,
   StatusItem,
   StatusType,
   StatusVisibility,
@@ -35,6 +38,7 @@ export const MAX_STATUS_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_STATUS_VIDEO_BYTES = 100 * 1024 * 1024;
 export const MAX_STATUS_VIDEO_DURATION_SECONDS = 60;
 const MAX_TEXT_STATUS_LENGTH = 500;
+const MAX_STATUS_CAPTION_LENGTH = 700;
 const DEFAULT_STATUS_BG = "#1f2c34";
 
 const ALLOWED_STATUS_IMAGE_MIMES = new Set([
@@ -753,6 +757,147 @@ export async function deleteOwnStatus(
   }
 
   return { id: statusId, deleted: true };
+}
+
+export async function editOwnStatusCaption(
+  statusId: string,
+  userId: string,
+  input: { caption?: string | null; textContent?: string | null }
+): Promise<{ status: StatusItem; editQuota: PostEditQuota }> {
+  const rawCaption =
+    input.caption !== undefined ? input.caption : input.textContent;
+  if (rawCaption === undefined) {
+    throw new AppError("Caption is required", 400, "CAPTION_REQUIRED");
+  }
+
+  const trimmed = typeof rawCaption === "string" ? rawCaption.trim() : "";
+  if (trimmed.length > MAX_STATUS_CAPTION_LENGTH) {
+    throw new AppError(
+      "Caption cannot exceed 700 characters",
+      400,
+      "CAPTION_TOO_LONG"
+    );
+  }
+  const nextTextContent = trimmed.length > 0 ? trimmed : null;
+
+  const updatedQuota = await withTransaction(async (client) => {
+    // Acquire user lock first (matches assertDailyPostLimitNotReached lock order)
+    // so concurrent edits by the same user serialize cleanly without deadlocks.
+    const userRes = await client.query<{
+      id: string;
+      post_edit_date: string | null;
+      post_edit_count: number;
+      today_dhaka: string;
+    }>(
+      `SELECT
+         id,
+         post_edit_date::text AS post_edit_date,
+         post_edit_count,
+         ((NOW() AT TIME ZONE 'Asia/Dhaka')::date)::text AS today_dhaka
+       FROM users
+       WHERE id = $1
+       FOR UPDATE`,
+      [userId]
+    );
+    const userRow = userRes.rows[0];
+    if (!userRow) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+
+    const existingRes = await client.query<{
+      id: string;
+      user_id: string;
+      type: StatusType;
+      deleted_at: Date | null;
+      is_active_status: boolean;
+    }>(
+      `SELECT
+         id,
+         user_id,
+         type,
+         deleted_at,
+         (expires_at IS NULL OR expires_at > NOW()) AS is_active_status
+       FROM user_statuses
+       WHERE id = $1
+       FOR UPDATE`,
+      [statusId]
+    );
+    const statusRow = existingRes.rows[0];
+    if (!statusRow || statusRow.deleted_at || !statusRow.is_active_status) {
+      throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
+    }
+
+    if (statusRow.user_id !== userId) {
+      throw new AppError(
+        "You can only edit your own post",
+        403,
+        "FORBIDDEN_STATUS_ACTION"
+      );
+    }
+
+    if (statusRow.type === "text") {
+      if (!nextTextContent) {
+        throw new AppError(
+          "Status text cannot be empty",
+          400,
+          "EMPTY_STATUS_TEXT"
+        );
+      }
+      if (nextTextContent.length > MAX_TEXT_STATUS_LENGTH) {
+        throw new AppError(
+          "Text Status cannot exceed 500 characters",
+          400,
+          "TEXT_STATUS_TOO_LONG"
+        );
+      }
+    }
+
+    const currentQuota = computePostEditQuota(
+      userRow.post_edit_date,
+      userRow.post_edit_count,
+      userRow.today_dhaka
+    );
+    if (currentQuota.used >= MAX_DAILY_POST_EDITS) {
+      throw new AppError(
+        "Daily edit limit reached (5/5)",
+        429,
+        "DAILY_POST_EDIT_LIMIT_REACHED"
+      );
+    }
+
+    await client.query(
+      `UPDATE user_statuses
+       SET text_content = $1
+       WHERE id = $2 AND user_id = $3 AND deleted_at IS NULL`,
+      [nextTextContent, statusId, userId]
+    );
+
+    const quotaUpdateRes = await client.query<{
+      post_edit_date: string;
+      post_edit_count: number;
+    }>(
+      `UPDATE users
+       SET
+         post_edit_date = ($2)::date,
+         post_edit_count = CASE
+           WHEN post_edit_date = ($2)::date THEN post_edit_count + 1
+           ELSE 1
+         END
+       WHERE id = $1
+       RETURNING post_edit_date::text AS post_edit_date, post_edit_count`,
+      [userId, userRow.today_dhaka]
+    );
+
+    const nextRow = quotaUpdateRes.rows[0];
+    return computePostEditQuota(
+      nextRow?.post_edit_date ?? userRow.today_dhaka,
+      nextRow?.post_edit_count ?? currentQuota.used + 1,
+      userRow.today_dhaka
+    );
+  });
+
+  const status = await getStatusById(statusId, userId);
+  return { status, editQuota: updatedQuota };
 }
 
 export async function authorizeVideoStatusUpload(

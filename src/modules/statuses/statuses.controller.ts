@@ -7,6 +7,7 @@ import {
   createTextStatus,
   createVideoStatus,
   deleteOwnStatus,
+  editOwnStatusCaption,
   getStatusById,
   getStatusImageData,
   listActiveDaySummary,
@@ -175,6 +176,19 @@ export const deleteStatusHandler = asyncHandler(
     const authUser = getAuthenticatedUser(req);
     const statusId = String(req.params.statusId);
     const result = await deleteOwnStatus(statusId, authUser.id);
+
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const editStatusCaptionHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = String(req.params.statusId);
+    const result = await editOwnStatusCaption(statusId, authUser.id, req.body);
 
     res.status(200).json({
       success: true,

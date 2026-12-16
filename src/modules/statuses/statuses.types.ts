@@ -46,6 +46,30 @@ export interface StatusItem {
   author: StatusAuthor;
 }
 
+export const MAX_DAILY_POST_EDITS = 5;
+
+export interface PostEditQuota {
+  limit: number;
+  used: number;
+  remaining: number;
+}
+
+export function computePostEditQuota(
+  postEditDate: string | null | undefined,
+  postEditCount: number | null | undefined,
+  todayDhaka: string
+): PostEditQuota {
+  const used =
+    postEditDate === todayDhaka
+      ? Math.max(0, Number(postEditCount ?? 0))
+      : 0;
+  return {
+    limit: MAX_DAILY_POST_EDITS,
+    used,
+    remaining: Math.max(0, MAX_DAILY_POST_EDITS - used),
+  };
+}
+
 export interface PaginatedStatuses {
   items: StatusItem[];
   pagination: {

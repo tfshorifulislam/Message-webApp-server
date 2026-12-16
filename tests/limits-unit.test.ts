@@ -4,6 +4,8 @@ interface PostRow {
   id: string;
   user_id: string;
   type: "text" | "image" | "video";
+  text_content?: string | null;
+  deleted_at?: Date | null;
   created_at: Date;
 }
 
@@ -21,6 +23,7 @@ interface FriendshipRequestRow {
 const state = {
   now: new Date("2026-12-16T10:00:00.000Z"), // 16:00 Asia/Dhaka
   posts: [] as PostRow[],
+  editQuotaByUser: new Map<string, { date: string | null; count: number }>(),
   requests: [] as FriendshipRequestRow[],
   users: new Set<string>(["user-1", "user-2", "user-3"]),
   locks: new Map<string, Promise<void>>(),
@@ -49,6 +52,92 @@ async function acquireLock(key: string): Promise<() => void> {
 
 async function executeSql(sql: string, params: unknown[] = []) {
   const normalized = sql.replace(/\s+/g, " ").trim();
+
+  if (normalized.startsWith("SELECT id, post_edit_date::text AS post_edit_date")) {
+    const userId = params[0] as string;
+    const todayDhaka = toDhakaDateString(state.now);
+    const entry = state.editQuotaByUser.get(userId) ?? { date: null, count: 0 };
+    return {
+      rows: [
+        {
+          id: userId,
+          post_edit_date: entry.date,
+          post_edit_count: entry.count,
+          today_dhaka: todayDhaka,
+        },
+      ],
+      rowCount: 1,
+    };
+  }
+
+  if (normalized.startsWith("SELECT id, user_id, type, deleted_at")) {
+    const statusId = params[0] as string;
+    const post = state.posts.find((p) => p.id === statusId);
+    return {
+      rows: post
+        ? [
+            {
+              id: post.id,
+              user_id: post.user_id,
+              type: post.type,
+              deleted_at: post.deleted_at ?? null,
+              is_active_status: true,
+            },
+          ]
+        : [],
+      rowCount: post ? 1 : 0,
+    };
+  }
+
+  if (normalized.startsWith("UPDATE user_statuses SET text_content = $1")) {
+    const nextText = params[0] as string | null;
+    const statusId = params[1] as string;
+    const userId = params[2] as string;
+    const post = state.posts.find(
+      (p) => p.id === statusId && p.user_id === userId && !p.deleted_at
+    );
+    if (post) post.text_content = nextText;
+    return { rows: [], rowCount: post ? 1 : 0 };
+  }
+
+  if (normalized.startsWith("UPDATE users SET post_edit_date = ($2)::date")) {
+    const userId = params[0] as string;
+    const todayDhaka = params[1] as string;
+    const prev = state.editQuotaByUser.get(userId) ?? { date: null, count: 0 };
+    const nextCount = prev.date === todayDhaka ? prev.count + 1 : 1;
+    state.editQuotaByUser.set(userId, { date: todayDhaka, count: nextCount });
+    return {
+      rows: [{ post_edit_date: todayDhaka, post_edit_count: nextCount }],
+      rowCount: 1,
+    };
+  }
+
+  if (normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, deleted_at FROM user_statuses")) {
+    const statusId = params[0] as string;
+    const post = state.posts.find((p) => p.id === statusId);
+    return {
+      rows: post
+        ? [
+            {
+              id: post.id,
+              user_id: post.user_id,
+              image_public_id: null,
+              video_public_id: null,
+              deleted_at: post.deleted_at ?? null,
+            },
+          ]
+        : [],
+      rowCount: post ? 1 : 0,
+    };
+  }
+
+  if (normalized.startsWith("UPDATE user_statuses SET deleted_at = NOW()")) {
+    const statusId = params[0] as string;
+    const userId = params[1] as string;
+    const post = state.posts.find((p) => p.id === statusId && p.user_id === userId);
+    if (post) post.deleted_at = new Date(state.now.getTime());
+    return { rows: [], rowCount: post ? 1 : 0 };
+  }
 
   if (normalized.startsWith("SELECT id FROM users WHERE id = $1 FOR UPDATE")) {
     return { rows: [{ id: params[0] }], rowCount: 1 };
@@ -86,6 +175,8 @@ async function executeSql(sql: string, params: unknown[] = []) {
       id,
       user_id: userId,
       type,
+      text_content: "hello",
+      deleted_at: null,
       created_at: new Date(state.now.getTime()),
     });
     return { rows: [{ id }], rowCount: 1 };
@@ -101,7 +192,7 @@ async function executeSql(sql: string, params: unknown[] = []) {
               id: post.id,
               user_id: post.user_id,
               type: post.type,
-              text_content: "hello",
+              text_content: post.text_content ?? null,
               background_color: "#111",
               image_mime_type: null,
               image_url: null,
@@ -217,7 +308,12 @@ vi.mock("../src/config", () => ({
   },
 }));
 
-import { createImageStatus, createTextStatus } from "../src/modules/statuses/statuses.service";
+import {
+  createImageStatus,
+  createTextStatus,
+  deleteOwnStatus,
+  editOwnStatusCaption,
+} from "../src/modules/statuses/statuses.service";
 import {
   cancelFriendshipRequest,
   sendFriendshipRequest,
@@ -362,5 +458,77 @@ describe("Weekly Mutual Request Limit (max 30 per rolling 7-day window)", () => 
     const rejected = results.filter((r) => r.status === "rejected");
     expect(fulfilled).toHaveLength(30);
     expect(rejected).toHaveLength(5);
+  });
+});
+
+describe("Daily Post Edit Limit (max 5 per Bangladesh calendar day)", () => {
+  beforeEach(() => {
+    state.now = new Date("2026-12-16T10:00:00.000Z"); // 16:00 Asia/Dhaka
+    state.posts = [];
+    state.editQuotaByUser.clear();
+  });
+
+  it("allows 5 edits, blocks the 6th, ignores failed edits & deletes, and resets at 12:00 AM Asia/Dhaka", async () => {
+    const textPost = await createTextStatus("user-1", { textContent: "Initial text" });
+    const imgPost = await createImageStatus("user-1", {
+      fileBuffer: Buffer.from("img"),
+      fileName: "photo.png",
+      mimeType: "image/png",
+    });
+
+    // Failed edits (empty text / non-owner) do not consume quota.
+    await expect(
+      editOwnStatusCaption(textPost.id, "user-1", { caption: "   " })
+    ).rejects.toMatchObject({ code: "EMPTY_STATUS_TEXT" });
+    await expect(
+      editOwnStatusCaption(textPost.id, "user-2", { caption: "Hijack" })
+    ).rejects.toMatchObject({ code: "FORBIDDEN_STATUS_ACTION" });
+
+    // Deleting a post does not count as an edit.
+    const toDelete = await createTextStatus("user-1", { textContent: "Will delete" });
+    await deleteOwnStatus(toDelete.id, "user-1");
+
+    for (let i = 1; i <= 4; i++) {
+      const res = await editOwnStatusCaption(imgPost.id, "user-1", {
+        caption: `Caption ${i}`,
+      });
+      expect(res.editQuota).toEqual({
+        limit: 5,
+        used: i,
+        remaining: 5 - i,
+      });
+    }
+
+    const fifth = await editOwnStatusCaption(imgPost.id, "user-1", { caption: "" });
+    expect(fifth.status.textContent).toBeNull();
+    expect(fifth.editQuota).toEqual({ limit: 5, used: 5, remaining: 0 });
+
+    // Still same Asia/Dhaka calendar day (17:59 UTC = 23:59 Asia/Dhaka): 6th rejected.
+    state.now = new Date("2026-12-16T17:59:59.000Z");
+    await expect(
+      editOwnStatusCaption(textPost.id, "user-1", { caption: "6th edit" })
+    ).rejects.toMatchObject({
+      statusCode: 429,
+      code: "DAILY_POST_EDIT_LIMIT_REACHED",
+    });
+
+    // Advance to 18:01 UTC = 00:01 Asia/Dhaka next day: limit resets.
+    state.now = new Date("2026-12-16T18:01:00.000Z");
+    const resetEdit = await editOwnStatusCaption(textPost.id, "user-1", {
+      caption: "Next Dhaka day edit",
+    });
+    expect(resetEdit.status.textContent).toBe("Next Dhaka day edit");
+    expect(resetEdit.editQuota).toEqual({ limit: 5, used: 1, remaining: 4 });
+  });
+
+  it("prevents concurrent edits from exceeding 5 per day", async () => {
+    const post = await createTextStatus("user-1", { textContent: "Start" });
+    const results = await Promise.allSettled(
+      Array.from({ length: 8 }, (_, i) =>
+        editOwnStatusCaption(post.id, "user-1", { caption: `Concurrent ${i}` })
+      )
+    );
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(5);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(3);
   });
 });

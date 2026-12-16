@@ -5,6 +5,27 @@ export const statusIdParamSchema = z.object({
 });
 
 export const MAX_TEXT_STATUS_LENGTH = 500;
+export const MAX_STATUS_CAPTION_LENGTH = 700;
+
+export const editStatusCaptionSchema = z
+  .object({
+    caption: z
+      .string()
+      .trim()
+      .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters")
+      .nullable()
+      .optional(),
+    textContent: z
+      .string()
+      .trim()
+      .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters")
+      .nullable()
+      .optional(),
+  })
+  .refine(
+    (val) => val.caption !== undefined || val.textContent !== undefined,
+    "Caption is required"
+  );
 
 export const createTextStatusSchema = z.object({
   textContent: z
@@ -26,7 +47,7 @@ export const uploadImageStatusQuerySchema = z.object({
   caption: z
     .string()
     .trim()
-    .max(700, "Caption cannot exceed 700 characters")
+    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters")
     .optional(),
   fileName: z.string().trim().min(1).max(255).optional().default("status"),
   musicTrackId: z.string().uuid("Invalid music track ID").optional(),
@@ -110,7 +131,7 @@ export const createVideoStatusSchema = z.object({
   caption: z
     .string()
     .trim()
-    .max(700, "Caption cannot exceed 700 characters")
+    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters")
     .optional(),
   musicTrackId: z.string().uuid("Invalid music track ID").optional(),
   musicStartSeconds: z.coerce.number().int().min(0).optional(),

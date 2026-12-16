@@ -26,11 +26,14 @@ import type {
 } from "../conversations/conversations.types";
 import {
   EncryptedEnvelope,
+  isAllowedReactionEmoji,
   MessageAttachmentMetadata,
   MessageContentType,
   MessageReactionSummary,
+  MessageReplyPreview,
   MessageResponse,
   MessageStatusType,
+  normalizeReactionEmoji,
   PaginatedMessages,
   VoiceMessageMetadata,
 } from "./messages.types";
@@ -640,6 +643,127 @@ function mapMessageRow(row: MessageRow): MessageResponse {
   };
 }
 
+/**
+ * Hydrates `replyTo` quoted-preview metadata for any message in `items` that
+ * carries `replyToId`. Fetches all referenced originals in one batched query
+ * so initial loads, cursor/page pagination, and live sends resolve consistently.
+ */
+async function attachReplyPreviews(
+  conversationId: string,
+  userId: string,
+  items: MessageResponse[]
+): Promise<MessageResponse[]> {
+  const replyIds = Array.from(
+    new Set(
+      items
+        .map((item) => item.replyToId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0)
+    )
+  );
+  if (replyIds.length === 0) return items;
+
+  const res = await query<{
+    id: string;
+    sender_id: string;
+    sender_name: string | null;
+    message_type: MessageContentType;
+    content: string;
+    is_encrypted: boolean | null;
+    deleted_at: Date | null;
+    is_expired: boolean | null;
+    before_clear: boolean | null;
+    voice_id: string | null;
+    voice_mime_type: string | null;
+    voice_duration_ms: number | string | null;
+    attachment_id: string | null;
+    attachment_file_name: string | null;
+    attachment_mime_type: string | null;
+    attachment_byte_size: number | string | null;
+  }>(
+    `SELECT
+       rm.id,
+       rm.sender_id,
+       ru.name AS sender_name,
+       rm.message_type,
+       rm.content,
+       COALESCE(rm.is_encrypted, FALSE) AS is_encrypted,
+       rm.deleted_at,
+       (rm.expires_at IS NOT NULL AND rm.expires_at <= NOW()) AS is_expired,
+       (cp.history_cleared_at IS NOT NULL AND rm.created_at <= cp.history_cleared_at) AS before_clear,
+       vm.id AS voice_id,
+       vm.mime_type AS voice_mime_type,
+       vm.duration_ms AS voice_duration_ms,
+       ma.id AS attachment_id,
+       ma.file_name AS attachment_file_name,
+       ma.mime_type AS attachment_mime_type,
+       ma.byte_size AS attachment_byte_size
+     FROM messages rm
+     LEFT JOIN users ru ON ru.id = rm.sender_id
+     LEFT JOIN conversation_participants cp
+       ON cp.conversation_id = rm.conversation_id AND cp.user_id = $2
+     LEFT JOIN voice_messages vm ON vm.message_id = rm.id
+     LEFT JOIN message_attachments ma ON ma.message_id = rm.id
+     WHERE rm.conversation_id = $1
+       AND rm.id = ANY($3::uuid[])`,
+    [conversationId, userId, replyIds]
+  );
+
+  const previewById = new Map<string, MessageReplyPreview>();
+  for (const r of res.rows) {
+    const unavailable = Boolean(r.deleted_at || r.is_expired || r.before_clear);
+    previewById.set(r.id, {
+      id: r.id,
+      senderId: r.sender_id,
+      senderName: r.sender_name ?? null,
+      messageType: r.message_type,
+      content: unavailable ? "" : r.content,
+      isEncrypted: Boolean(r.is_encrypted),
+      attachment:
+        !unavailable &&
+        r.attachment_id &&
+        r.attachment_file_name &&
+        r.attachment_mime_type
+          ? {
+              id: r.attachment_id,
+              fileName: r.attachment_file_name,
+              mimeType: r.attachment_mime_type,
+              byteSize: Math.max(0, Number(r.attachment_byte_size || 0)),
+            }
+          : null,
+      voice:
+        !unavailable && r.voice_id && r.voice_mime_type
+          ? {
+              id: r.voice_id,
+              durationMs: Math.max(0, Number(r.voice_duration_ms || 0)),
+              mimeType: r.voice_mime_type,
+            }
+          : null,
+      deletedAt: r.deleted_at ? r.deleted_at.toISOString() : null,
+      isUnavailable: unavailable,
+    });
+  }
+
+  return items.map((item) => {
+    if (!item.replyToId) return item;
+    const preview = previewById.get(item.replyToId);
+    if (!preview) {
+      return {
+        ...item,
+        replyTo: {
+          id: item.replyToId,
+          senderId: "",
+          senderName: null,
+          messageType: "text",
+          content: "",
+          deletedAt: null,
+          isUnavailable: true,
+        },
+      };
+    }
+    return { ...item, replyTo: preview };
+  });
+}
+
 export interface MessagePageCursor {
   createdAt: string;
   id: string;
@@ -824,7 +948,11 @@ export async function getConversationMessages(
     cursor && result.rows.length > limit
       ? result.rows.slice(1)
       : result.rows;
-  const items = pageRows.map(mapMessageRow);
+  const items = await attachReplyPreviews(
+    conversationId,
+    currentUserId,
+    pageRows.map(mapMessageRow)
+  );
   const nextCursor =
     hasMore && items.length > 0
       ? encodeMessageCursor({ createdAt: items[0].createdAt, id: items[0].id })
@@ -1027,9 +1155,13 @@ export async function sendMessage(
     deduped,
   });
 
+  const hydratedMessage = message.replyToId
+    ? (await attachReplyPreviews(conversationId, senderId, [message]))[0]
+    : message;
+
   if (deduped) {
     // Retry of an already-delivered message: reconcile silently.
-    return message;
+    return hydratedMessage;
   }
 
   const io = getSocketIO();
@@ -1037,29 +1169,29 @@ export async function sendMessage(
     for (const uid of unhiddenRecipientIds) {
       io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
     }
-    io.to(`conversation:${conversationId}`).emit("message:new", message);
+    io.to(`conversation:${conversationId}`).emit("message:new", hydratedMessage);
   }
   logMessageTiming("socket_emitted", timingStartedAt, {
     conversationId,
-    messageId: message.id,
+    messageId: hydratedMessage.id,
   });
 
   void sendMessagePushNotification({
     conversationId,
     senderId,
-    messageId: message.id,
-    messageType: message.messageType,
-    content: message.content,
-    isEncrypted: message.isEncrypted,
+    messageId: hydratedMessage.id,
+    messageType: hydratedMessage.messageType,
+    content: hydratedMessage.content,
+    isEncrypted: hydratedMessage.isEncrypted,
   })
     .then(() => {
-      logMessageTiming("push_done", timingStartedAt, { messageId: message.id });
+      logMessageTiming("push_done", timingStartedAt, { messageId: hydratedMessage.id });
     })
     .catch(() => {
-      logMessageTiming("push_failed", timingStartedAt, { messageId: message.id });
+      logMessageTiming("push_failed", timingStartedAt, { messageId: hydratedMessage.id });
     });
 
-  return message;
+  return hydratedMessage;
 }
 
 export async function editMessage(
@@ -1164,12 +1296,16 @@ export async function editMessage(
     return mapMessageRow(updated.rows[0]);
   });
 
+  const hydrated = mapped.replyToId
+    ? (await attachReplyPreviews(mapped.conversationId, userId, [mapped]))[0]
+    : mapped;
+
   const io = getSocketIO();
   if (io) {
-    io.to(`conversation:${mapped.conversationId}`).emit("message:updated", mapped);
+    io.to(`conversation:${hydrated.conversationId}`).emit("message:updated", hydrated);
   }
 
-  return mapped;
+  return hydrated;
 }
 
 export async function deleteMessage(
@@ -1595,8 +1731,12 @@ export async function sendVoiceMessage(
     };
   });
 
+  const hydratedVoice = message.replyToId
+    ? (await attachReplyPreviews(conversationId, senderId, [message]))[0]
+    : message;
+
   if (deduped) {
-    return message;
+    return hydratedVoice;
   }
 
   const io = getSocketIO();
@@ -1604,19 +1744,19 @@ export async function sendVoiceMessage(
     for (const uid of unhiddenRecipientIds) {
       io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
     }
-    io.to(`conversation:${conversationId}`).emit("message:new", message);
+    io.to(`conversation:${conversationId}`).emit("message:new", hydratedVoice);
   }
 
   void sendMessagePushNotification({
     conversationId,
     senderId,
-    messageId: message.id,
+    messageId: hydratedVoice.id,
     messageType: "voice",
     content: "",
-    isEncrypted: message.isEncrypted,
+    isEncrypted: hydratedVoice.isEncrypted,
   });
 
-  return message;
+  return hydratedVoice;
 }
 
 export async function getVoiceRecordingForUser(
@@ -2045,8 +2185,12 @@ export async function sendAttachmentMessage(
     }
   );
 
+  const hydratedAttachment = message.replyToId
+    ? (await attachReplyPreviews(conversationId, senderId, [message]))[0]
+    : message;
+
   if (deduped) {
-    return message;
+    return hydratedAttachment;
   }
 
   const io = getSocketIO();
@@ -2054,19 +2198,19 @@ export async function sendAttachmentMessage(
     for (const uid of unhiddenRecipientIds) {
       io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
     }
-    io.to(`conversation:${conversationId}`).emit("message:new", message);
+    io.to(`conversation:${conversationId}`).emit("message:new", hydratedAttachment);
   }
 
   void sendMessagePushNotification({
     conversationId,
     senderId,
-    messageId: message.id,
+    messageId: hydratedAttachment.id,
     messageType,
     content: "",
-    isEncrypted: message.isEncrypted,
+    isEncrypted: hydratedAttachment.isEncrypted,
   });
 
-  return message;
+  return hydratedAttachment;
 }
 
 export async function getAttachmentForUser(
@@ -2229,36 +2373,65 @@ async function getAggregatedReactionsForMessage(
 export async function toggleMessageReaction(
   messageId: string,
   userId: string,
-  emoji: string
+  rawEmoji: string
 ): Promise<{
   messageId: string;
   conversationId: string;
   reactions: MessageReactionSummary[];
 }> {
+  const emoji = normalizeReactionEmoji(rawEmoji);
+  if (!isAllowedReactionEmoji(emoji)) {
+    throw new AppError(
+      "Unsupported reaction emoji",
+      400,
+      "INVALID_REACTION_EMOJI"
+    );
+  }
+
   const msg = await getMessageAccessRow(messageId, userId);
   if (msg.deleted_at) {
     throw new AppError("Cannot react to a deleted message", 400, "MESSAGE_DELETED");
   }
 
-  const existing = await query<{ id: string }>(
-    `SELECT id FROM message_reactions
-     WHERE message_id = $1 AND user_id = $2 AND emoji = $3`,
-    [messageId, userId, emoji]
-  );
+  await withTransaction(async (client) => {
+    // Serialize this participant's toggles so concurrent taps on different
+    // emojis never insert duplicate rows for the same (message_id, user_id).
+    await client.query(
+      `SELECT id
+       FROM conversation_participants
+       WHERE conversation_id = $1 AND user_id = $2
+       FOR UPDATE`,
+      [msg.conversation_id, userId]
+    );
 
-  if (existing.rowCount && existing.rowCount > 0) {
-    await query(
-      `DELETE FROM message_reactions WHERE id = $1`,
-      [existing.rows[0].id]
+    const existing = await client.query<{ id: string; emoji: string }>(
+      `SELECT id, emoji
+       FROM message_reactions
+       WHERE message_id = $1 AND user_id = $2
+       ORDER BY created_at ASC
+       FOR UPDATE`,
+      [messageId, userId]
     );
-  } else {
-    await query(
-      `INSERT INTO message_reactions (message_id, user_id, emoji)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (message_id, user_id, emoji) DO NOTHING`,
-      [messageId, userId, emoji]
+
+    const sameAlreadyActive = existing.rows.some(
+      (row) => normalizeReactionEmoji(row.emoji) === emoji
     );
-  }
+
+    await client.query(
+      `DELETE FROM message_reactions
+       WHERE message_id = $1 AND user_id = $2`,
+      [messageId, userId]
+    );
+
+    if (!sameAlreadyActive) {
+      await client.query(
+        `INSERT INTO message_reactions (message_id, user_id, emoji)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (message_id, user_id, emoji) DO NOTHING`,
+        [messageId, userId, emoji]
+      );
+    }
+  });
 
   const reactions = await getAggregatedReactionsForMessage(messageId, userId);
 
@@ -2281,12 +2454,20 @@ export async function toggleMessageReaction(
 export async function removeMessageReaction(
   messageId: string,
   userId: string,
-  emoji: string
+  rawEmoji: string
 ): Promise<{
   messageId: string;
   conversationId: string;
   reactions: MessageReactionSummary[];
 }> {
+  const emoji = normalizeReactionEmoji(rawEmoji);
+  if (!isAllowedReactionEmoji(emoji)) {
+    throw new AppError(
+      "Unsupported reaction emoji",
+      400,
+      "INVALID_REACTION_EMOJI"
+    );
+  }
   const msg = await getMessageAccessRow(messageId, userId);
   await query(
     `DELETE FROM message_reactions

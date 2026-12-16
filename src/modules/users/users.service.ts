@@ -2,6 +2,7 @@ import { query } from "../../config/database";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
+import { computePostEditQuota } from "../statuses/statuses.types";
 import {
   isVerifiedUntilActive,
   verifiedUntilToIso,
@@ -61,6 +62,9 @@ interface UserRow {
   avatar_url: string | null;
   bio: string;
   privacy_settings?: unknown;
+  post_edit_date?: string | null;
+  post_edit_count?: number | null;
+  today_dhaka?: string;
   verified_until: Date | null;
   last_seen: Date;
   created_at: Date;
@@ -97,6 +101,15 @@ function mapOwnProfile(row: UserRow): OwnUserProfile {
     email: row.email,
     createdAt: row.created_at.toISOString(),
     settings: normalizeUserSettings(row.privacy_settings),
+    ...(row.today_dhaka
+      ? {
+          postEditQuota: computePostEditQuota(
+            row.post_edit_date,
+            row.post_edit_count,
+            row.today_dhaka
+          ),
+        }
+      : {}),
   };
 }
 
@@ -117,7 +130,20 @@ async function getMutualCountForUser(userId: string): Promise<number> {
 
 export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
   const result = await query<UserRow>(
-    `SELECT id, name, email, username, avatar_url, bio, privacy_settings, verified_until, last_seen, created_at
+    `SELECT
+       id,
+       name,
+       email,
+       username,
+       avatar_url,
+       bio,
+       privacy_settings,
+       post_edit_date::text AS post_edit_date,
+       post_edit_count,
+       ((NOW() AT TIME ZONE 'Asia/Dhaka')::date)::text AS today_dhaka,
+       verified_until,
+       last_seen,
+       created_at
      FROM users
      WHERE id = $1 AND is_active = TRUE`,
     [userId]
@@ -177,7 +203,20 @@ export async function updateOwnProfile(
     `UPDATE users
      SET ${updates.join(", ")}, updated_at = NOW()
      WHERE id = $${values.length} AND is_active = TRUE
-     RETURNING id, name, email, username, avatar_url, bio, verified_until, last_seen, created_at`,
+     RETURNING
+       id,
+       name,
+       email,
+       username,
+       avatar_url,
+       bio,
+       privacy_settings,
+       post_edit_date::text AS post_edit_date,
+       post_edit_count,
+       ((NOW() AT TIME ZONE 'Asia/Dhaka')::date)::text AS today_dhaka,
+       verified_until,
+       last_seen,
+       created_at`,
     values
   );
 

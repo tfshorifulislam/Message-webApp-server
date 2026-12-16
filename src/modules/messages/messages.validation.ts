@@ -1,5 +1,9 @@
 import { z } from "zod";
 import { MAX_DIRECT_ATTACHMENT_BYTES } from "./cloudinary.service";
+import {
+  isAllowedReactionEmoji,
+  normalizeReactionEmoji,
+} from "./messages.types";
 
 export const conversationMessagesParamSchema = z.object({
   conversationId: z.string().uuid("Invalid conversation ID"),
@@ -108,7 +112,11 @@ export const reactionBodySchema = z.object({
     .string()
     .trim()
     .min(1, "Emoji is required")
-    .max(16, "Emoji is too long"),
+    .max(16, "Emoji is too long")
+    .transform((val) => normalizeReactionEmoji(val))
+    .refine((val) => isAllowedReactionEmoji(val), {
+      message: "Unsupported reaction emoji. Allowed: ❤️ 😂 😮 😢 😡 👍 👎",
+    }),
 });
 
 export const pinMessageBodySchema = z.object({   pinned: z.boolean(),});
