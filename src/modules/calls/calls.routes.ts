@@ -6,8 +6,10 @@ import {
   getActiveGroupCallsHandler,
   getIceServersHandler,
   listConversationCallsHandler,
+  rejectCallHandler,
 } from "./calls.controller";
 import {
+  callIdPayloadSchema,
   conversationCallsParamSchema,
   listCallsQuerySchema,
 } from "./calls.validation";
@@ -17,6 +19,11 @@ callsRouter.use(authenticate);
 callsRouter.get("/ice-servers", getIceServersHandler);
 callsRouter.get("/active", getActiveCallHandler);
 callsRouter.get("/group/active", getActiveGroupCallsHandler);
+callsRouter.post(
+  "/:callId/reject",
+  validate({ params: callIdPayloadSchema }),
+  rejectCallHandler
+);
 
 export const conversationCallsRouter = Router();
 conversationCallsRouter.use(authenticate);

@@ -49,7 +49,10 @@ import {
   sendMessage,
 } from "../modules/messages/messages.service";
 import { sendMessageSchema } from "../modules/messages/messages.validation";
-import { sendPushToUsers } from "../modules/notifications/push.service";
+import {
+  sendCallEndedPushToUsers,
+  sendPushToUsers,
+} from "../modules/notifications/push.service";
 import { updateLastSeen } from "../modules/users/users.service";
 import { addOnlineSocket, removeOnlineSocket } from "./presence";
 
@@ -372,6 +375,11 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
                 SOCKET_EVENTS.CALL_ENDED,
                 timeoutPayload
               );
+              void sendCallEndedPushToUsers([result.session.receiverId], {
+                callId: result.call.id,
+                conversationId: validated.conversationId,
+                reason: "missed",
+              });
               void sendPushToUsers(
                 [result.session.receiverId],
                 {
@@ -399,7 +407,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
           [result.session.receiverId],
           {
             title: `Incoming ${validated.callType} call`,
-            body: `${user.name} is calling you on Callink`,
+            body: `${user.name} is calling you on QMeet`,
             data: {
               type: "incoming_call",
               callId: result.call.id,
@@ -409,6 +417,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
               callerName: user.name,
               callerUsername: user.username,
               callerAvatarUrl: result.caller.avatarUrl ?? null,
+              sentAt: String(Date.now()),
             },
             channelId: "calls_v2",
             priority: "high",
@@ -418,7 +427,12 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
               : {}),
             ttl: 45,
           },
-          { conversationId: validated.conversationId, excludeMuted: true, dedupeKey: `call:${result.call.id}:incoming` }
+          {
+            conversationId: validated.conversationId,
+            excludeMuted: true,
+            dedupeKey: `call:${result.call.id}:incoming`,
+            androidDataOnly: true,
+          }
         );
 
         if (result.recipientOnline) {
@@ -504,6 +518,12 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
           livekitUrl,
         });
 
+        void sendCallEndedPushToUsers([session.receiverId], {
+          callId,
+          conversationId: session.conversationId,
+          reason: "accepted",
+        });
+
         replyAck(ack, {
           ok: true,
           data: {
@@ -547,6 +567,11 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
           SOCKET_EVENTS.CALL_REJECTED,
           eventPayload
         );
+        void sendCallEndedPushToUsers([result.session.receiverId], {
+          callId,
+          conversationId: result.session.conversationId,
+          reason: "rejected",
+        });
         replyAck(ack, { ok: true, data: result.call });
       } catch (error) {
         replyAck(ack, {
@@ -588,6 +613,11 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
           SOCKET_EVENTS.CALL_CANCELLED,
           eventPayload
         );
+        void sendCallEndedPushToUsers([result.session.receiverId], {
+          callId,
+          conversationId: result.session.conversationId,
+          reason: "cancelled",
+        });
         replyAck(ack, { ok: true, data: result.call });
       } catch (error) {
         replyAck(ack, {
@@ -650,6 +680,14 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
         io.to(`user:${result.session.receiverId}`).emit(
           SOCKET_EVENTS.CALL_ENDED,
           eventPayload
+        );
+        void sendCallEndedPushToUsers(
+          [result.session.receiverId, result.session.callerId],
+          {
+            callId,
+            conversationId: result.session.conversationId,
+            reason: nextStatus,
+          }
         );
         replyAck(ack, { ok: true, data: result.call });
       } catch (error) {

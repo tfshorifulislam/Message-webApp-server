@@ -1,8 +1,12 @@
 import { Request, Response } from "express";
+import { getSocketIO } from "../../sockets/io";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
+import { sendCallEndedPushToUsers } from "../notifications/push.service";
 import {
+  finalizeCall,
   getActiveCallForUser,
+  getCallRecordForParticipant,
   getConversationCalls,
   getIceServers,
 } from "./calls.service";
@@ -72,3 +76,49 @@ export const listConversationCallsHandler = asyncHandler(async (req: Request, re
     });
   }
 );
+
+export const rejectCallHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  const callId = String(req.params.callId);
+
+  const finalized = await finalizeCall(callId, authUser.id, "rejected");
+  if (!finalized) {
+    const existing = await getCallRecordForParticipant(callId, authUser.id);
+    if (!existing) {
+      res.status(404).json({
+        success: false,
+        error: "Call not found",
+      });
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      data: existing,
+      alreadyEnded: true,
+    });
+    return;
+  }
+
+  const eventPayload = {
+    callId,
+    conversationId: finalized.session.conversationId,
+    call: finalized.call,
+    rejectedBy: authUser.id,
+  };
+  const io = getSocketIO();
+  io?.to(`user:${finalized.session.callerId}`).emit("call:rejected", eventPayload);
+  io?.to(`user:${finalized.session.receiverId}`).emit("call:rejected", eventPayload);
+
+  void sendCallEndedPushToUsers([finalized.session.receiverId], {
+    callId,
+    conversationId: finalized.session.conversationId,
+    reason: "rejected",
+  });
+
+  res.status(200).json({
+    success: true,
+    data: finalized.call,
+    alreadyEnded: false,
+  });
+});

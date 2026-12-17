@@ -750,3 +750,22 @@ export async function getPendingIncomingCallForUser(userId: string): Promise<{
 
   return { session, call, caller };
 }
+
+export async function getCallRecordForParticipant(
+  callId: string,
+  userId: string
+): Promise<CallRecord | null> {
+  const res = await query<CallRow>(`SELECT * FROM calls WHERE id = $1`, [callId]);
+  const row = res.rows[0];
+  if (!row) {
+    return null;
+  }
+  if (row.caller_id !== userId && row.receiver_id !== userId) {
+    throw new AppError(
+      "You are not a participant of this call",
+      403,
+      "FORBIDDEN_CALL_ACTION"
+    );
+  }
+  return mapCallRow(row);
+}

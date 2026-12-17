@@ -392,16 +392,28 @@ export async function sendPushToUsers(
     conversationId?: string;
     excludeMuted?: boolean;
     dedupeKey?: string;
+    /** Send pure data-only high-priority payloads to Android tokens so FCM invokes onMessageReceived in background/killed state. */
+    androidDataOnly?: boolean;
+    /** Restrict delivery to Android tokens only (e.g. silent call cancellation signals). */
+    androidOnly?: boolean;
   }
 ): Promise<void> {
   if (userIds.length === 0) return;
 
   try {
-    let targetTokens: Array<{ token: string; user_id: string }> = [];
+    let targetTokens: Array<{
+      token: string;
+      user_id: string;
+      platform?: PushPlatform;
+    }> = [];
 
     if (options?.conversationId && options.excludeMuted) {
-      const res = await query<{ token: string; user_id: string }>(
-        `SELECT DISTINCT dpt.token, dpt.user_id
+      const res = await query<{
+        token: string;
+        user_id: string;
+        platform?: PushPlatform;
+      }>(
+        `SELECT DISTINCT dpt.token, dpt.user_id, dpt.platform
          FROM device_push_tokens dpt
          JOIN conversation_participants cp
            ON cp.user_id = dpt.user_id AND cp.conversation_id = $2
@@ -412,8 +424,12 @@ export async function sendPushToUsers(
       );
       targetTokens = res.rows;
     } else {
-      const res = await query<{ token: string; user_id: string }>(
-        `SELECT DISTINCT token, user_id
+      const res = await query<{
+        token: string;
+        user_id: string;
+        platform?: PushPlatform;
+      }>(
+        `SELECT DISTINCT token, user_id, platform
          FROM device_push_tokens
          WHERE user_id = ANY($1::uuid[])`,
         [userIds]
@@ -421,26 +437,51 @@ export async function sendPushToUsers(
       targetTokens = res.rows;
     }
 
-    const payload: Record<string, unknown> = {
-      sound: "default",
-      title: notification.title,
-      body: notification.body,
-      data: notification.data ?? {},
-      channelId: notification.channelId ?? "messages_v2",
-      priority: notification.priority ?? "high",
-      ...(notification.categoryId ? { categoryId: notification.categoryId } : {}),
-      ...(notification.imageUrl ? { imageUrl: notification.imageUrl } : {}),
-      ...(typeof notification.ttl === "number" ? { ttl: notification.ttl } : {}),
-    };
+    const jobs: EnqueueJob[] = [];
+    for (const row of targetTokens) {
+      const isAndroid = row.platform === "android";
+      if (options?.androidOnly && !isAndroid) {
+        continue;
+      }
 
-    await enqueuePushJobs(
-      targetTokens.map((row) => ({
+      const payload: Record<string, unknown> =
+        options?.androidDataOnly && isAndroid
+          ? {
+              data: notification.data ?? {},
+              priority: notification.priority ?? "high",
+              ...(typeof notification.ttl === "number"
+                ? { ttl: notification.ttl }
+                : {}),
+            }
+          : {
+              sound: "default",
+              title: notification.title,
+              body: notification.body,
+              data: notification.data ?? {},
+              channelId: notification.channelId ?? "messages_v2",
+              priority: notification.priority ?? "high",
+              ...(notification.categoryId
+                ? { categoryId: notification.categoryId }
+                : {}),
+              ...(notification.imageUrl
+                ? { imageUrl: notification.imageUrl }
+                : {}),
+              ...(typeof notification.ttl === "number"
+                ? { ttl: notification.ttl }
+                : {}),
+            };
+
+      jobs.push({
         userId: row.user_id,
         token: row.token,
         payload,
         dedupeKey: options?.dedupeKey ?? null,
-      }))
-    );
+      });
+    }
+
+    if (jobs.length === 0) return;
+
+    await enqueuePushJobs(jobs);
   } catch (error) {
     // Non-fatal: push delivery must never break messaging or calling,
     // but failures must be visible (structured log, no tokens/PII).
@@ -450,6 +491,36 @@ export async function sendPushToUsers(
       error
     );
   }
+}
+
+export async function sendCallEndedPushToUsers(
+  userIds: string[],
+  input: {
+    callId: string;
+    conversationId: string;
+    reason: string;
+  }
+): Promise<void> {
+  await sendPushToUsers(
+    userIds,
+    {
+      title: "",
+      body: "",
+      data: {
+        type: "call_ended",
+        callId: input.callId,
+        conversationId: input.conversationId,
+        reason: input.reason,
+      },
+      priority: "high",
+      ttl: 30,
+    },
+    {
+      androidOnly: true,
+      androidDataOnly: true,
+      dedupeKey: `call:${input.callId}:ended`,
+    }
+  );
 }
 
 export async function sendMessagePushNotification(input: {
