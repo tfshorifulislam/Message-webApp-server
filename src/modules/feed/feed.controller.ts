@@ -13,6 +13,10 @@ export const getFeedHandler = asyncHandler(
     const authUser = getAuthenticatedUser(req);
     const requestedType =
       typeof req.query.type === "string" ? req.query.type : undefined;
+    const requestedSeed =
+      typeof req.query.seed === "string" && req.query.seed.trim().length > 0
+        ? req.query.seed.trim()
+        : undefined;
     const result = await getPersonalizedFeed(authUser.id, {
       cursor:
         typeof req.query.cursor === "string" && req.query.cursor.length > 0
@@ -25,7 +29,9 @@ export const getFeedHandler = asyncHandler(
         requestedType === "video"
           ? requestedType
           : undefined,
+      seed: requestedSeed,
     });
+    res.setHeader("Cache-Control", "no-store");
     res.status(200).json({ success: true, data: result });
   }
 );

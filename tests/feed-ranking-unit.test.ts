@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyRefreshSessionRanking,
   classifyFeedCandidate,
   compareRankedCandidates,
   countLearnedTopicMatches,
@@ -14,6 +15,7 @@ import {
   normalizeTopic,
   normalizeTopics,
   scoreFeedCandidate,
+  seededUnitRandom,
   topicMatchesInterest,
 } from "../src/modules/feed/feed.ranking";
 
@@ -444,5 +446,90 @@ describe("cursor ordering helpers", () => {
 
     const sameScoreOlder = { score: 10, createdAtMs: 100, id: "z" };
     expect(isAfterCursor(sameScoreOlder, cursor)).toBe(true);
+  });
+});
+
+describe("applyRefreshSessionRanking", () => {
+  const entry = (
+    id: string,
+    authorId: string,
+    type: string,
+    score: number,
+    createdAtMs: number
+  ) => ({ id, authorId, type, score, createdAtMs });
+
+  it("produces deterministic order within a session and varies across seeds", () => {
+    const candidates = Array.from({ length: 10 }, (_, i) =>
+      entry(`post-${i}`, `author-${i}`, i % 2 === 0 ? "text" : "image", 60, 10_000 - i)
+    );
+
+    const run1 = applyRefreshSessionRanking(candidates, { sessionSeed: "seed-a" }).map(
+      (e) => e.id
+    );
+    const run1Repeat = applyRefreshSessionRanking(candidates, {
+      sessionSeed: "seed-a",
+    }).map((e) => e.id);
+    expect(run1Repeat).toEqual(run1);
+
+    const distinctTopOrders = new Set<string>();
+    for (let i = 0; i < 6; i += 1) {
+      const order = applyRefreshSessionRanking(candidates, {
+        sessionSeed: `refresh-${i}`,
+      })
+        .slice(0, 4)
+        .map((e) => e.id)
+        .join(",");
+      distinctTopOrders.add(order);
+    }
+    expect(distinctTopOrders.size).toBeGreaterThan(1);
+  });
+
+  it("preserves strong personalization and freshness hierarchies while varying similar items", () => {
+    const mutual = entry("mutual-1", "author-m", "text", 60, 1_000);
+    const freshPublic = entry("public-fresh", "author-p1", "image", 20, 2_000);
+    const stalePublic = entry("public-stale", "author-p2", "text", 1, 500);
+    const reported = entry("reported-1", "author-r", "text", -20, 3_000);
+
+    for (let i = 0; i < 10; i += 1) {
+      const ordered = applyRefreshSessionRanking(
+        [stalePublic, reported, freshPublic, mutual],
+        { sessionSeed: `s-${i}` }
+      ).map((e) => e.id);
+      expect(ordered[0]).toBe("mutual-1");
+      expect(ordered.indexOf("public-fresh")).toBeLessThan(
+        ordered.indexOf("public-stale")
+      );
+      expect(ordered[ordered.length - 1]).toBe("reported-1");
+    }
+  });
+
+  it("interleaves consecutive posts from the same author and keeps strictly decreasing cursor scores", () => {
+    const candidates = [
+      entry("a1", "author-a", "text", 84, 5_000),
+      entry("a2", "author-a", "text", 83, 4_000),
+      entry("a3", "author-a", "image", 82, 3_000),
+      entry("b1", "author-b", "image", 72, 2_500),
+      entry("c1", "author-c", "video", 70, 2_000),
+      entry("d1", "author-d", "text", 68, 1_500),
+    ];
+
+    const ranked = applyRefreshSessionRanking(candidates, {
+      sessionSeed: "interleave-seed",
+    });
+
+    // No consecutive top posts from the same author when other authors are eligible.
+    expect(ranked[0].authorId).toBe("author-a");
+    expect(ranked[1].authorId).not.toBe("author-a");
+
+    // Strictly decreasing score ensures zero-duplicate cursor pagination.
+    for (let i = 1; i < ranked.length; i += 1) {
+      expect(ranked[i].score).toBeLessThan(ranked[i - 1].score);
+      expect(isAfterCursor(ranked[i], ranked[i - 1])).toBe(true);
+    }
+
+    // Uniform PRNG returns [0, 1).
+    const sample = seededUnitRandom("s", "id");
+    expect(sample).toBeGreaterThanOrEqual(0);
+    expect(sample).toBeLessThan(1);
   });
 });

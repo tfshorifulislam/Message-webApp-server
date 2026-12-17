@@ -103,6 +103,25 @@ function findItem(res: { body: { data: { items: Array<Record<string, unknown>> }
   return res.body.data.items.find((item) => item.id === postId);
 }
 
+async function collectAllFeedItems(
+  user: TestUser,
+  limit = 50
+): Promise<Array<Record<string, unknown>>> {
+  const items: Array<Record<string, unknown>> = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < 20; page += 1) {
+    const query = cursor
+      ? `?limit=${limit}&cursor=${encodeURIComponent(cursor)}`
+      : `?limit=${limit}`;
+    const res = await getFeed(user, query);
+    expect(res.status).toBe(200);
+    items.push(...(res.body.data.items as Array<Record<string, unknown>>));
+    if (!res.body.data.hasMore) break;
+    cursor = res.body.data.nextCursor;
+  }
+  return items;
+}
+
 beforeAll(async () => {
   await initializeDatabaseSchema({ schema: "public" });
 
@@ -164,6 +183,10 @@ beforeAll(async () => {
   await createPost("H1", users.publicAuthor, {
     text: "#travel diaries from the road",
     ageMinutes: 35,
+  });
+  await createPost("PA_OLD", users.publicAuthor, {
+    text: "yesterday reflections",
+    ageMinutes: 24 * 60,
   });
   await createPost("X1", users.blockedAuthor, {
     text: "blocked author post",
@@ -262,21 +285,25 @@ describe("Feed classification and personalized ranking", () => {
 
     expect(findItem(feedA, posts.PA2)?.feedSource).toBe("public");
 
-    const feedB = await getFeed(users.viewerB);
-    expect(findItem(feedB, posts.PA1)?.feedSource).toBe("public");
-    expect(findItem(feedB, posts.M1)?.feedSource).toBe("public");
+    const itemsB = await collectAllFeedItems(users.viewerB);
+    expect(itemsB.find((i) => i.id === posts.PA1)?.feedSource).toBe("public");
+    expect(itemsB.find((i) => i.id === posts.M1)?.feedSource).toBe("public");
   });
 
   it("ranks differently for different users", async () => {
-    const feedA = await getFeed(users.viewerA);
-    const feedB = await getFeed(users.viewerB);
-    const idsA = feedA.body.data.items.map((i: { id: string }) => i.id);
-    const idsB = feedB.body.data.items.map((i: { id: string }) => i.id);
+    const itemsA = await collectAllFeedItems(users.viewerA);
+    const itemsB = await collectAllFeedItems(users.viewerB);
+    const idsA = itemsA.map((i) => String(i.id));
+    const idsB = itemsB.map((i) => String(i.id));
 
-    // A: mutual boost puts M1 ahead of the (newer) PA1.
-    expect(idsA.indexOf(posts.M1)).toBeLessThan(idsA.indexOf(posts.PA1));
-    // B: no relationships/interests, so recency wins and PA1 (newer) is first.
-    expect(idsB.indexOf(posts.PA1)).toBeLessThan(idsB.indexOf(posts.M1));
+    // A: mutual boost puts top mutual post ahead of (newer) PA1 and far ahead of older public posts.
+    const topMutualA = Math.min(idsA.indexOf(posts.M1), idsA.indexOf(posts.H2));
+    expect(topMutualA).toBeGreaterThanOrEqual(0);
+    expect(topMutualA).toBeLessThan(idsA.indexOf(posts.PA1));
+    expect(idsA.indexOf(posts.M1)).toBeLessThan(idsA.indexOf(posts.PA_OLD));
+    // B: no relationships/interests, so fresh PA1 reliably ranks ahead of old public posts.
+    expect(idsB.indexOf(posts.PA1)).toBeGreaterThanOrEqual(0);
+    expect(idsB.indexOf(posts.PA1)).toBeLessThan(idsB.indexOf(posts.PA_OLD));
   });
 
   it("recommends posts matching topics learned from past likes", async () => {
@@ -466,14 +493,14 @@ describe("Feed cursor pagination", () => {
     let pages = 0;
     let lastHasMore = true;
 
-    while (pages < 25) {
+    while (pages < 30) {
       const query = cursor
-        ? `?limit=2&cursor=${encodeURIComponent(cursor)}`
-        : "?limit=2";
+        ? `?limit=20&cursor=${encodeURIComponent(cursor)}`
+        : "?limit=20";
       const res = await getFeed(users.viewerD, query);
       expect(res.status).toBe(200);
       const { items, nextCursor, hasMore } = res.body.data;
-      expect(items.length).toBeLessThanOrEqual(2);
+      expect(items.length).toBeLessThanOrEqual(20);
       for (const item of items) {
         expect(seen.has(item.id), `duplicate ${item.id}`).toBe(false);
         seen.add(item.id);
@@ -631,5 +658,144 @@ describe("Feed personalization from comments, mutual engagement and reports", ()
     expect(reporterIds.indexOf(postId)).toBeGreaterThan(
       baselineIds.indexOf(postId)
     );
+  });
+});
+
+describe("Feed refresh variation, session stability, and author diversity", () => {
+  const createdPoolPostIds: string[] = [];
+  let divViewer: TestUser;
+  let mutual1: TestUser;
+  let mutual2: TestUser;
+  let mutual3: TestUser;
+  let staleMutualPostId = "";
+
+  beforeAll(async () => {
+    divViewer = await createUser("divviewer");
+    mutual1 = await createUser("divm1");
+    mutual2 = await createUser("divm2");
+    mutual3 = await createUser("divm3");
+
+    for (const friend of [mutual1, mutual2, mutual3]) {
+      const [u1, u2] = [divViewer.id, friend.id].sort();
+      await pool.query(
+        `INSERT INTO mutual_friendships (user_one_id, user_two_id, accepted_request_id)
+         VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING`,
+        [u1, u2]
+      );
+    }
+
+    // Seed comparable mutual posts across 3 authors (mutual1 posts 4 times to test streak breaking)
+    // plus one older relevant mutual post so freshness still coexists with relevance.
+    const specs: Array<{ key: string; author: TestUser; ageMin: number; text: string }> = [
+      { key: "d1a", author: mutual1, ageMin: 12, text: "morning coffee update 1" },
+      { key: "d1b", author: mutual1, ageMin: 14, text: "afternoon coding session 2" },
+      { key: "d1c", author: mutual1, ageMin: 16, text: "evening walk thoughts 3" },
+      { key: "d1d", author: mutual1, ageMin: 18, text: "late night notes 4" },
+      { key: "d2a", author: mutual2, ageMin: 13, text: "weekend photography drop" },
+      { key: "d2b", author: mutual2, ageMin: 20, text: "street food adventures" },
+      { key: "d3a", author: mutual3, ageMin: 15, text: "book club highlights" },
+      { key: "d3b", author: mutual3, ageMin: 25, text: "music playlist shares" },
+    ];
+    for (const spec of specs) {
+      await createPost(spec.key, spec.author, {
+        text: spec.text,
+        ageMinutes: spec.ageMin,
+      });
+      createdPoolPostIds.push(posts[spec.key]);
+    }
+
+    const staleRes = await pool.query<{ id: string }>(
+      `INSERT INTO user_statuses
+         (user_id, type, text_content, visibility, expires_at, created_at)
+       VALUES ($1, 'text', 'older mutual memory', 'public',
+               NOW() + INTERVAL '20 hours', NOW() - INTERVAL '18 hours')
+       RETURNING id`,
+      [mutual2.id]
+    );
+    staleMutualPostId = staleRes.rows[0].id;
+    createdStatusIds.push(staleMutualPostId);
+    createdPoolPostIds.push(staleMutualPostId);
+  });
+
+  it("produces varying top-post ordering across repeated refresh requests without new posts", async () => {
+    const firstPageSnapshots = new Set<string>();
+    const topPositions = new Set<string>();
+
+    for (let i = 0; i < 8; i += 1) {
+      const res = await getFeed(divViewer, "?limit=5");
+      expect(res.status).toBe(200);
+      expect(res.headers["cache-control"]).toBe("no-store");
+      const items = res.body.data.items as Array<{ id: string; userId: string }>;
+      expect(items.length).toBe(5);
+      // Personalization preserved: mutual posts dominate top slots ahead of PA_OLD.
+      const topMutualIds = new Set([mutual1.id, mutual2.id, mutual3.id]);
+      for (const topItem of items.slice(0, 4)) {
+        expect(topMutualIds.has(topItem.userId)).toBe(true);
+      }
+      // Author diversity: mutual1 does not hog consecutive top slots.
+      expect(
+        items[0].userId === items[1].userId && items[1].userId === items[2].userId
+      ).toBe(false);
+
+      firstPageSnapshots.add(items.map((x) => x.id).join(","));
+      topPositions.add(items[0].id);
+    }
+
+    expect(firstPageSnapshots.size).toBeGreaterThan(1);
+    expect(topPositions.size).toBeGreaterThan(1);
+  });
+
+  it("keeps pagination stable inside a session even when new posts arrive, then starts a new session on refresh", async () => {
+    const page1 = await getFeed(divViewer, "?limit=3&seed=session-stable-1");
+    expect(page1.status).toBe(200);
+    const items1 = page1.body.data.items as Array<{ id: string }>;
+    const cursor1 = page1.body.data.nextCursor as string;
+    expect(items1.length).toBe(3);
+    expect(typeof cursor1).toBe("string");
+
+    // Insert a brand-new post by mutual3 AFTER page 1 was loaded.
+    const lateRes = await pool.query<{ id: string }>(
+      `INSERT INTO user_statuses
+         (user_id, type, text_content, visibility, expires_at, created_at)
+       VALUES ($1, 'text', 'brand new post mid-scroll', 'public',
+               NOW() + INTERVAL '23 hours', NOW() + INTERVAL '1 second')
+       RETURNING id`,
+      [mutual3.id]
+    );
+    const latePostId = lateRes.rows[0].id;
+    createdStatusIds.push(latePostId);
+
+    // Continuing pagination with cursor1 stays within the anchored session:
+    // zero duplicates, deterministic order, and latePostId does not disrupt mid-scroll.
+    const seen = new Set<string>(items1.map((x) => x.id));
+    let cursor: string | null = cursor1;
+    let steps = 0;
+    while (cursor && steps < 25) {
+      const nextPage = await getFeed(
+        divViewer,
+        `?limit=3&cursor=${encodeURIComponent(cursor)}`
+      );
+      expect(nextPage.status).toBe(200);
+      for (const item of nextPage.body.data.items as Array<{ id: string }>) {
+        expect(seen.has(item.id), `duplicate ${item.id}`).toBe(false);
+        expect(item.id).not.toBe(latePostId);
+        seen.add(item.id);
+      }
+      cursor = nextPage.body.data.nextCursor;
+      steps += 1;
+    }
+
+    for (const poolId of createdPoolPostIds) {
+      expect(seen.has(poolId)).toBe(true);
+    }
+
+    // Starting a new refresh session surfaces the newly posted content cleanly.
+    const refreshed = await getFeed(divViewer, "?limit=20&seed=session-after-post");
+    expect(refreshed.status).toBe(200);
+    const refreshedIds = (refreshed.body.data.items as Array<{ id: string }>).map(
+      (x) => x.id
+    );
+    expect(refreshedIds).toContain(latePostId);
+    expect(refreshedIds).toContain(staleMutualPostId);
   });
 });

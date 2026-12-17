@@ -52,6 +52,10 @@ export const FEED_RANKING_WEIGHTS = {
   sameAuthorPenaltyCap: 20,
   sameTypePenaltyPerPost: 1,
   sameTypePenaltyCap: 10,
+  /** Controlled per-session score variation across refresh operations. */
+  refreshVariation: 7.5,
+  /** Max score gap tolerated to break consecutive posts from the same author. */
+  authorStreakBreakMaxGap: 25,
 } as const;
 
 export interface FeedCandidateSignals {
@@ -272,6 +276,90 @@ export function diversifyRankedEntries<T extends DiversifiableEntry>(
       Math.min(w.sameTypePenaltyCap, w.sameTypePenaltyPerPost * typeRank);
     if (penalty === 0) return entry;
     return { ...entry, score: round6(entry.score - penalty) };
+  });
+}
+
+/**
+ * Deterministic uniform pseudo-random float in [0, 1) derived from a
+ * session seed and item key. Pure and stateless so consecutive pages in
+ * the same session evaluate identically.
+ */
+export function seededUnitRandom(seed: string, key: string): number {
+  let h = 2166136261 >>> 0;
+  const input = `${seed}\u0000${key}`;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+
+export interface RefreshSessionRankingOptions {
+  sessionSeed: string;
+  variationWeight?: number;
+  maxStreakBreakGap?: number;
+}
+
+/**
+ * Applies session-scoped controlled refresh variation, author/type
+ * diversification, and consecutive-author interleaving while keeping the
+ * resulting scores strictly decreasing so cursor pagination remains
+ * duplicate-free throughout the session.
+ */
+export function applyRefreshSessionRanking<T extends DiversifiableEntry>(
+  entries: T[],
+  options: RefreshSessionRankingOptions
+): T[] {
+  if (entries.length === 0) return [];
+  const w = FEED_RANKING_WEIGHTS;
+  const variationWeight = options.variationWeight ?? w.refreshVariation;
+  const maxStreakBreakGap =
+    options.maxStreakBreakGap ?? w.authorStreakBreakMaxGap;
+
+  const varied = entries.map((entry) => {
+    if (variationWeight <= 0) return entry;
+    const jitter = seededUnitRandom(options.sessionSeed, entry.id) * variationWeight;
+    return { ...entry, score: round6(entry.score + jitter) };
+  });
+
+  const diversified = diversifyRankedEntries(varied);
+  diversified.sort(compareRankedCandidates);
+
+  const remaining = [...diversified];
+  const placed: T[] = [];
+  let lastAuthorId: string | null = null;
+
+  while (remaining.length > 0) {
+    let chosenIndex = 0;
+    if (lastAuthorId !== null && remaining[0].authorId === lastAuthorId) {
+      const topScore = remaining[0].score;
+      const altIdx = remaining.findIndex(
+        (candidate) =>
+          candidate.authorId !== lastAuthorId &&
+          topScore - candidate.score <= maxStreakBreakGap
+      );
+      if (altIdx > 0) {
+        chosenIndex = altIdx;
+      }
+    }
+    const [picked] = remaining.splice(chosenIndex, 1);
+    placed.push(picked);
+    lastAuthorId = picked.authorId;
+  }
+
+  let prevScore = Number.POSITIVE_INFINITY;
+  return placed.map((entry) => {
+    const adjustedScore =
+      entry.score >= prevScore ? round6(prevScore - 0.0001) : entry.score;
+    prevScore = adjustedScore;
+    return adjustedScore === entry.score
+      ? entry
+      : { ...entry, score: adjustedScore };
   });
 }
 

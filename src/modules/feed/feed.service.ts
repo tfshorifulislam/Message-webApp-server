@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
 import config from "../../config";
 import { query } from "../../config/database";
 import { AppError } from "../../utils/app-error";
@@ -11,10 +11,10 @@ import {
   StatusRow,
 } from "../statuses/statuses.service";
 import {
+  applyRefreshSessionRanking,
   classifyFeedCandidate,
   compareRankedCandidates,
   countLearnedTopicMatches,
-  diversifyRankedEntries,
   extractStatusTopics,
   findTopicMatches,
   FeedCandidateSignals,
@@ -75,11 +75,30 @@ interface RankedEntry {
 /* Cursor (opaque, HMAC-signed, tuple-comparison pagination)           */
 /* ------------------------------------------------------------------ */
 
-interface FeedCursorPayload {
+interface FeedCursorPayloadV1 {
   v: 1;
   s: number;
   c: number;
   i: string;
+}
+
+interface FeedCursorPayloadV2 {
+  v: 2;
+  s: number;
+  c: number;
+  i: string;
+  r: string;
+  t: number;
+}
+
+type FeedCursorPayload = FeedCursorPayloadV1 | FeedCursorPayloadV2;
+
+interface DecodedFeedCursor {
+  score: number;
+  createdAtMs: number;
+  id: string;
+  sessionSeed?: string;
+  anchorMs?: number;
 }
 
 function signCursorPayload(payload: string): string {
@@ -88,12 +107,18 @@ function signCursorPayload(payload: string): string {
     .digest("base64url");
 }
 
-function encodeFeedCursor(entry: RankedEntry): string {
-  const payload: FeedCursorPayload = {
-    v: 1,
+function encodeFeedCursor(
+  entry: RankedEntry,
+  sessionSeed: string,
+  anchorMs: number
+): string {
+  const payload: FeedCursorPayloadV2 = {
+    v: 2,
     s: entry.score,
     c: entry.createdAtMs,
     i: entry.id,
+    r: sessionSeed,
+    t: anchorMs,
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString(
     "base64url"
@@ -101,11 +126,7 @@ function encodeFeedCursor(entry: RankedEntry): string {
   return `${encoded}.${signCursorPayload(encoded)}`;
 }
 
-function decodeFeedCursor(cursor: string): {
-  score: number;
-  createdAtMs: number;
-  id: string;
-} {
+function decodeFeedCursor(cursor: string): DecodedFeedCursor {
   const invalid = () =>
     new AppError("Invalid feed cursor", 400, "INVALID_FEED_CURSOR");
 
@@ -134,7 +155,6 @@ function decodeFeedCursor(cursor: string): {
   if (
     candidate === null ||
     typeof candidate !== "object" ||
-    candidate.v !== 1 ||
     typeof candidate.s !== "number" ||
     !Number.isFinite(candidate.s) ||
     typeof candidate.c !== "number" ||
@@ -145,7 +165,29 @@ function decodeFeedCursor(cursor: string): {
     throw invalid();
   }
 
-  return { score: candidate.s, createdAtMs: candidate.c, id: candidate.i };
+  if (candidate.v === 1) {
+    return { score: candidate.s, createdAtMs: candidate.c, id: candidate.i };
+  }
+
+  if (
+    candidate.v === 2 &&
+    typeof candidate.r === "string" &&
+    candidate.r.length > 0 &&
+    candidate.r.length <= 128 &&
+    typeof candidate.t === "number" &&
+    Number.isFinite(candidate.t) &&
+    candidate.t > 0
+  ) {
+    return {
+      score: candidate.s,
+      createdAtMs: candidate.c,
+      id: candidate.i,
+      sessionSeed: candidate.r,
+      anchorMs: candidate.t,
+    };
+  }
+
+  throw invalid();
 }
 
 /* ------------------------------------------------------------------ */
@@ -284,14 +326,19 @@ const FEED_NOT_LIVE_CAMPAIGN = `
 
 async function fetchFeedCandidates(
   userId: string,
-  type?: "text" | "image" | "video"
+  type?: "text" | "image" | "video",
+  anchorMs?: number
 ): Promise<FeedCandidateRow[]> {
-  const params: Array<string | number> = [
+  const params: Array<string | number | Date> = [
     userId,
     MUTUAL_CANDIDATE_LIMIT,
     PUBLIC_CANDIDATE_LIMIT,
   ];
   const typeCondition = type ? `AND s.type = $${params.push(type)}` : "";
+  const anchorCondition =
+    anchorMs !== undefined
+      ? `AND s.created_at <= $${params.push(new Date(anchorMs))}`
+      : "";
   const res = await query<FeedCandidateRow>(
     `
     WITH mutual_authors AS (
@@ -312,6 +359,7 @@ async function fetchFeedCandidates(
           ${FEED_NOT_HIDDEN}
           ${FEED_NOT_LIVE_CAMPAIGN}
           ${typeCondition}
+          ${anchorCondition}
         ORDER BY s.created_at DESC
         LIMIT $2
       )
@@ -327,6 +375,7 @@ async function fetchFeedCandidates(
           ${FEED_NOT_HIDDEN}
           ${FEED_NOT_LIVE_CAMPAIGN}
           ${typeCondition}
+          ${anchorCondition}
         ORDER BY s.created_at DESC
         LIMIT $3
       )
@@ -602,17 +651,26 @@ export async function getPersonalizedFeed(
     cursor?: string;
     limit: number;
     type?: "text" | "image" | "video";
+    seed?: string;
   }
 ): Promise<FeedPage> {
   const { limit } = options;
   const cursorPosition = options.cursor
     ? decodeFeedCursor(options.cursor)
     : null;
+  const sessionAnchorMs = cursorPosition?.anchorMs ?? Date.now();
+  const sessionSeed =
+    cursorPosition?.sessionSeed ??
+    (cursorPosition ? "v1-default" : options.seed?.trim() || randomBytes(8).toString("hex"));
 
   const [preferences, candidates, history, reportedAuthorIds] =
     await Promise.all([
       getFeedPreferences(userId),
-      fetchFeedCandidates(userId, options.type),
+      fetchFeedCandidates(
+        userId,
+        options.type,
+        cursorPosition?.anchorMs
+      ),
       fetchViewerHistory(userId),
       fetchReportedAuthorIds(userId),
     ]);
@@ -621,7 +679,6 @@ export async function getPersonalizedFeed(
     candidates.map((row) => row.id)
   );
 
-  const nowMs = Date.now();
   const entries: RankedEntry[] = [];
 
   for (const row of candidates) {
@@ -658,7 +715,7 @@ export async function getPersonalizedFeed(
       isReportedAuthor: reportedAuthorIds.has(row.user_id),
       reactionCount: Number(row.reaction_count ?? 0),
       commentCount: Number(row.comment_count ?? 0),
-      ageHours: Math.max(0, (nowMs - createdAtMs) / 3_600_000),
+      ageHours: Math.max(0, (sessionAnchorMs - createdAtMs) / 3_600_000),
     };
 
     const score = scoreFeedCandidate(signals);
@@ -680,10 +737,10 @@ export async function getPersonalizedFeed(
     });
   }
 
-  // Same-author / same-type diminishing penalties are baked into the
-  // score before sorting, so the existing tuple cursor (which stores
-  // this adjusted score) paginates the diversified order consistently.
-  const ranked = diversifyRankedEntries(entries);
+  // Session-seeded jitter, author/type diversity, and streak spreading all
+  // bake cleanly into strictly monotonic descending scores so the signed
+  // cursor paginates one ranking session consistently with zero duplicates.
+  const ranked = applyRefreshSessionRanking(entries, { sessionSeed });
   ranked.sort(compareRankedCandidates);
 
   const visible = cursorPosition
@@ -710,7 +767,9 @@ export async function getPersonalizedFeed(
 
   return {
     items,
-    nextCursor: hasMore ? encodeFeedCursor(page[page.length - 1]) : null,
+    nextCursor: hasMore
+      ? encodeFeedCursor(page[page.length - 1], sessionSeed, sessionAnchorMs)
+      : null,
     hasMore,
   };
 }
