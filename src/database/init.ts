@@ -529,8 +529,26 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       );
       CREATE INDEX IF NOT EXISTS idx_user_statuses_active_feed ON user_statuses (created_at DESC) WHERE deleted_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx_user_statuses_user_id ON user_statuses (user_id, created_at DESC) WHERE deleted_at IS NULL;
-      ALTER TABLE user_statuses DROP CONSTRAINT IF EXISTS user_statuses_type_check;
-      ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_type_check CHECK (type IN ('text', 'image', 'video'));
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1
+          FROM pg_constraint
+          WHERE conrelid = 'user_statuses'::regclass
+            AND conname = 'user_statuses_type_check'
+            AND pg_get_constraintdef(oid) NOT LIKE '%''audio''%'
+        ) THEN
+          ALTER TABLE user_statuses DROP CONSTRAINT user_statuses_type_check;
+          ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_type_check CHECK (type IN ('text', 'image', 'video', 'audio'));
+        ELSIF NOT EXISTS (
+          SELECT 1
+          FROM pg_constraint
+          WHERE conrelid = 'user_statuses'::regclass
+            AND conname = 'user_statuses_type_check'
+        ) THEN
+          ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_type_check CHECK (type IN ('text', 'image', 'video', 'audio'));
+        END IF;
+      END $$;
       ALTER TABLE user_statuses ALTER COLUMN expires_at SET DEFAULT (NOW() + INTERVAL '24 hours');
       ALTER TABLE user_statuses
         ADD COLUMN IF NOT EXISTS video_public_id TEXT,
@@ -539,8 +557,15 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS video_byte_size INTEGER,
         ADD COLUMN IF NOT EXISTS video_duration_seconds DOUBLE PRECISION,
         ADD COLUMN IF NOT EXISTS video_width INTEGER,
-        ADD COLUMN IF NOT EXISTS video_height INTEGER;
+        ADD COLUMN IF NOT EXISTS video_height INTEGER,
+        ADD COLUMN IF NOT EXISTS audio_public_id TEXT,
+        ADD COLUMN IF NOT EXISTS audio_url TEXT,
+        ADD COLUMN IF NOT EXISTS audio_mime_type VARCHAR(120),
+        ADD COLUMN IF NOT EXISTS audio_byte_size INTEGER,
+        ADD COLUMN IF NOT EXISTS audio_duration_seconds DOUBLE PRECISION,
+        ADD COLUMN IF NOT EXISTS audio_waveform JSONB;
       CREATE INDEX IF NOT EXISTS idx_user_statuses_video_quota ON user_statuses (user_id, created_at DESC) WHERE type = 'video';
+      CREATE INDEX IF NOT EXISTS idx_user_statuses_audio_type ON user_statuses (user_id, created_at DESC) WHERE type = 'audio';
       ALTER TABLE user_statuses
         ADD COLUMN IF NOT EXISTS comment_count INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE user_statuses DROP CONSTRAINT IF EXISTS user_statuses_comment_count_nonneg;

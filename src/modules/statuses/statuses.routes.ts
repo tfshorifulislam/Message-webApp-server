@@ -2,7 +2,9 @@ import express, { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
+  authorizeAudioStatusHandler,
   authorizeVideoStatusHandler,
+  createAudioStatusHandler,
   createImageStatusHandler,
   createTextStatusHandler,
   createVideoStatusHandler,
@@ -19,7 +21,9 @@ import {
   toggleStatusReactionHandler,
 } from "./statuses.controller";
 import {
+  authorizeAudioStatusSchema,
   authorizeVideoStatusSchema,
+  createAudioStatusSchema,
   createTextStatusSchema,
   createVideoStatusSchema,
   editStatusCaptionSchema,
@@ -56,6 +60,18 @@ router.post(
   "/video",
   validate({ body: createVideoStatusSchema }),
   createVideoStatusHandler
+);
+
+router.post(
+  "/audio/authorize",
+  validate({ body: authorizeAudioStatusSchema }),
+  authorizeAudioStatusHandler
+);
+
+router.post(
+  "/audio",
+  validate({ body: createAudioStatusSchema }),
+  createAudioStatusHandler
 );
 
 router.post(

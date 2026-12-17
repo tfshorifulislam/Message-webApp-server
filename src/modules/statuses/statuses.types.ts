@@ -1,6 +1,6 @@
 import { MusicTrack } from "../music/music.types";
 
-export type StatusType = "text" | "image" | "video";
+export type StatusType = "text" | "image" | "video" | "audio";
 
 export type StatusVisibility = "public";
 
@@ -36,6 +36,11 @@ export interface StatusItem {
   videoDurationSeconds: number | null;
   videoWidth: number | null;
   videoHeight: number | null;
+  audioUrl: string | null;
+  audioMimeType: string | null;
+  audioByteSize: number | null;
+  audioDurationSeconds: number | null;
+  audioWaveform: number[] | null;
   visibility: StatusVisibility;
   expiresAt: string | null;
   createdAt: string;

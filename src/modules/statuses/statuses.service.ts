@@ -16,11 +16,14 @@ import {
 import { MusicLanguage } from "../music/music.types";
 import { createStatusLikeNotification } from "../notifications/notifications.service";
 import {
+  createSignedAudioStatusUploadAuth,
   createSignedVideoStatusUploadAuth,
   deleteCloudinaryAsset,
   isCloudinaryConfigured,
+  SignedAudioStatusUploadAuth,
   SignedVideoStatusUploadAuth,
   uploadPublicImageToCloudinary,
+  verifySignedAudioStatusToken,
   verifySignedVideoStatusToken,
 } from "../messages/cloudinary.service";
 import {
@@ -37,6 +40,8 @@ import {
 export const MAX_STATUS_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_STATUS_VIDEO_BYTES = 100 * 1024 * 1024;
 export const MAX_STATUS_VIDEO_DURATION_SECONDS = 60;
+export const MAX_STATUS_AUDIO_BYTES = 25 * 1024 * 1024;
+export const MAX_STATUS_AUDIO_DURATION_SECONDS = 300;
 const MAX_TEXT_STATUS_LENGTH = 500;
 const MAX_STATUS_CAPTION_LENGTH = 700;
 const DEFAULT_STATUS_BG = "#1f2c34";
@@ -58,6 +63,90 @@ const ALLOWED_STATUS_VIDEO_MIMES = new Set([
   "video/x-m4v",
   "video/3gpp",
 ]);
+
+const ALLOWED_STATUS_AUDIO_MIMES = new Set([
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/mp4",
+  "audio/x-m4a",
+  "audio/m4a",
+  "audio/aac",
+  "audio/x-aac",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/wave",
+  "audio/ogg",
+  "audio/opus",
+  "audio/webm",
+  "audio/flac",
+  "audio/x-flac",
+  "audio/3gpp",
+]);
+
+const ALLOWED_STATUS_AUDIO_EXTENSIONS = new Set([
+  "mp3",
+  "m4a",
+  "mp4",
+  "aac",
+  "wav",
+  "ogg",
+  "opus",
+  "webm",
+  "flac",
+  "3gp",
+]);
+
+export function normalizeStatusAudioMetadata(
+  rawContentType: string | undefined,
+  fileName?: string | null
+): string {
+  const base =
+    (rawContentType || "")
+      .split(";")[0]
+      ?.trim()
+      .toLowerCase() || "";
+  if (!ALLOWED_STATUS_AUDIO_MIMES.has(base)) {
+    throw new AppError(
+      "Unsupported audio format. Allowed: MP3, M4A, AAC, WAV, OGG, OPUS, WebM, FLAC",
+      400,
+      "UNSUPPORTED_STATUS_AUDIO"
+    );
+  }
+  const cleanName = (fileName || "").trim();
+  if (cleanName) {
+    const baseName = cleanName.split(/[\\/]/).pop() ?? cleanName;
+    const dotIdx = baseName.lastIndexOf(".");
+    if (dotIdx >= 0 && dotIdx < baseName.length - 1) {
+      const ext = baseName.slice(dotIdx + 1).toLowerCase();
+      if (!ALLOWED_STATUS_AUDIO_EXTENSIONS.has(ext)) {
+        throw new AppError(
+          "Unsupported audio file extension. Allowed: .mp3, .m4a, .aac, .wav, .ogg, .opus, .webm, .flac",
+          400,
+          "UNSUPPORTED_STATUS_AUDIO_EXTENSION"
+        );
+      }
+    }
+  }
+  return base;
+}
+
+function parseAudioWaveform(raw: unknown): number[] | null {
+  let arr: unknown = raw;
+  if (typeof arr === "string") {
+    try {
+      arr = JSON.parse(arr);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(arr) || arr.length === 0) return null;
+  const cleaned = arr
+    .slice(0, 64)
+    .map((v) => Number(v))
+    .filter((v) => Number.isFinite(v))
+    .map((v) => Number(Math.min(1, Math.max(0.08, v)).toFixed(3)));
+  return cleaned.length > 0 ? cleaned : null;
+}
 
 export function normalizeStatusVideoMimeType(
   rawContentType: string | undefined
@@ -113,6 +202,12 @@ export interface StatusRow {
   video_duration_seconds?: number | null;
   video_width?: number | null;
   video_height?: number | null;
+  audio_public_id?: string | null;
+  audio_url?: string | null;
+  audio_mime_type?: string | null;
+  audio_byte_size?: number | null;
+  audio_duration_seconds?: number | null;
+  audio_waveform?: unknown;
   visibility: StatusVisibility;
   expires_at: Date | null;
   created_at: Date;
@@ -206,6 +301,18 @@ export function mapStatusRow(row: StatusRow): StatusItem {
       row.video_height !== null && row.video_height !== undefined
         ? Number(row.video_height)
         : null,
+    audioUrl: row.audio_url ?? null,
+    audioMimeType: row.audio_mime_type ?? null,
+    audioByteSize:
+      row.audio_byte_size !== null && row.audio_byte_size !== undefined
+        ? Number(row.audio_byte_size)
+        : null,
+    audioDurationSeconds:
+      row.audio_duration_seconds !== null &&
+      row.audio_duration_seconds !== undefined
+        ? Number(row.audio_duration_seconds)
+        : null,
+    audioWaveform: parseAudioWaveform(row.audio_waveform),
     visibility: row.visibility,
     expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
     createdAt: row.created_at.toISOString(),
@@ -437,7 +544,7 @@ export async function listPublicStatuses(options: {
   page: number;
   limit: number;
   userId?: string;
-  type?: "text" | "image" | "video";
+  type?: StatusType;
   excludeUserId?: string;
   viewerUserId?: string;
 }): Promise<PaginatedStatuses> {
@@ -498,6 +605,12 @@ export async function listPublicStatuses(options: {
        s.video_duration_seconds,
        s.video_width,
        s.video_height,
+       s.audio_public_id,
+       s.audio_url,
+       s.audio_mime_type,
+       s.audio_byte_size,
+       s.audio_duration_seconds,
+       s.audio_waveform,
        s.visibility,
        s.expires_at,
        s.created_at,
@@ -561,6 +674,12 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
        s.video_duration_seconds,
        s.video_width,
        s.video_height,
+       s.audio_public_id,
+       s.audio_url,
+       s.audio_mime_type,
+       s.audio_byte_size,
+       s.audio_duration_seconds,
+       s.audio_waveform,
        s.visibility,
        s.expires_at,
        s.created_at,
@@ -625,6 +744,12 @@ export async function getStatusById(
        s.video_duration_seconds,
        s.video_width,
        s.video_height,
+       s.audio_public_id,
+       s.audio_url,
+       s.audio_mime_type,
+       s.audio_byte_size,
+       s.audio_duration_seconds,
+       s.audio_waveform,
        s.visibility,
        s.expires_at,
        s.created_at,
@@ -721,9 +846,10 @@ export async function deleteOwnStatus(
     user_id: string;
     image_public_id: string | null;
     video_public_id: string | null;
+    audio_public_id: string | null;
     deleted_at: Date | null;
   }>(
-    `SELECT id, user_id, image_public_id, video_public_id, deleted_at
+    `SELECT id, user_id, image_public_id, video_public_id, audio_public_id, deleted_at
      FROM user_statuses
      WHERE id = $1`,
     [statusId]
@@ -754,6 +880,9 @@ export async function deleteOwnStatus(
   }
   if (row.video_public_id) {
     void deleteCloudinaryAsset(row.video_public_id, "video", "upload");
+  }
+  if (row.audio_public_id) {
+    void deleteCloudinaryAsset(row.audio_public_id, "video", "upload");
   }
 
   return { id: statusId, deleted: true };
@@ -1051,6 +1180,150 @@ export async function createVideoStatus(
 
   const status = await getStatusById(insertedId, userId);
   return status;
+}
+
+export async function authorizeAudioStatusUpload(
+  userId: string,
+  input: {
+    fileName: string;
+    mimeType: string;
+    byteSize: number;
+    durationSeconds: number;
+  }
+): Promise<SignedAudioStatusUploadAuth> {
+  const normalizedMime = normalizeStatusAudioMetadata(
+    input.mimeType,
+    input.fileName
+  );
+  if (input.byteSize <= 0 || input.byteSize > MAX_STATUS_AUDIO_BYTES) {
+    throw new AppError(
+      "Audio file exceeds maximum size of 25 MB",
+      413,
+      "STATUS_AUDIO_TOO_LARGE"
+    );
+  }
+  if (
+    input.durationSeconds <= 0 ||
+    input.durationSeconds > MAX_STATUS_AUDIO_DURATION_SECONDS
+  ) {
+    throw new AppError(
+      "Audio duration cannot exceed 300 seconds",
+      400,
+      "STATUS_AUDIO_TOO_LONG"
+    );
+  }
+
+  return createSignedAudioStatusUploadAuth({
+    userId,
+    mimeType: normalizedMime,
+    maxBytes: input.byteSize,
+  });
+}
+
+export async function createAudioStatus(
+  userId: string,
+  input: {
+    uploadToken: string;
+    publicId: string;
+    secureUrl: string;
+    bytes: number;
+    durationSeconds: number;
+    mimeType: string;
+    fileName?: string;
+    caption?: string;
+    waveform?: number[];
+  }
+): Promise<StatusItem> {
+  const token = verifySignedAudioStatusToken(input.uploadToken, userId);
+  const expectedFullPublicId = `${token.folder}/${token.publicId}`;
+  if (
+    input.publicId !== expectedFullPublicId &&
+    input.publicId !== token.publicId
+  ) {
+    throw new AppError(
+      "Uploaded audio public ID does not match authorization",
+      400,
+      "INVALID_AUDIO_UPLOAD_TOKEN"
+    );
+  }
+
+  const expectedCloudPrefix = config.cloudinary.cloudName
+    ? `https://res.cloudinary.com/${config.cloudinary.cloudName}/video/upload/`
+    : "https://res.cloudinary.com/";
+  if (!input.secureUrl.startsWith(expectedCloudPrefix)) {
+    throw new AppError(
+      "Audio URL does not match configured Cloudinary account",
+      400,
+      "INVALID_AUDIO_URL"
+    );
+  }
+
+  const normalizedMime = normalizeStatusAudioMetadata(
+    input.mimeType,
+    input.fileName
+  );
+  if (input.bytes <= 0 || input.bytes > MAX_STATUS_AUDIO_BYTES) {
+    void deleteCloudinaryAsset(expectedFullPublicId, "video", "upload");
+    throw new AppError(
+      "Audio file exceeds maximum size of 25 MB",
+      413,
+      "STATUS_AUDIO_TOO_LARGE"
+    );
+  }
+  if (
+    input.durationSeconds <= 0 ||
+    input.durationSeconds > MAX_STATUS_AUDIO_DURATION_SECONDS
+  ) {
+    void deleteCloudinaryAsset(expectedFullPublicId, "video", "upload");
+    throw new AppError(
+      "Audio duration cannot exceed 300 seconds",
+      400,
+      "STATUS_AUDIO_TOO_LONG"
+    );
+  }
+
+  const caption = input.caption?.trim() || null;
+  const waveform = Array.isArray(input.waveform)
+    ? input.waveform
+        .slice(0, 64)
+        .map((v) =>
+          Number(Math.min(1, Math.max(0.08, Number(v) || 0.08)).toFixed(3))
+        )
+    : null;
+
+  const insertedId = await withTransaction(async (client) => {
+    await assertDailyPostLimitNotReached(client, userId);
+    const inserted = await client.query<{ id: string }>(
+      `INSERT INTO user_statuses (
+         user_id,
+         type,
+         text_content,
+         audio_public_id,
+         audio_url,
+         audio_mime_type,
+         audio_byte_size,
+         audio_duration_seconds,
+         audio_waveform,
+         visibility
+       )
+       VALUES ($1, 'audio', $2, $3, $4, $5, $6, $7, $8::jsonb, 'public')
+       RETURNING id`,
+      [
+        userId,
+        caption,
+        expectedFullPublicId,
+        input.secureUrl,
+        normalizedMime,
+        input.bytes,
+        input.durationSeconds,
+        waveform ? JSON.stringify(waveform) : null,
+      ]
+    );
+
+    return inserted.rows[0].id;
+  });
+
+  return getStatusById(insertedId, userId);
 }
 
 export async function sharePublicStatus(

@@ -1,6 +1,7 @@
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app";
+import config from "../src/config";
 import { closeDatabasePool, pool } from "../src/config/database";
 import { initializeDatabaseSchema } from "../src/database/init";
 import { signAuthToken } from "../src/utils/jwt";
@@ -797,5 +798,86 @@ describe("Feed refresh variation, session stability, and author diversity", () =
     );
     expect(refreshedIds).toContain(latePostId);
     expect(refreshedIds).toContain(staleMutualPostId);
+  });
+
+  it("supports audio posts across creation, feed retrieval, type filter pagination, likes, comments, and caption editing", async () => {
+    const cloudName = config.cloudinary.cloudName || "demo-cloud";
+    const secureAudioPrefix = `https://res.cloudinary.com/${cloudName}/video/upload/`;
+    let audioId: string | null = null;
+
+    if (config.cloudinary.cloudName && config.cloudinary.apiKey && config.cloudinary.apiSecret) {
+      const authRes = await request(app)
+        .post("/api/statuses/audio/authorize")
+        .set(auth(mutual3))
+        .send({
+          fileName: "podcast-clip.m4a",
+          mimeType: "audio/mp4",
+          byteSize: 409600,
+          durationSeconds: 32.5,
+        });
+      expect(authRes.status).toBe(200);
+      const { uploadToken, folder, publicId } = authRes.body.data;
+
+      const created = await request(app)
+        .post("/api/statuses/audio")
+        .set(auth(mutual3))
+        .send({
+          uploadToken,
+          publicId: `${folder}/${publicId}`,
+          secureUrl: `${secureAudioPrefix}v1/${folder}/${publicId}.m4a`,
+          bytes: 409600,
+          durationSeconds: 32.5,
+          mimeType: "audio/mp4",
+          fileName: "podcast-clip.m4a",
+          caption: "Audio post caption",
+          waveform: [0.2, 0.5, 0.9, 0.4, 0.7],
+        });
+      expect(created.status).toBe(201);
+      expect(created.body.data.type).toBe("audio");
+      audioId = created.body.data.id as string;
+    } else {
+      const rowRes = await pool.query<{ id: string }>(
+        `INSERT INTO user_statuses
+           (user_id, type, text_content, audio_url, audio_mime_type, audio_byte_size, audio_duration_seconds, audio_waveform, visibility)
+         VALUES ($1, 'audio', 'Audio post caption', 'https://res.cloudinary.com/demo/video/upload/clip.m4a', 'audio/mp4', 409600, 32.5, '[0.2,0.5,0.9,0.4,0.7]'::jsonb, 'public')
+         RETURNING id`,
+        [mutual3.id]
+      );
+      audioId = rowRes.rows[0].id;
+    }
+
+    createdStatusIds.push(audioId);
+
+    const feedRes = await getFeed(divViewer, "?limit=20&type=audio&seed=audio-only");
+    expect(feedRes.status).toBe(200);
+    const items = feedRes.body.data.items as Array<Record<string, unknown>>;
+    const matched = items.find((x) => x.id === audioId);
+    expect(matched).toBeDefined();
+    expect(matched?.type).toBe("audio");
+    expect(matched?.audioDurationSeconds).toBe(32.5);
+    expect(matched?.audioWaveform).toEqual([0.2, 0.5, 0.9, 0.4, 0.7]);
+    expect(matched?.textContent).toBe("Audio post caption");
+
+    // Existing like + comment + caption edit endpoints work on audio posts
+    const reactRes = await request(app)
+      .post(`/api/statuses/${audioId}/reaction`)
+      .set(auth(divViewer))
+      .send({ reacted: true });
+    expect(reactRes.status).toBe(200);
+    expect(reactRes.body.data.reactionCount).toBe(1);
+
+    const commentRes = await request(app)
+      .post(`/api/posts/${audioId}/comments`)
+      .set(auth(divViewer))
+      .send({ content: "Great audio!" });
+    expect(commentRes.status).toBe(201);
+
+    const editRes = await request(app)
+      .patch(`/api/statuses/${audioId}`)
+      .set(auth(mutual3))
+      .send({ caption: "Updated audio caption" });
+    expect(editRes.status).toBe(200);
+    expect(editRes.body.data.status.textContent).toBe("Updated audio caption");
+    expect(editRes.body.data.status.commentCount).toBe(1);
   });
 });

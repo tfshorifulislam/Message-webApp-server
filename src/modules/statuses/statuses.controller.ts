@@ -2,7 +2,9 @@ import { Request, Response } from "express";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import {
+  authorizeAudioStatusUpload,
   authorizeVideoStatusUpload,
+  createAudioStatus,
   createImageStatus,
   createTextStatus,
   createVideoStatus,
@@ -81,7 +83,8 @@ export const listPublicStatusesHandler = asyncHandler(
     const type =
       req.query.type === "text" ||
       req.query.type === "image" ||
-      req.query.type === "video"
+      req.query.type === "video" ||
+      req.query.type === "audio"
         ? req.query.type
         : undefined;
 
@@ -268,6 +271,28 @@ export const createVideoStatusHandler = asyncHandler(
   async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);
     const status = await createVideoStatus(authUser.id, req.body);
+    res.status(201).json({
+      success: true,
+      data: status,
+    });
+  }
+);
+
+export const authorizeAudioStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const result = await authorizeAudioStatusUpload(authUser.id, req.body);
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const createAudioStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const status = await createAudioStatus(authUser.id, req.body);
     res.status(201).json({
       success: true,
       data: status,

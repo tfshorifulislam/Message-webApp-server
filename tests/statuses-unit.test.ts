@@ -17,7 +17,7 @@ type MockUser = {
 type MockStatus = {
   id: string;
   user_id: string;
-  type: "text" | "image" | "video";
+  type: "text" | "image" | "video" | "audio";
   text_content: string | null;
   background_color: string | null;
   image_public_id: string | null;
@@ -32,6 +32,12 @@ type MockStatus = {
   video_duration_seconds?: number | null;
   video_width?: number | null;
   video_height?: number | null;
+  audio_public_id?: string | null;
+  audio_url?: string | null;
+  audio_mime_type?: string | null;
+  audio_byte_size?: number | null;
+  audio_duration_seconds?: number | null;
+  audio_waveform?: number[] | null;
   visibility: "public";
   expires_at: Date;
   created_at: Date;
@@ -212,14 +218,19 @@ vi.mock("../src/config/database", () => ({
     if (normalized.startsWith("SELECT COUNT(*)::text AS total FROM user_statuses s")) {
       const hasUserFilter = normalized.includes("AND s.user_id = $1");
       const hasExcludeFilter = normalized.includes("AND s.user_id != $1");
+      const hasTypeFilter = normalized.includes("AND s.type = $");
       const filterUserId = hasUserFilter ? String(params[0]) : null;
       const excludeUserId = hasExcludeFilter ? String(params[0]) : null;
+      const filterType = hasTypeFilter
+        ? String(params[hasUserFilter || hasExcludeFilter ? 1 : 0])
+        : null;
       const active = Array.from(statuses.values()).filter(
         (s) =>
           !s.deleted_at &&
           s.expires_at.getTime() > Date.now() &&
           (!filterUserId || s.user_id === filterUserId) &&
-          (!excludeUserId || s.user_id !== excludeUserId)
+          (!excludeUserId || s.user_id !== excludeUserId) &&
+          (!filterType || s.type === filterType)
       );
       return { rows: [{ total: String(active.length) }] };
     }
@@ -227,22 +238,26 @@ vi.mock("../src/config/database", () => ({
     if (normalized.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id AND u.is_active = TRUE") && normalized.includes("ORDER BY s.created_at DESC")) {
       const hasUserFilter = normalized.includes("AND s.user_id = $1");
       const hasExcludeFilter = normalized.includes("AND s.user_id != $1");
+      const hasTypeFilter = normalized.includes("AND s.type = $");
       const filterUserId = hasUserFilter ? String(params[0]) : null;
       const excludeUserId = hasExcludeFilter ? String(params[0]) : null;
-      const hasFilter = hasUserFilter || hasExcludeFilter;
+      let idx = hasUserFilter || hasExcludeFilter ? 1 : 0;
+      const filterType = hasTypeFilter ? String(params[idx++]) : null;
+      const limitVal = Number(params[idx++] ?? 30);
+      const offsetVal = Number(params[idx++] ?? 0);
       const viewerId =
-        params.length >= (hasFilter ? 4 : 3)
-          ? String(params[hasFilter ? 3 : 2])
-          : undefined;
+        idx < params.length ? String(params[idx]) : undefined;
       const active = Array.from(statuses.values())
         .filter(
           (s) =>
             !s.deleted_at &&
             s.expires_at.getTime() > Date.now() &&
             (!filterUserId || s.user_id === filterUserId) &&
-            (!excludeUserId || s.user_id !== excludeUserId)
+            (!excludeUserId || s.user_id !== excludeUserId) &&
+            (!filterType || s.type === filterType)
         )
         .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
+        .slice(offsetVal, offsetVal + limitVal)
         .map((s) => {
           const u = users.get(s.user_id)!;
           return {
@@ -287,7 +302,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: [s] };
     }
 
-    if (normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, deleted_at FROM user_statuses WHERE id = $1")) {
+    if (normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, audio_public_id, deleted_at FROM user_statuses WHERE id = $1")) {
       const s = statuses.get(String(params[0]));
       return { rows: s ? [s] : [] };
     }
@@ -371,6 +386,35 @@ vi.mock("../src/config/database", () => ({
         music_track_id: params[9] ? String(params[9]) : null,
         music_start_seconds: params[10] !== null && params[10] !== undefined ? Number(params[10]) : null,
         music_end_seconds: params[11] !== null && params[11] !== undefined ? Number(params[11]) : null,
+      });
+      return { rows: [{ id }] };
+    }
+
+    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, audio_public_id,")) {
+      seq += 1;
+      const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
+      const now = new Date();
+      statuses.set(id, {
+        id,
+        user_id: String(params[0]),
+        type: "audio",
+        text_content: params[1] ? String(params[1]) : null,
+        background_color: null,
+        image_public_id: null,
+        image_url: null,
+        image_mime_type: null,
+        image_byte_size: null,
+        image_data: null,
+        audio_public_id: String(params[2]),
+        audio_url: String(params[3]),
+        audio_mime_type: String(params[4]),
+        audio_byte_size: Number(params[5]),
+        audio_duration_seconds: Number(params[6]),
+        audio_waveform: params[7] ? JSON.parse(String(params[7])) : null,
+        visibility: "public",
+        expires_at: new Date(now.getTime() + 86_400_000),
+        created_at: now,
+        deleted_at: null,
       });
       return { rows: [{ id }] };
     }
@@ -795,5 +839,130 @@ describe("Callink Status API (unit)", () => {
       expect(createRes.body.data.videoHeight).toBe(1920);
       expect(createRes.body.data.quota).toBeUndefined();
     }
+  });
+
+  it("authorizes and creates audio posts with MIME/extension/size/duration validation, waveform metadata, reactions, share, type filtering, and deletion", async () => {
+    const badMime = await request(app)
+      .post("/api/statuses/audio/authorize")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        fileName: "malware.exe",
+        mimeType: "application/x-msdownload",
+        byteSize: 1024,
+        durationSeconds: 10,
+      });
+    expect(badMime.status).toBe(400);
+
+    const badExt = await request(app)
+      .post("/api/statuses/audio/authorize")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        fileName: "spoofed.html",
+        mimeType: "audio/mpeg",
+        byteSize: 1024,
+        durationSeconds: 10,
+      });
+    expect(badExt.status).toBe(400);
+
+    const tooLarge = await request(app)
+      .post("/api/statuses/audio/authorize")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        fileName: "huge.mp3",
+        mimeType: "audio/mpeg",
+        byteSize: 30 * 1024 * 1024,
+        durationSeconds: 60,
+      });
+    expect(tooLarge.status).toBe(400);
+
+    const tooLong = await request(app)
+      .post("/api/statuses/audio/authorize")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        fileName: "long.mp3",
+        mimeType: "audio/mpeg",
+        byteSize: 2 * 1024 * 1024,
+        durationSeconds: 301,
+      });
+    expect(tooLong.status).toBe(400);
+
+    const authRes = await request(app)
+      .post("/api/statuses/audio/authorize")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        fileName: "voice-memo.m4a",
+        mimeType: "audio/mp4",
+        byteSize: 524_288,
+        durationSeconds: 24.5,
+      });
+    expect(authRes.status).toBe(200);
+    const { uploadToken, folder, publicId } = authRes.body.data;
+
+    // Bob cannot use Alice's uploadToken
+    const crossUser = await request(app)
+      .post("/api/statuses/audio")
+      .set("Authorization", `Bearer ${bobToken}`)
+      .send({
+        uploadToken,
+        publicId: `${folder}/${publicId}`,
+        secureUrl: `https://res.cloudinary.com/demo-cloud/video/upload/v1/${folder}/${publicId}.m4a`,
+        bytes: 524_288,
+        durationSeconds: 24.5,
+        mimeType: "audio/mp4",
+        fileName: "voice-memo.m4a",
+      });
+    expect(crossUser.status).toBe(400);
+
+    const waveform = [0.15, 0.42, 0.88, 0.64, 0.31, 0.72, 0.5, 0.2];
+    const createRes = await request(app)
+      .post("/api/statuses/audio")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        uploadToken,
+        publicId: `${folder}/${publicId}`,
+        secureUrl: `https://res.cloudinary.com/demo-cloud/video/upload/v1/${folder}/${publicId}.m4a`,
+        bytes: 524_288,
+        durationSeconds: 24.5,
+        mimeType: "audio/mp4",
+        fileName: "voice-memo.m4a",
+        caption: "Morning reflection audio",
+        waveform,
+      });
+    expect(createRes.status).toBe(201);
+    expect(createRes.body.data.type).toBe("audio");
+    expect(createRes.body.data.audioUrl).toContain(publicId);
+    expect(createRes.body.data.audioMimeType).toBe("audio/mp4");
+    expect(createRes.body.data.audioDurationSeconds).toBe(24.5);
+    expect(createRes.body.data.audioWaveform).toEqual(waveform);
+    expect(createRes.body.data.textContent).toBe("Morning reflection audio");
+
+    const audioId = createRes.body.data.id as string;
+
+    // Filter /statuses?type=audio returns the audio post
+    const listRes = await request(app)
+      .get("/api/statuses?type=audio")
+      .set("Authorization", `Bearer ${bobToken}`);
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.data).toHaveLength(1);
+    expect(listRes.body.data[0].id).toBe(audioId);
+
+    // Love reaction works on audio posts
+    const likeRes = await request(app)
+      .post(`/api/statuses/${audioId}/reaction`)
+      .set("Authorization", `Bearer ${bobToken}`)
+      .send({ reacted: true });
+    expect(likeRes.status).toBe(200);
+    expect(likeRes.body.data.reactionCount).toBe(1);
+
+    // Non-owner cannot delete; owner can delete
+    const forbidDel = await request(app)
+      .delete(`/api/statuses/${audioId}`)
+      .set("Authorization", `Bearer ${bobToken}`);
+    expect(forbidDel.status).toBe(403);
+
+    const okDel = await request(app)
+      .delete(`/api/statuses/${audioId}`)
+      .set("Authorization", `Bearer ${aliceToken}`);
+    expect(okDel.status).toBe(200);
   });
 });

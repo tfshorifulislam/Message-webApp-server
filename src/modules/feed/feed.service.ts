@@ -10,6 +10,7 @@ import {
   mapStatusRow,
   StatusRow,
 } from "../statuses/statuses.service";
+import type { StatusType } from "../statuses/statuses.types";
 import {
   applyRefreshSessionRanking,
   classifyFeedCandidate,
@@ -265,6 +266,12 @@ const STATUS_SELECT_COLUMNS = `
   s.video_duration_seconds,
   s.video_width,
   s.video_height,
+  s.audio_public_id,
+  s.audio_url,
+  s.audio_mime_type,
+  s.audio_byte_size,
+  s.audio_duration_seconds,
+  s.audio_waveform,
   s.visibility,
   s.created_at,
   s.music_track_id,
@@ -326,7 +333,7 @@ const FEED_NOT_LIVE_CAMPAIGN = `
 
 async function fetchFeedCandidates(
   userId: string,
-  type?: "text" | "image" | "video",
+  type?: StatusType,
   anchorMs?: number
 ): Promise<FeedCandidateRow[]> {
   const params: Array<string | number | Date> = [
@@ -582,7 +589,7 @@ async function fetchReportedAuthorIds(userId: string): Promise<Set<string>> {
  */
 async function insertSponsoredItems(args: {
   userId: string;
-  type?: "text" | "image" | "video";
+  type?: StatusType;
   preferences: FeedPreferences;
   history: Awaited<ReturnType<typeof fetchViewerHistory>>;
   organicCandidateIds: string[];
@@ -650,7 +657,7 @@ export async function getPersonalizedFeed(
   options: {
     cursor?: string;
     limit: number;
-    type?: "text" | "image" | "video";
+    type?: StatusType;
     seed?: string;
   }
 ): Promise<FeedPage> {

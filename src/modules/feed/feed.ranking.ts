@@ -479,7 +479,7 @@ export function topicTermSet(topics: ExtractedTopics): Set<string> {
   return new Set([...topics.phrases, ...topics.tokens]);
 }
 
-const TYPE_TOPIC_TOKENS = new Set(["text", "image", "video"]);
+const TYPE_TOPIC_TOKENS = new Set(["text", "image", "video", "audio"]);
 
 /**
  * Terms learned from a liked post: music phrases and hashtags.

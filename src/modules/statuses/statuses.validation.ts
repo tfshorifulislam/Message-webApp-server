@@ -60,7 +60,7 @@ export const listStatusesQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional().default(30),
   userId: z.string().uuid("Invalid user ID").optional(),
   // Optional media-type filter (Reels requests video-only posts).
-  type: z.enum(["text", "image", "video"]).optional(),
+  type: z.enum(["text", "image", "video", "audio"]).optional(),
   excludeMine: z
     .union([z.boolean(), z.enum(["true", "false"])])
     .optional()
@@ -136,4 +136,60 @@ export const createVideoStatusSchema = z.object({
   musicTrackId: z.string().uuid("Invalid music track ID").optional(),
   musicStartSeconds: z.coerce.number().int().min(0).optional(),
   musicEndSeconds: z.coerce.number().int().min(1).optional(),
+});
+
+export const MAX_STATUS_AUDIO_BYTES = 25 * 1024 * 1024;
+export const MAX_STATUS_AUDIO_DURATION_SECONDS = 300;
+
+export const authorizeAudioStatusSchema = z.object({
+  fileName: z.string().trim().min(1).max(255),
+  mimeType: z.string().trim().min(1).max(120),
+  byteSize: z.coerce
+    .number()
+    .int()
+    .min(1, "Audio file cannot be empty")
+    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 25 MB"),
+  durationSeconds: z.coerce
+    .number()
+    .positive("Audio duration must be greater than 0")
+    .max(
+      MAX_STATUS_AUDIO_DURATION_SECONDS,
+      "Audio duration cannot exceed 300 seconds"
+    ),
+});
+
+export const createAudioStatusSchema = z.object({
+  uploadToken: z.string().min(10, "Missing audio upload authorization token"),
+  publicId: z.string().trim().min(1).max(300),
+  secureUrl: z
+    .string()
+    .url("Invalid audio URL")
+    .refine(
+      (url) => url.startsWith("https://res.cloudinary.com/"),
+      "Audio URL must be a valid Cloudinary HTTPS URL"
+    ),
+  bytes: z.coerce
+    .number()
+    .int()
+    .min(1, "Audio file cannot be empty")
+    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 25 MB"),
+  durationSeconds: z.coerce
+    .number()
+    .positive("Audio duration must be greater than 0")
+    .max(
+      MAX_STATUS_AUDIO_DURATION_SECONDS,
+      "Audio duration cannot exceed 300 seconds"
+    ),
+  mimeType: z.string().trim().min(1).max(120),
+  fileName: z.string().trim().min(1).max(255).optional(),
+  caption: z
+    .string()
+    .trim()
+    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters")
+    .optional(),
+  waveform: z
+    .array(z.coerce.number().min(0).max(1))
+    .min(4)
+    .max(64)
+    .optional(),
 });

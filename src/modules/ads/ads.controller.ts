@@ -100,7 +100,10 @@ export const getSponsoredFeedHandler = asyncHandler(
     const candidates = await fetchSponsoredCandidates(authUser.id, {
       limit,
       type:
-        type === "text" || type === "image" || type === "video"
+        type === "text" ||
+        type === "image" ||
+        type === "video" ||
+        type === "audio"
           ? type
           : undefined,
     });

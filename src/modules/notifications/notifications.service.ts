@@ -23,6 +23,7 @@ interface NotificationRow {
   status_text: string | null;
   status_image_url: string | null;
   status_video_url: string | null;
+  status_audio_url: string | null;
   status_deleted_at: Date | null;
   comment_id: string | null;
 }
@@ -43,6 +44,7 @@ const NOTIFICATION_SELECT = `
     s.text_content AS status_text,
     s.image_url AS status_image_url,
     s.video_url AS status_video_url,
+    s.audio_url AS status_audio_url,
     s.deleted_at AS status_deleted_at,
     n.comment_id
   FROM notifications n
@@ -72,7 +74,9 @@ function mapNotificationRow(row: NotificationRow): NotificationItem {
         ? row.status_image_url
         : row.status_type === "video"
           ? row.status_video_url
-          : null;
+          : row.status_type === "audio"
+            ? row.status_audio_url
+            : null;
     status = {
       id: row.status_pk as string,
       type: row.status_type ?? "text",

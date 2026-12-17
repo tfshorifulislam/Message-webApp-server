@@ -467,7 +467,7 @@ export function createSignedAvatarUploadAuth(
   };
 }
 
-export interface SignedVideoStatusUploadAuth {
+export interface SignedStatusMediaUploadAuth {
   uploadUrl: string;
   cloudName: string;
   apiKey: string;
@@ -479,20 +479,25 @@ export interface SignedVideoStatusUploadAuth {
   uploadToken: string;
 }
 
-interface SignedVideoStatusTokenPayload {
+export type SignedVideoStatusUploadAuth = SignedStatusMediaUploadAuth;
+export type SignedAudioStatusUploadAuth = SignedStatusMediaUploadAuth;
+
+interface SignedStatusMediaTokenPayload {
   userId: string;
   publicId: string;
   folder: string;
   mimeType: string;
   maxBytes: number;
+  mediaKind?: "video" | "audio";
   exp: number;
 }
 
-export function createSignedVideoStatusUploadAuth(input: {
+function createSignedStatusMediaUploadAuth(input: {
   userId: string;
   mimeType: string;
   maxBytes: number;
-}): SignedVideoStatusUploadAuth {
+  mediaKind: "video" | "audio";
+}): SignedStatusMediaUploadAuth {
   const { cloudName, apiKey, apiSecret } = config.cloudinary;
   if (!cloudName || !apiKey || !apiSecret) {
     throw new AppError(
@@ -517,12 +522,13 @@ export function createSignedVideoStatusUploadAuth(input: {
     apiSecret
   );
 
-  const tokenPayload: SignedVideoStatusTokenPayload = {
+  const tokenPayload: SignedStatusMediaTokenPayload = {
     userId: input.userId,
     publicId,
     folder,
     mimeType: input.mimeType,
     maxBytes: input.maxBytes,
+    mediaKind: input.mediaKind,
     exp: timestamp + 15 * 60,
   };
   const encoded = Buffer.from(JSON.stringify(tokenPayload), "utf8").toString(
@@ -548,16 +554,21 @@ export function createSignedVideoStatusUploadAuth(input: {
   };
 }
 
-export function verifySignedVideoStatusToken(
+function verifySignedStatusMediaToken(
   token: string,
-  expectedUserId: string
-): SignedVideoStatusTokenPayload {
+  expectedUserId: string,
+  expectedKind: "video" | "audio"
+): SignedStatusMediaTokenPayload {
+  const errorCode =
+    expectedKind === "audio"
+      ? "INVALID_AUDIO_UPLOAD_TOKEN"
+      : "INVALID_VIDEO_UPLOAD_TOKEN";
   const parts = token.split(".");
   if (parts.length !== 2) {
     throw new AppError(
-      "Invalid video upload authorization token",
+      `Invalid ${expectedKind} upload authorization token`,
       400,
-      "INVALID_VIDEO_UPLOAD_TOKEN"
+      errorCode
     );
   }
 
@@ -571,39 +582,73 @@ export function verifySignedVideoStatusToken(
   const bufB = Buffer.from(expectedSig, "utf8");
   if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
     throw new AppError(
-      "Invalid video upload authorization token",
+      `Invalid ${expectedKind} upload authorization token`,
       400,
-      "INVALID_VIDEO_UPLOAD_TOKEN"
+      errorCode
     );
   }
 
-  let parsed: SignedVideoStatusTokenPayload;
+  let parsed: SignedStatusMediaTokenPayload;
   try {
     parsed = JSON.parse(
       Buffer.from(encoded, "base64url").toString("utf8")
-    ) as SignedVideoStatusTokenPayload;
+    ) as SignedStatusMediaTokenPayload;
   } catch {
     throw new AppError(
-      "Invalid video upload authorization token",
+      `Invalid ${expectedKind} upload authorization token`,
       400,
-      "INVALID_VIDEO_UPLOAD_TOKEN"
+      errorCode
     );
   }
 
+  const kindMatches =
+    parsed?.mediaKind === expectedKind ||
+    (expectedKind === "video" && parsed?.mediaKind === undefined);
   if (
     !parsed ||
+    !kindMatches ||
     parsed.userId !== expectedUserId ||
     typeof parsed.exp !== "number" ||
     parsed.exp < Math.floor(Date.now() / 1000)
   ) {
     throw new AppError(
-      "Video upload authorization expired or invalid",
+      `${expectedKind === "audio" ? "Audio" : "Video"} upload authorization expired or invalid`,
       400,
-      "INVALID_VIDEO_UPLOAD_TOKEN"
+      errorCode
     );
   }
 
   return parsed;
+}
+
+export function createSignedVideoStatusUploadAuth(input: {
+  userId: string;
+  mimeType: string;
+  maxBytes: number;
+}): SignedVideoStatusUploadAuth {
+  return createSignedStatusMediaUploadAuth({ ...input, mediaKind: "video" });
+}
+
+export function verifySignedVideoStatusToken(
+  token: string,
+  expectedUserId: string
+): SignedStatusMediaTokenPayload {
+  return verifySignedStatusMediaToken(token, expectedUserId, "video");
+}
+
+export function createSignedAudioStatusUploadAuth(input: {
+  userId: string;
+  mimeType: string;
+  maxBytes: number;
+}): SignedAudioStatusUploadAuth {
+  return createSignedStatusMediaUploadAuth({ ...input, mediaKind: "audio" });
+}
+
+export function verifySignedAudioStatusToken(
+  token: string,
+  expectedUserId: string
+): SignedStatusMediaTokenPayload {
+  return verifySignedStatusMediaToken(token, expectedUserId, "audio");
 }
 
 export interface SignedDirectAttachmentUploadAuth {

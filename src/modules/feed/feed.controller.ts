@@ -26,7 +26,8 @@ export const getFeedHandler = asyncHandler(
       type:
         requestedType === "text" ||
         requestedType === "image" ||
-        requestedType === "video"
+        requestedType === "video" ||
+        requestedType === "audio"
           ? requestedType
           : undefined,
       seed: requestedSeed,
