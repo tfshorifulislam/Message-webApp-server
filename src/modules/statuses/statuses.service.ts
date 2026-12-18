@@ -243,6 +243,28 @@ export interface StatusRow {
   mt_play_count?: number | null;
 }
 
+export async function mapAndSignStatusRow(row: StatusRow): Promise<StatusItem> {
+  const item = mapStatusRow(row);
+  if (!isB2Configured()) {
+    return item;
+  }
+  if (
+    item.videoUrl &&
+    row.video_public_id &&
+    !item.videoUrl.includes("res.cloudinary.com")
+  ) {
+    item.videoUrl = await getB2SignedDownloadUrl(row.video_public_id);
+  }
+  if (
+    item.audioUrl &&
+    row.audio_public_id &&
+    !item.audioUrl.includes("res.cloudinary.com")
+  ) {
+    item.audioUrl = await getB2SignedDownloadUrl(row.audio_public_id);
+  }
+  return item;
+}
+
 export function mapStatusRow(row: StatusRow): StatusItem {
   const imageUrl =
     row.type === "image"
@@ -667,7 +689,7 @@ export async function listPublicStatuses(options: {
   );
 
   return {
-    items: rowsRes.rows.map(mapStatusRow),
+    items: await Promise.all(rowsRes.rows.map(mapAndSignStatusRow)),
     pagination: {
       page,
       limit,
@@ -736,7 +758,7 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
     [userId]
   );
 
-  return rowsRes.rows.map(mapStatusRow);
+  return Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
 }
 
 export async function getStatusById(
@@ -810,7 +832,7 @@ export async function getStatusById(
     throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
   }
 
-  return mapStatusRow(res.rows[0]);
+  return mapAndSignStatusRow(res.rows[0]);
 }
 
 export async function getStatusImageData(statusId: string): Promise<{
@@ -1600,7 +1622,7 @@ export async function listActiveDaySummary(
       byAuthor.set(row.user_id, group);
     }
     const viewedByMe = Boolean(row.viewed_by_me);
-    group.days.push({ ...mapStatusRow(row), viewedByMe });
+    group.days.push({ ...(await mapAndSignStatusRow(row)), viewedByMe });
     group.dayCount = group.days.length;
     if (!viewedByMe) group.hasUnviewed = true;
   }

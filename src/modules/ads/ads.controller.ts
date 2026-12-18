@@ -2,7 +2,7 @@ import { Request, Response } from "express";
 import { isAdminUser } from "../../middleware/admin.middleware";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
-import { mapStatusRow } from "../statuses/statuses.service";
+import { mapAndSignStatusRow } from "../statuses/statuses.service";
 import {
   cancelAdCampaign,
   createAdCampaign,
@@ -107,11 +107,13 @@ export const getSponsoredFeedHandler = asyncHandler(
           ? type
           : undefined,
     });
-    const items = candidates.map((candidate) => ({
-      ...mapStatusRow(candidate.row),
-      feedSource: "sponsored" as const,
-      sponsoredCampaignId: candidate.campaignId,
-    }));
+    const items = await Promise.all(
+      candidates.map(async (candidate) => ({
+        ...(await mapAndSignStatusRow(candidate.row)),
+        feedSource: "sponsored" as const,
+        sponsoredCampaignId: candidate.campaignId,
+      }))
+    );
     res.status(200).json({ success: true, data: { items } });
   }
 );

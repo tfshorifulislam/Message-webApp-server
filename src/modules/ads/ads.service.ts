@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 import { pool, query, withTransaction } from "../../config/database";
 import { AppError } from "../../utils/app-error";
 import {
-  mapStatusRow,
+  mapAndSignStatusRow,
   type StatusRow,
 } from "../statuses/statuses.service";
 import type { StatusType } from "../statuses/statuses.types";
@@ -618,10 +618,12 @@ export async function listMyEligiblePosts(
   ]);
   const total = Number(countRes.rows[0]?.count ?? 0);
   return {
-    items: res.rows.map((row) => ({
-      ...mapStatusRow(row),
-      hasLiveCampaign: Boolean(row.has_live_campaign),
-    })),
+    items: await Promise.all(
+      res.rows.map(async (row) => ({
+        ...(await mapAndSignStatusRow(row)),
+        hasLiveCampaign: Boolean(row.has_live_campaign),
+      }))
+    ),
     pagination: {
       page,
       limit,

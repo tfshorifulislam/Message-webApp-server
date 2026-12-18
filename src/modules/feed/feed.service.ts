@@ -7,7 +7,7 @@ import {
   SPONSORED_PER_PAGE,
 } from "../ads/ads.service";
 import {
-  mapStatusRow,
+  mapAndSignStatusRow,
   StatusRow,
 } from "../statuses/statuses.service";
 import type { StatusType } from "../statuses/statuses.types";
@@ -632,7 +632,7 @@ async function insertSponsoredItems(args: {
       relevance,
       createdAtMs: new Date(row.created_at).getTime(),
       item: {
-        ...mapStatusRow(row),
+        ...(await mapAndSignStatusRow(row)),
         feedSource: "sponsored",
         sponsoredCampaignId: candidate.campaignId,
       },
@@ -735,7 +735,7 @@ export async function getPersonalizedFeed(
       authorId: row.user_id,
       type: row.type,
       item: {
-        ...mapStatusRow(row),
+        ...(await mapAndSignStatusRow(row)),
         feedSource: classification.feedSource,
         ...(classification.recommendationReason
           ? { recommendationReason: classification.recommendationReason }
