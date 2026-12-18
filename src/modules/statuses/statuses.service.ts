@@ -498,7 +498,7 @@ export async function createImageStatus(
       const b2Upload = await uploadImageToB2({
         body: input.fileBuffer,
         contentType: normalizedMime,
-        folder: `callink/statuses/${userId}`,
+        folder: `qmeet/statuses/${userId}`,
         fileName: safeFileName,
       });
       cloudUpload = {
@@ -1117,12 +1117,14 @@ export async function authorizeVideoStatusUpload(
   });
 
   if (isB2Configured()) {
-    const objectKey = `${auth.folder}/${auth.publicId}`;
+    const b2Folder = `qmeet/statuses/${userId}`;
+    const objectKey = `${b2Folder}/${auth.publicId}`;
     const b2UploadUrl = await getB2SignedUploadUrl(objectKey, normalizedMime, {
       expiresInSeconds: 900,
     });
     return {
       ...auth,
+      folder: b2Folder,
       uploadUrl: b2UploadUrl,
     };
   }
@@ -1149,8 +1151,10 @@ export async function createVideoStatus(
 ): Promise<StatusItem> {
   const token = verifySignedVideoStatusToken(input.uploadToken, userId);
   const expectedFullPublicId = `${token.folder}/${token.publicId}`;
+  const expectedB2PublicId = `qmeet/statuses/${userId}/${token.publicId}`;
   if (
     input.publicId !== expectedFullPublicId &&
+    input.publicId !== expectedB2PublicId &&
     input.publicId !== token.publicId
   ) {
     throw new AppError(
@@ -1286,12 +1290,14 @@ export async function authorizeAudioStatusUpload(
   });
 
   if (isB2Configured()) {
-    const objectKey = `${auth.folder}/${auth.publicId}`;
+    const b2Folder = `qmeet/statuses/${userId}`;
+    const objectKey = `${b2Folder}/${auth.publicId}`;
     const b2UploadUrl = await getB2SignedUploadUrl(objectKey, normalizedMime, {
       expiresInSeconds: 900,
     });
     return {
       ...auth,
+      folder: b2Folder,
       uploadUrl: b2UploadUrl,
     };
   }
@@ -1315,8 +1321,10 @@ export async function createAudioStatus(
 ): Promise<StatusItem> {
   const token = verifySignedAudioStatusToken(input.uploadToken, userId);
   const expectedFullPublicId = `${token.folder}/${token.publicId}`;
+  const expectedB2PublicId = `qmeet/statuses/${userId}/${token.publicId}`;
   if (
     input.publicId !== expectedFullPublicId &&
+    input.publicId !== expectedB2PublicId &&
     input.publicId !== token.publicId
   ) {
     throw new AppError(
