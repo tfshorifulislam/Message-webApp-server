@@ -249,6 +249,13 @@ export async function mapAndSignStatusRow(row: StatusRow): Promise<StatusItem> {
     return item;
   }
   if (
+    row.image_url &&
+    row.image_public_id &&
+    !row.image_url.includes("res.cloudinary.com")
+  ) {
+    item.imageUrl = await getB2SignedDownloadUrl(row.image_public_id);
+  }
+  if (
     item.videoUrl &&
     row.video_public_id &&
     !item.videoUrl.includes("res.cloudinary.com")
