@@ -16,6 +16,14 @@ import {
 import { MusicLanguage } from "../music/music.types";
 import { createStatusLikeNotification } from "../notifications/notifications.service";
 import {
+  deleteFile as deleteB2File,
+  getB2Config,
+  getSignedDownloadUrl as getB2SignedDownloadUrl,
+  getSignedUploadUrl as getB2SignedUploadUrl,
+  isB2Configured,
+  uploadImage as uploadImageToB2,
+} from "../../services/b2";
+import {
   createSignedAudioStatusUploadAuth,
   createSignedVideoStatusUploadAuth,
   deleteCloudinaryAsset,
@@ -483,15 +491,34 @@ export async function createImageStatus(
     "status";
   const caption = input.caption?.trim() || null;
 
-  const cloudUpload = isCloudinaryConfigured()
-    ? await uploadPublicImageToCloudinary({
-        buffer: input.fileBuffer,
-        fileName: safeFileName,
-        mimeType: normalizedMime,
+  let cloudUpload: { publicId: string; secureUrl: string; bytes: number } | null =
+    null;
+  if (isB2Configured()) {
+    try {
+      const b2Upload = await uploadImageToB2({
+        body: input.fileBuffer,
+        contentType: normalizedMime,
         folder: `callink/statuses/${userId}`,
-        publicId: crypto.randomUUID(),
-      })
-    : null;
+        fileName: safeFileName,
+      });
+      cloudUpload = {
+        publicId: b2Upload.key,
+        secureUrl: b2Upload.url,
+        bytes: b2Upload.sizeBytes,
+      };
+    } catch {
+      // Fall back to Cloudinary if B2 upload fails
+    }
+  }
+  if (!cloudUpload && isCloudinaryConfigured()) {
+    cloudUpload = await uploadPublicImageToCloudinary({
+      buffer: input.fileBuffer,
+      fileName: safeFileName,
+      mimeType: normalizedMime,
+      folder: `callink/statuses/${userId}`,
+      publicId: crypto.randomUUID(),
+    });
+  }
 
   const music = await resolveValidatedMusicSelection(
     input.musicTrackId,
@@ -798,11 +825,12 @@ export async function getStatusImageData(statusId: string): Promise<{
 }> {
   const res = await query<{
     type: StatusType;
+    image_public_id: string | null;
     image_url: string | null;
     image_mime_type: string | null;
     image_data: Buffer | null;
   }>(
-    `SELECT s.type, s.image_url, s.image_mime_type, s.image_data
+    `SELECT s.type, s.image_public_id, s.image_url, s.image_mime_type, s.image_data
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      WHERE s.id = $1
@@ -818,10 +846,17 @@ export async function getStatusImageData(statusId: string): Promise<{
   }
 
   if (row.image_url) {
+    const isB2Object =
+      Boolean(row.image_public_id) &&
+      isB2Configured() &&
+      !row.image_url.includes("res.cloudinary.com");
+    const redirectUrl = isB2Object
+      ? await getB2SignedDownloadUrl(row.image_public_id!)
+      : row.image_url;
     return {
       mimeType: row.image_mime_type || "image/jpeg",
       data: Buffer.alloc(0),
-      redirectUrl: row.image_url,
+      redirectUrl,
     };
   }
 
@@ -876,13 +911,31 @@ export async function deleteOwnStatus(
   );
 
   if (row.image_public_id) {
-    void deleteCloudinaryAsset(row.image_public_id, "image", "upload");
+    if (isB2Configured()) {
+      void deleteB2File(row.image_public_id).catch(() =>
+        deleteCloudinaryAsset(row.image_public_id!, "image", "upload")
+      );
+    } else {
+      void deleteCloudinaryAsset(row.image_public_id, "image", "upload");
+    }
   }
   if (row.video_public_id) {
-    void deleteCloudinaryAsset(row.video_public_id, "video", "upload");
+    if (isB2Configured()) {
+      void deleteB2File(row.video_public_id).catch(() =>
+        deleteCloudinaryAsset(row.video_public_id!, "video", "upload")
+      );
+    } else {
+      void deleteCloudinaryAsset(row.video_public_id, "video", "upload");
+    }
   }
   if (row.audio_public_id) {
-    void deleteCloudinaryAsset(row.audio_public_id, "video", "upload");
+    if (isB2Configured()) {
+      void deleteB2File(row.audio_public_id).catch(() =>
+        deleteCloudinaryAsset(row.audio_public_id!, "video", "upload")
+      );
+    } else {
+      void deleteCloudinaryAsset(row.audio_public_id, "video", "upload");
+    }
   }
 
   return { id: statusId, deleted: true };
@@ -1063,6 +1116,17 @@ export async function authorizeVideoStatusUpload(
     maxBytes: input.byteSize,
   });
 
+  if (isB2Configured()) {
+    const objectKey = `${auth.folder}/${auth.publicId}`;
+    const b2UploadUrl = await getB2SignedUploadUrl(objectKey, normalizedMime, {
+      expiresInSeconds: 900,
+    });
+    return {
+      ...auth,
+      uploadUrl: b2UploadUrl,
+    };
+  }
+
   return auth;
 }
 
@@ -1099,9 +1163,11 @@ export async function createVideoStatus(
   const expectedCloudPrefix = config.cloudinary.cloudName
     ? `https://res.cloudinary.com/${config.cloudinary.cloudName}/video/upload/`
     : "https://res.cloudinary.com/";
-  if (!input.secureUrl.startsWith(expectedCloudPrefix)) {
+  const isB2Url =
+    isB2Configured() && input.secureUrl.startsWith(getB2Config().endpoint);
+  if (!isB2Url && !input.secureUrl.startsWith(expectedCloudPrefix)) {
     throw new AppError(
-      "Video URL does not match configured Cloudinary account",
+      "Video URL does not match configured storage account",
       400,
       "INVALID_VIDEO_URL"
     );
@@ -1250,9 +1316,11 @@ export async function createAudioStatus(
   const expectedCloudPrefix = config.cloudinary.cloudName
     ? `https://res.cloudinary.com/${config.cloudinary.cloudName}/video/upload/`
     : "https://res.cloudinary.com/";
-  if (!input.secureUrl.startsWith(expectedCloudPrefix)) {
+  const isB2Url =
+    isB2Configured() && input.secureUrl.startsWith(getB2Config().endpoint);
+  if (!isB2Url && !input.secureUrl.startsWith(expectedCloudPrefix)) {
     throw new AppError(
-      "Audio URL does not match configured Cloudinary account",
+      "Audio URL does not match configured storage account",
       400,
       "INVALID_AUDIO_URL"
     );
