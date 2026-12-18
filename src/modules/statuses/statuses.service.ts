@@ -247,7 +247,7 @@ export async function mapAndSignStatusRow(row: StatusRow): Promise<StatusItem> {
     return item;
   }
   // Use 7-day expiration for status media (max allowed by B2)
-  const statusMediaExpirySeconds = 31536000;
+  const statusMediaExpirySeconds = 604800;
   if (
     row.image_url &&
     row.image_public_id &&
