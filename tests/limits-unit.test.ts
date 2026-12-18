@@ -112,7 +112,10 @@ async function executeSql(sql: string, params: unknown[] = []) {
     };
   }
 
-  if (normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, deleted_at FROM user_statuses")) {
+  if (
+    normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, deleted_at FROM user_statuses") ||
+    normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, audio_public_id, deleted_at FROM user_statuses")
+  ) {
     const statusId = params[0] as string;
     const post = state.posts.find((p) => p.id === statusId);
     return {
@@ -123,6 +126,7 @@ async function executeSql(sql: string, params: unknown[] = []) {
               user_id: post.user_id,
               image_public_id: null,
               video_public_id: null,
+              audio_public_id: null,
               deleted_at: post.deleted_at ?? null,
             },
           ]
@@ -306,6 +310,17 @@ vi.mock("../src/config", () => ({
     cloudinary: { cloudName: "" },
     jwt: { accessSecret: "test-secret" },
   },
+}));
+
+vi.mock("../src/services/b2", () => ({
+  isB2Configured: () => true,
+  uploadImage: vi.fn(() => ({
+    key: "qmeet/statuses/user-1/img.png",
+    url: "https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/user-1/img.png",
+    sizeBytes: 100,
+    contentType: "image/png",
+    bucket: "qmeet-media",
+  })),
 }));
 
 import {

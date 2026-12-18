@@ -85,6 +85,17 @@ export interface PaginatedStatuses {
   };
 }
 
+export interface B2StatusUploadAuth {
+  uploadUrl: string;
+  folder: string;
+  publicId: string;
+  uploadToken: string;
+  publicUrl: string;
+}
+
+export type B2VideoStatusUploadAuth = B2StatusUploadAuth;
+export type B2AudioStatusUploadAuth = B2StatusUploadAuth;
+
 export interface StatusLiker {
   user: {
     id: string;

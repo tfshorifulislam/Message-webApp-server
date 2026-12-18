@@ -1,15 +1,8 @@
 import { z } from "zod";
-import { getB2Config, isB2Configured } from "../../services/b2";
 
 function isValidStatusMediaUrl(url: string): boolean {
-  if (url.startsWith("https://res.cloudinary.com/")) {
-    return true;
-  }
-  if (isB2Configured()) {
-    const cfg = getB2Config();
-    const b2Prefix = `${cfg.endpoint}/${encodeURIComponent(cfg.bucketName)}/`;
-    return url.startsWith(b2Prefix);
-  }
+  if (!url) return false;
+  if (url.includes("backblazeb2.com")) return true;
   return false;
 }
 

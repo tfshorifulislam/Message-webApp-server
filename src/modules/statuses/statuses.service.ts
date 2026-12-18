@@ -1,4 +1,3 @@
-import crypto from "crypto";
 import type { PoolClient } from "pg";
 import { config } from "../../config";
 import { query, withTransaction } from "../../config/database";
@@ -17,20 +16,18 @@ import { MusicLanguage } from "../music/music.types";
 import { createStatusLikeNotification } from "../notifications/notifications.service";
 import {
   deleteFile as deleteB2File,
-  getB2Config,
+  getPublicFileUrl,
   getSignedDownloadUrl as getB2SignedDownloadUrl,
   getSignedUploadUrl as getB2SignedUploadUrl,
   isB2Configured,
+  uploadAudio as uploadAudioToB2,
   uploadImage as uploadImageToB2,
+  uploadVideo as uploadVideoToB2,
 } from "../../services/b2";
 import {
   createSignedAudioStatusUploadAuth,
   createSignedVideoStatusUploadAuth,
   deleteCloudinaryAsset,
-  isCloudinaryConfigured,
-  SignedAudioStatusUploadAuth,
-  SignedVideoStatusUploadAuth,
-  uploadPublicImageToCloudinary,
   verifySignedAudioStatusToken,
   verifySignedVideoStatusToken,
 } from "../messages/cloudinary.service";
@@ -43,8 +40,9 @@ import {
   StatusItem,
   StatusType,
   StatusVisibility,
+  B2VideoStatusUploadAuth,
+  B2AudioStatusUploadAuth,
 } from "./statuses.types";
-
 export const MAX_STATUS_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_STATUS_VIDEO_BYTES = 100 * 1024 * 1024;
 export const MAX_STATUS_VIDEO_DURATION_SECONDS = 60;
@@ -248,26 +246,34 @@ export async function mapAndSignStatusRow(row: StatusRow): Promise<StatusItem> {
   if (!isB2Configured()) {
     return item;
   }
+  // Use 7-day expiration for status media (max allowed by B2)
+  const statusMediaExpirySeconds = 604800;
   if (
     row.image_url &&
     row.image_public_id &&
     !row.image_url.includes("res.cloudinary.com")
   ) {
-    item.imageUrl = await getB2SignedDownloadUrl(row.image_public_id);
+    item.imageUrl = await getB2SignedDownloadUrl(row.image_public_id, {
+      expiresInSeconds: statusMediaExpirySeconds,
+    });
   }
   if (
     item.videoUrl &&
     row.video_public_id &&
     !item.videoUrl.includes("res.cloudinary.com")
   ) {
-    item.videoUrl = await getB2SignedDownloadUrl(row.video_public_id);
+    item.videoUrl = await getB2SignedDownloadUrl(row.video_public_id, {
+      expiresInSeconds: statusMediaExpirySeconds,
+    });
   }
   if (
     item.audioUrl &&
     row.audio_public_id &&
     !item.audioUrl.includes("res.cloudinary.com")
   ) {
-    item.audioUrl = await getB2SignedDownloadUrl(row.audio_public_id);
+    item.audioUrl = await getB2SignedDownloadUrl(row.audio_public_id, {
+      expiresInSeconds: statusMediaExpirySeconds,
+    });
   }
   return item;
 }
@@ -520,29 +526,20 @@ export async function createImageStatus(
     "status";
   const caption = input.caption?.trim() || null;
 
-  let cloudUpload: { publicId: string; secureUrl: string; bytes: number } | null =
-    null;
-  if (isB2Configured()) {
-    const b2Upload = await uploadImageToB2({
-      body: input.fileBuffer,
-      contentType: normalizedMime,
-      folder: `qmeet/statuses/${userId}`,
-      fileName: safeFileName,
-    });
-    cloudUpload = {
-      publicId: b2Upload.key,
-      secureUrl: b2Upload.url,
-      bytes: b2Upload.sizeBytes,
-    };
-  } else if (isCloudinaryConfigured()) {
-    cloudUpload = await uploadPublicImageToCloudinary({
-      buffer: input.fileBuffer,
-      fileName: safeFileName,
-      mimeType: normalizedMime,
-      folder: `callink/statuses/${userId}`,
-      publicId: crypto.randomUUID(),
-    });
+  if (!isB2Configured()) {
+    throw new AppError(
+      "Backblaze B2 storage is required for status image uploads. Please configure B2 environment variables.",
+      503,
+      "B2_STORAGE_REQUIRED"
+    );
   }
+
+  const b2Upload = await uploadImageToB2({
+    body: input.fileBuffer,
+    contentType: normalizedMime,
+    folder: `qmeet/statuses/${userId}`,
+    fileName: safeFileName,
+  });
 
   const music = await resolveValidatedMusicSelection(
     input.musicTrackId,
@@ -561,26 +558,24 @@ export async function createImageStatus(
          image_url,
          image_mime_type,
          image_byte_size,
-         image_data,
          visibility,
          music_track_id,
          music_start_seconds,
          music_end_seconds
        )
-       VALUES ($1, 'image', $2, $3, $4, $5, $6, $7, 'public', $8, $9, $10)
+       VALUES ($1, 'image', $2, $3, $4, $5, $6, 'public', $7, $8, $9)
        RETURNING id`,
       [
-      userId,
-      caption,
-      cloudUpload?.publicId ?? null,
-      cloudUpload?.secureUrl ?? null,
-      normalizedMime,
-      cloudUpload ? cloudUpload.bytes : input.fileBuffer.length,
-      cloudUpload ? null : input.fileBuffer,
-      music?.trackId ?? null,
-      music?.startSeconds ?? null,
-      music?.endSeconds ?? null,
-    ]
+        userId,
+        caption,
+        b2Upload.key,
+        b2Upload.url,
+        normalizedMime,
+        b2Upload.sizeBytes,
+        music?.trackId ?? null,
+        music?.startSeconds ?? null,
+        music?.endSeconds ?? null,
+      ]
     );
   });
 
@@ -852,9 +847,8 @@ export async function getStatusImageData(statusId: string): Promise<{
     image_public_id: string | null;
     image_url: string | null;
     image_mime_type: string | null;
-    image_data: Buffer | null;
   }>(
-    `SELECT s.type, s.image_public_id, s.image_url, s.image_mime_type, s.image_data
+    `SELECT s.type, s.image_public_id, s.image_url, s.image_mime_type
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      WHERE s.id = $1
@@ -869,30 +863,21 @@ export async function getStatusImageData(statusId: string): Promise<{
     throw new AppError("Status image not found", 404, "STATUS_IMAGE_NOT_FOUND");
   }
 
-  if (row.image_url) {
-    const isB2Object =
-      Boolean(row.image_public_id) &&
-      isB2Configured() &&
-      !row.image_url.includes("res.cloudinary.com");
-    const redirectUrl = isB2Object
-      ? await getB2SignedDownloadUrl(row.image_public_id!)
-      : row.image_url;
-    return {
-      mimeType: row.image_mime_type || "image/jpeg",
-      data: Buffer.alloc(0),
-      redirectUrl,
-    };
-  }
-
-  if (!row.image_data) {
+  if (!row.image_url) {
     throw new AppError("Status image not found", 404, "STATUS_IMAGE_NOT_FOUND");
   }
 
+  const isB2Object =
+    Boolean(row.image_public_id) &&
+    isB2Configured() &&
+    !row.image_url.includes("res.cloudinary.com");
+  const redirectUrl = isB2Object
+    ? await getB2SignedDownloadUrl(row.image_public_id!)
+    : row.image_url;
   return {
     mimeType: row.image_mime_type || "image/jpeg",
-    data: Buffer.isBuffer(row.image_data)
-      ? row.image_data
-      : Buffer.from(row.image_data),
+    data: Buffer.alloc(0),
+    redirectUrl,
   };
 }
 
@@ -935,28 +920,22 @@ export async function deleteOwnStatus(
   );
 
   if (row.image_public_id) {
-    if (isB2Configured()) {
-      void deleteB2File(row.image_public_id).catch(() =>
-        deleteCloudinaryAsset(row.image_public_id!, "image", "upload")
-      );
+    if (row.image_public_id.startsWith("qmeet/statuses/")) {
+      void deleteB2File(row.image_public_id).catch(() => {});
     } else {
       void deleteCloudinaryAsset(row.image_public_id, "image", "upload");
     }
   }
   if (row.video_public_id) {
-    if (isB2Configured()) {
-      void deleteB2File(row.video_public_id).catch(() =>
-        deleteCloudinaryAsset(row.video_public_id!, "video", "upload")
-      );
+    if (row.video_public_id.startsWith("qmeet/statuses/")) {
+      void deleteB2File(row.video_public_id).catch(() => {});
     } else {
       void deleteCloudinaryAsset(row.video_public_id, "video", "upload");
     }
   }
   if (row.audio_public_id) {
-    if (isB2Configured()) {
-      void deleteB2File(row.audio_public_id).catch(() =>
-        deleteCloudinaryAsset(row.audio_public_id!, "video", "upload")
-      );
+    if (row.audio_public_id.startsWith("qmeet/statuses/")) {
+      void deleteB2File(row.audio_public_id).catch(() => {});
     } else {
       void deleteCloudinaryAsset(row.audio_public_id, "video", "upload");
     }
@@ -1114,7 +1093,7 @@ export async function authorizeVideoStatusUpload(
     byteSize: number;
     durationSeconds: number;
   }
-): Promise<SignedVideoStatusUploadAuth> {
+): Promise<B2VideoStatusUploadAuth> {
   const normalizedMime = normalizeStatusVideoMimeType(input.mimeType);
   if (input.byteSize <= 0 || input.byteSize > MAX_STATUS_VIDEO_BYTES) {
     throw new AppError(
@@ -1140,20 +1119,27 @@ export async function authorizeVideoStatusUpload(
     maxBytes: input.byteSize,
   });
 
-  if (isB2Configured()) {
-    const b2Folder = `qmeet/statuses/${userId}`;
-    const objectKey = `${b2Folder}/${auth.publicId}`;
-    const b2UploadUrl = await getB2SignedUploadUrl(objectKey, normalizedMime, {
-      expiresInSeconds: 900,
-    });
-    return {
-      ...auth,
-      folder: b2Folder,
-      uploadUrl: b2UploadUrl,
-    };
+  if (!isB2Configured()) {
+    throw new AppError(
+      "Backblaze B2 storage is required for status video uploads. Please configure B2 environment variables.",
+      503,
+      "B2_STORAGE_REQUIRED"
+    );
   }
 
-  return auth;
+  const b2Folder = `qmeet/statuses/${userId}`;
+  const objectKey = `${b2Folder}/${auth.publicId}`;
+  const b2UploadUrl = await getB2SignedUploadUrl(objectKey, normalizedMime, {
+    expiresInSeconds: 900,
+  });
+  const publicUrl = getPublicFileUrl(objectKey);
+  return {
+    uploadUrl: b2UploadUrl,
+    folder: b2Folder,
+    publicId: auth.publicId,
+    uploadToken: auth.uploadToken,
+    publicUrl,
+  };
 }
 
 export async function createVideoStatus(
@@ -1174,30 +1160,12 @@ export async function createVideoStatus(
   }
 ): Promise<StatusItem> {
   const token = verifySignedVideoStatusToken(input.uploadToken, userId);
-  const expectedFullPublicId = `${token.folder}/${token.publicId}`;
   const expectedB2PublicId = `qmeet/statuses/${userId}/${token.publicId}`;
-  if (
-    input.publicId !== expectedFullPublicId &&
-    input.publicId !== expectedB2PublicId &&
-    input.publicId !== token.publicId
-  ) {
+  if (input.publicId !== expectedB2PublicId) {
     throw new AppError(
       "Uploaded video public ID does not match authorization",
       400,
       "INVALID_VIDEO_UPLOAD_TOKEN"
-    );
-  }
-
-  const expectedCloudPrefix = config.cloudinary.cloudName
-    ? `https://res.cloudinary.com/${config.cloudinary.cloudName}/video/upload/`
-    : "https://res.cloudinary.com/";
-  const isB2Url =
-    isB2Configured() && input.secureUrl.startsWith(getB2Config().endpoint);
-  if (!isB2Url && !input.secureUrl.startsWith(expectedCloudPrefix)) {
-    throw new AppError(
-      "Video URL does not match configured storage account",
-      400,
-      "INVALID_VIDEO_URL"
     );
   }
 
@@ -1213,7 +1181,6 @@ export async function createVideoStatus(
     input.durationSeconds <= 0 ||
     input.durationSeconds > MAX_STATUS_VIDEO_DURATION_SECONDS
   ) {
-    void deleteCloudinaryAsset(expectedFullPublicId, "video", "upload");
     throw new AppError(
       "Video duration cannot exceed 60 seconds",
       400,
@@ -1252,7 +1219,7 @@ export async function createVideoStatus(
       [
         userId,
         caption,
-        expectedFullPublicId,
+        expectedB2PublicId,
         input.secureUrl,
         normalizedMime,
         input.bytes,
@@ -1284,7 +1251,7 @@ export async function authorizeAudioStatusUpload(
     byteSize: number;
     durationSeconds: number;
   }
-): Promise<SignedAudioStatusUploadAuth> {
+): Promise<B2AudioStatusUploadAuth> {
   const normalizedMime = normalizeStatusAudioMetadata(
     input.mimeType,
     input.fileName
@@ -1313,20 +1280,27 @@ export async function authorizeAudioStatusUpload(
     maxBytes: input.byteSize,
   });
 
-  if (isB2Configured()) {
-    const b2Folder = `qmeet/statuses/${userId}`;
-    const objectKey = `${b2Folder}/${auth.publicId}`;
-    const b2UploadUrl = await getB2SignedUploadUrl(objectKey, normalizedMime, {
-      expiresInSeconds: 900,
-    });
-    return {
-      ...auth,
-      folder: b2Folder,
-      uploadUrl: b2UploadUrl,
-    };
+  if (!isB2Configured()) {
+    throw new AppError(
+      "Backblaze B2 storage is required for status audio uploads. Please configure B2 environment variables.",
+      503,
+      "B2_STORAGE_REQUIRED"
+    );
   }
 
-  return auth;
+  const b2Folder = `qmeet/statuses/${userId}`;
+  const objectKey = `${b2Folder}/${auth.publicId}`;
+  const b2UploadUrl = await getB2SignedUploadUrl(objectKey, normalizedMime, {
+    expiresInSeconds: 900,
+  });
+  const publicUrl = getPublicFileUrl(objectKey);
+  return {
+    uploadUrl: b2UploadUrl,
+    folder: b2Folder,
+    publicId: auth.publicId,
+    uploadToken: auth.uploadToken,
+    publicUrl,
+  };
 }
 
 export async function createAudioStatus(
@@ -1344,30 +1318,12 @@ export async function createAudioStatus(
   }
 ): Promise<StatusItem> {
   const token = verifySignedAudioStatusToken(input.uploadToken, userId);
-  const expectedFullPublicId = `${token.folder}/${token.publicId}`;
   const expectedB2PublicId = `qmeet/statuses/${userId}/${token.publicId}`;
-  if (
-    input.publicId !== expectedFullPublicId &&
-    input.publicId !== expectedB2PublicId &&
-    input.publicId !== token.publicId
-  ) {
+  if (input.publicId !== expectedB2PublicId) {
     throw new AppError(
       "Uploaded audio public ID does not match authorization",
       400,
       "INVALID_AUDIO_UPLOAD_TOKEN"
-    );
-  }
-
-  const expectedCloudPrefix = config.cloudinary.cloudName
-    ? `https://res.cloudinary.com/${config.cloudinary.cloudName}/video/upload/`
-    : "https://res.cloudinary.com/";
-  const isB2Url =
-    isB2Configured() && input.secureUrl.startsWith(getB2Config().endpoint);
-  if (!isB2Url && !input.secureUrl.startsWith(expectedCloudPrefix)) {
-    throw new AppError(
-      "Audio URL does not match configured storage account",
-      400,
-      "INVALID_AUDIO_URL"
     );
   }
 
@@ -1376,7 +1332,6 @@ export async function createAudioStatus(
     input.fileName
   );
   if (input.bytes <= 0 || input.bytes > MAX_STATUS_AUDIO_BYTES) {
-    void deleteCloudinaryAsset(expectedFullPublicId, "video", "upload");
     throw new AppError(
       "Audio file exceeds maximum size of 25 MB",
       413,
@@ -1387,7 +1342,6 @@ export async function createAudioStatus(
     input.durationSeconds <= 0 ||
     input.durationSeconds > MAX_STATUS_AUDIO_DURATION_SECONDS
   ) {
-    void deleteCloudinaryAsset(expectedFullPublicId, "video", "upload");
     throw new AppError(
       "Audio duration cannot exceed 300 seconds",
       400,
@@ -1419,12 +1373,12 @@ export async function createAudioStatus(
          audio_waveform,
          visibility
        )
-       VALUES ($1, 'audio', $2, $3, $4, $5, $6, $7, $8::jsonb, 'public')
+        VALUES ($1, 'audio', $2, $3, $4, $5, $6, $7, $8::jsonb, 'public')
        RETURNING id`,
       [
         userId,
         caption,
-        expectedFullPublicId,
+        expectedB2PublicId,
         input.secureUrl,
         normalizedMime,
         input.bytes,

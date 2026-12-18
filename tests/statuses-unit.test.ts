@@ -146,7 +146,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: [{ id }] };
     }
 
-    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, image_public_id, image_url, image_mime_type, image_byte_size, image_data, visibility, music_track_id, music_start_seconds, music_end_seconds )")) {
+    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, image_public_id, image_url, image_mime_type, image_byte_size, visibility, music_track_id, music_start_seconds, music_end_seconds )")) {
       seq += 1;
       const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
       const now = new Date();
@@ -160,14 +160,14 @@ vi.mock("../src/config/database", () => ({
         image_url: params[3] ? String(params[3]) : null,
         image_mime_type: String(params[4]),
         image_byte_size: Number(params[5]),
-        image_data: Buffer.isBuffer(params[6]) ? params[6] : null,
+        image_data: null,
         visibility: "public",
         expires_at: new Date(now.getTime() + 86_400_000),
         created_at: now,
         deleted_at: null,
-        music_track_id: params[7] ? String(params[7]) : null,
-        music_start_seconds: params[8] !== null && params[8] !== undefined ? Number(params[8]) : null,
-        music_end_seconds: params[9] !== null && params[9] !== undefined ? Number(params[9]) : null,
+        music_track_id: params[6] ? String(params[6]) : null,
+        music_start_seconds: params[7] !== null && params[7] !== undefined ? Number(params[7]) : null,
+        music_end_seconds: params[8] !== null && params[8] !== undefined ? Number(params[8]) : null,
       });
       return { rows: [{ id }] };
     }
@@ -294,7 +294,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: mine };
     }
 
-    if (normalized.startsWith("SELECT s.type, s.image_url, s.image_mime_type, s.image_data FROM user_statuses s")) {
+    if (normalized.startsWith("SELECT s.type, s.image_url, s.image_mime_type FROM user_statuses s")) {
       const s = statuses.get(String(params[0]));
       if (!s || s.deleted_at || s.expires_at.getTime() <= Date.now()) {
         return { rows: [] };
@@ -584,9 +584,8 @@ describe("Callink Status API (unit)", () => {
     const imgRes = await request(app)
       .get(`/api/statuses/${statusId}/image`)
       .set("Authorization", `Bearer ${bobToken}`);
-    expect(imgRes.status).toBe(200);
-    expect(imgRes.headers["content-type"]).toContain("image/png");
-    expect(Buffer.compare(imgRes.body, pngBytes)).toBe(0);
+    expect(imgRes.status).toBe(302);
+    expect(imgRes.headers.location).toBeDefined();
   });
 
   it("enforces the 500-character limit on text status posts", async () => {
@@ -824,8 +823,8 @@ describe("Callink Status API (unit)", () => {
         .set("Authorization", `Bearer ${aliceToken}`)
         .send({
           uploadToken,
-          publicId: `${folder}/${publicId}`,
-          secureUrl: `https://res.cloudinary.com/demo-cloud/video/upload/v1/${folder}/${publicId}.mp4`,
+          publicId: `qmeet/statuses/${ALICE_ID}/${publicId}`,
+          secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${ALICE_ID}/${publicId}.mp4`,
           bytes: 4_000_000,
           durationSeconds: 25,
           width: 1080,
@@ -904,8 +903,8 @@ describe("Callink Status API (unit)", () => {
       .set("Authorization", `Bearer ${bobToken}`)
       .send({
         uploadToken,
-        publicId: `${folder}/${publicId}`,
-        secureUrl: `https://res.cloudinary.com/demo-cloud/video/upload/v1/${folder}/${publicId}.m4a`,
+        publicId: `qmeet/statuses/${ALICE_ID}/${publicId}`,
+        secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${ALICE_ID}/${publicId}.m4a`,
         bytes: 524_288,
         durationSeconds: 24.5,
         mimeType: "audio/mp4",
@@ -919,8 +918,8 @@ describe("Callink Status API (unit)", () => {
       .set("Authorization", `Bearer ${aliceToken}`)
       .send({
         uploadToken,
-        publicId: `${folder}/${publicId}`,
-        secureUrl: `https://res.cloudinary.com/demo-cloud/video/upload/v1/${folder}/${publicId}.m4a`,
+        publicId: `qmeet/statuses/${ALICE_ID}/${publicId}`,
+        secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${ALICE_ID}/${publicId}.m4a`,
         bytes: 524_288,
         durationSeconds: 24.5,
         mimeType: "audio/mp4",

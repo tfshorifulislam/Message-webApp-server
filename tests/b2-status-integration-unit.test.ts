@@ -17,6 +17,8 @@ vi.mock("../src/services/b2", () => ({
     mockGetSignedDownloadUrl(...args),
   deleteFile: (...args: unknown[]) => mockDeleteB2File(...args),
   uploadImage: vi.fn(),
+  getB2Config: vi.fn(),
+  getPublicFileUrl: vi.fn(),
 }));
 
 vi.mock("../src/modules/messages/cloudinary.service", () => ({
@@ -51,9 +53,9 @@ describe("Status B2 Integration (unit)", () => {
       rows: [
         {
           type: "image",
-          image_public_id: "callink/statuses/user-1/img.png",
+          image_public_id: "qmeet/statuses/user-1/img.png",
           image_url:
-            "https://s3.us-west-004.backblazeb2.com/qmeet-media/callink/statuses/user-1/img.png",
+            "https://s3.us-west-004.backblazeb2.com/qmeet-media/qmeet/statuses/user-1/img.png",
           image_mime_type: "image/png",
           image_data: null,
         },
@@ -65,7 +67,7 @@ describe("Status B2 Integration (unit)", () => {
 
     const res = await getStatusImageData("status-1");
     expect(mockGetSignedDownloadUrl).toHaveBeenCalledWith(
-      "callink/statuses/user-1/img.png"
+      "qmeet/statuses/user-1/img.png"
     );
     expect(res.redirectUrl).toBe(
       "https://s3.us-west-004.backblazeb2.com/qmeet-media/signed-url"
@@ -100,7 +102,7 @@ describe("Status B2 Integration (unit)", () => {
           {
             id: "status-1",
             user_id: "user-1",
-            image_public_id: "callink/statuses/user-1/img.png",
+            image_public_id: "qmeet/statuses/user-1/img.png",
             video_public_id: null,
             audio_public_id: null,
           },
@@ -112,7 +114,7 @@ describe("Status B2 Integration (unit)", () => {
     const res = await deleteOwnStatus("status-1", "user-1");
     expect(res).toEqual({ id: "status-1", deleted: true });
     expect(mockDeleteB2File).toHaveBeenCalledWith(
-      "callink/statuses/user-1/img.png"
+      "qmeet/statuses/user-1/img.png"
     );
     expect(mockDeleteCloudinaryAsset).not.toHaveBeenCalled();
   });
@@ -124,7 +126,7 @@ describe("Status B2 Integration (unit)", () => {
           {
             id: "status-2",
             user_id: "user-1",
-            image_public_id: "legacy-cloudinary-id",
+            image_public_id: "qmeet/statuses/legacy-cloudinary-id",
             video_public_id: null,
             audio_public_id: null,
           },
@@ -137,12 +139,8 @@ describe("Status B2 Integration (unit)", () => {
     // Allow microtask queue to flush catch handler
     await new Promise((r) => setTimeout(r, 0));
 
-    expect(mockDeleteB2File).toHaveBeenCalledWith("legacy-cloudinary-id");
-    expect(mockDeleteCloudinaryAsset).toHaveBeenCalledWith(
-      "legacy-cloudinary-id",
-      "image",
-      "upload"
-    );
+    expect(mockDeleteB2File).toHaveBeenCalledWith("qmeet/statuses/legacy-cloudinary-id");
+    expect(mockDeleteCloudinaryAsset).not.toHaveBeenCalled();
   });
 
   it("deletes video_public_id and audio_public_id from B2 in deleteOwnStatus", async () => {
@@ -153,8 +151,8 @@ describe("Status B2 Integration (unit)", () => {
             id: "status-3",
             user_id: "user-1",
             image_public_id: null,
-            video_public_id: "callink/statuses/user-1/vid.mp4",
-            audio_public_id: "callink/statuses/user-1/aud.mp3",
+            video_public_id: "qmeet/statuses/user-1/vid.mp4",
+            audio_public_id: "qmeet/statuses/user-1/aud.mp3",
           },
         ],
       })
@@ -164,10 +162,10 @@ describe("Status B2 Integration (unit)", () => {
     const res = await deleteOwnStatus("status-3", "user-1");
     expect(res).toEqual({ id: "status-3", deleted: true });
     expect(mockDeleteB2File).toHaveBeenCalledWith(
-      "callink/statuses/user-1/vid.mp4"
+      "qmeet/statuses/user-1/vid.mp4"
     );
     expect(mockDeleteB2File).toHaveBeenCalledWith(
-      "callink/statuses/user-1/aud.mp3"
+      "qmeet/statuses/user-1/aud.mp3"
     );
   });
 });

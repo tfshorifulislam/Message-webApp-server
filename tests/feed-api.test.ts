@@ -801,50 +801,37 @@ describe("Feed refresh variation, session stability, and author diversity", () =
   });
 
   it("supports audio posts across creation, feed retrieval, type filter pagination, likes, comments, and caption editing", async () => {
-    const cloudName = config.cloudinary.cloudName || "demo-cloud";
-    const secureAudioPrefix = `https://res.cloudinary.com/${cloudName}/video/upload/`;
     let audioId: string | null = null;
 
-    if (config.cloudinary.cloudName && config.cloudinary.apiKey && config.cloudinary.apiSecret) {
-      const authRes = await request(app)
-        .post("/api/statuses/audio/authorize")
-        .set(auth(mutual3))
-        .send({
-          fileName: "podcast-clip.m4a",
-          mimeType: "audio/mp4",
-          byteSize: 409600,
-          durationSeconds: 32.5,
-        });
-      expect(authRes.status).toBe(200);
-      const { uploadToken, folder, publicId } = authRes.body.data;
+    const authRes = await request(app)
+      .post("/api/statuses/audio/authorize")
+      .set(auth(mutual3))
+      .send({
+        fileName: "podcast-clip.m4a",
+        mimeType: "audio/mp4",
+        byteSize: 409600,
+        durationSeconds: 32.5,
+      });
+    expect(authRes.status).toBe(200);
+    const { uploadToken, folder, publicId } = authRes.body.data;
 
-      const created = await request(app)
-        .post("/api/statuses/audio")
-        .set(auth(mutual3))
-        .send({
-          uploadToken,
-          publicId: `${folder}/${publicId}`,
-          secureUrl: `${secureAudioPrefix}v1/${folder}/${publicId}.m4a`,
-          bytes: 409600,
-          durationSeconds: 32.5,
-          mimeType: "audio/mp4",
-          fileName: "podcast-clip.m4a",
-          caption: "Audio post caption",
-          waveform: [0.2, 0.5, 0.9, 0.4, 0.7],
-        });
-      expect(created.status).toBe(201);
-      expect(created.body.data.type).toBe("audio");
-      audioId = created.body.data.id as string;
-    } else {
-      const rowRes = await pool.query<{ id: string }>(
-        `INSERT INTO user_statuses
-           (user_id, type, text_content, audio_url, audio_mime_type, audio_byte_size, audio_duration_seconds, audio_waveform, visibility)
-         VALUES ($1, 'audio', 'Audio post caption', 'https://res.cloudinary.com/demo/video/upload/clip.m4a', 'audio/mp4', 409600, 32.5, '[0.2,0.5,0.9,0.4,0.7]'::jsonb, 'public')
-         RETURNING id`,
-        [mutual3.id]
-      );
-      audioId = rowRes.rows[0].id;
-    }
+    const created = await request(app)
+      .post("/api/statuses/audio")
+      .set(auth(mutual3))
+      .send({
+        uploadToken,
+        publicId: `qmeet/statuses/${mutual3.id}/${publicId}`,
+        secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${mutual3.id}/${publicId}.m4a`,
+        bytes: 409600,
+        durationSeconds: 32.5,
+        mimeType: "audio/mp4",
+        fileName: "podcast-clip.m4a",
+        caption: "Audio post caption",
+        waveform: [0.2, 0.5, 0.9, 0.4, 0.7],
+      });
+    expect(created.status).toBe(201);
+    expect(created.body.data.type).toBe("audio");
+    audioId = created.body.data.id as string;
 
     createdStatusIds.push(audioId);
 
