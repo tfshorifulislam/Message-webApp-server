@@ -1279,11 +1279,24 @@ export async function authorizeAudioStatusUpload(
     );
   }
 
-  return createSignedAudioStatusUploadAuth({
+  const auth = createSignedAudioStatusUploadAuth({
     userId,
     mimeType: normalizedMime,
     maxBytes: input.byteSize,
   });
+
+  if (isB2Configured()) {
+    const objectKey = `${auth.folder}/${auth.publicId}`;
+    const b2UploadUrl = await getB2SignedUploadUrl(objectKey, normalizedMime, {
+      expiresInSeconds: 900,
+    });
+    return {
+      ...auth,
+      uploadUrl: b2UploadUrl,
+    };
+  }
+
+  return auth;
 }
 
 export async function createAudioStatus(
