@@ -1,4 +1,17 @@
 import { z } from "zod";
+import { getB2Config, isB2Configured } from "../../services/b2";
+
+function isValidStatusMediaUrl(url: string): boolean {
+  if (url.startsWith("https://res.cloudinary.com/")) {
+    return true;
+  }
+  if (isB2Configured()) {
+    const cfg = getB2Config();
+    const b2Prefix = `${cfg.endpoint}/${encodeURIComponent(cfg.bucketName)}/`;
+    return url.startsWith(b2Prefix);
+  }
+  return false;
+}
 
 export const statusIdParamSchema = z.object({
   statusId: z.string().uuid("Invalid status ID"),
@@ -110,8 +123,8 @@ export const createVideoStatusSchema = z.object({
     .string()
     .url("Invalid video URL")
     .refine(
-      (url) => url.startsWith("https://res.cloudinary.com/"),
-      "Video URL must be a valid Cloudinary HTTPS URL"
+      isValidStatusMediaUrl,
+      "Video URL must be a valid Cloudinary or Backblaze B2 HTTPS URL"
     ),
   bytes: z.coerce
     .number()
@@ -165,8 +178,8 @@ export const createAudioStatusSchema = z.object({
     .string()
     .url("Invalid audio URL")
     .refine(
-      (url) => url.startsWith("https://res.cloudinary.com/"),
-      "Audio URL must be a valid Cloudinary HTTPS URL"
+      isValidStatusMediaUrl,
+      "Audio URL must be a valid Cloudinary or Backblaze B2 HTTPS URL"
     ),
   bytes: z.coerce
     .number()
