@@ -494,23 +494,18 @@ export async function createImageStatus(
   let cloudUpload: { publicId: string; secureUrl: string; bytes: number } | null =
     null;
   if (isB2Configured()) {
-    try {
-      const b2Upload = await uploadImageToB2({
-        body: input.fileBuffer,
-        contentType: normalizedMime,
-        folder: `qmeet/statuses/${userId}`,
-        fileName: safeFileName,
-      });
-      cloudUpload = {
-        publicId: b2Upload.key,
-        secureUrl: b2Upload.url,
-        bytes: b2Upload.sizeBytes,
-      };
-    } catch {
-      // Fall back to Cloudinary if B2 upload fails
-    }
-  }
-  if (!cloudUpload && isCloudinaryConfigured()) {
+    const b2Upload = await uploadImageToB2({
+      body: input.fileBuffer,
+      contentType: normalizedMime,
+      folder: `qmeet/statuses/${userId}`,
+      fileName: safeFileName,
+    });
+    cloudUpload = {
+      publicId: b2Upload.key,
+      secureUrl: b2Upload.url,
+      bytes: b2Upload.sizeBytes,
+    };
+  } else if (isCloudinaryConfigured()) {
     cloudUpload = await uploadPublicImageToCloudinary({
       buffer: input.fileBuffer,
       fileName: safeFileName,
