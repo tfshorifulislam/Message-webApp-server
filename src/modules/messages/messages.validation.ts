@@ -65,7 +65,13 @@ export const finalizeDirectAttachmentSchema = z.object({
 
 export const listMessagesQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .default(10)
+    .transform((val) => Math.min(val, 10)),
   /** Opaque keyset cursor (from a previous response's nextCursor) for older messages. */
   before: z.string().trim().min(1).max(500).optional(),
 });

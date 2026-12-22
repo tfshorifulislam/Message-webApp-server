@@ -63,7 +63,13 @@ export const uploadImageStatusQuerySchema = z.object({
 
 export const listStatusesQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .default(10)
+    .transform((val) => Math.min(val, 10)),
   userId: z.string().uuid("Invalid user ID").optional(),
   // Optional media-type filter (Reels requests video-only posts).
   type: z.enum(["text", "image", "video", "audio"]).optional(),

@@ -61,7 +61,13 @@ export const updateGroupSchema = z
 export const listConversationsQuerySchema = z.object({
   search: z.string().trim().max(100).optional().default(""),
   page: z.coerce.number().int().min(1).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .default(10)
+    .transform((val) => Math.min(val, 10)),
 });
 
 export const conversationIdParamSchema = z.object({

@@ -74,8 +74,8 @@ export const listPublicStatusesHandler = asyncHandler(
   async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);
     const page = Number(req.query.page || 1);
-    const limit = Number(req.query.limit || 30);
-    const userId =
+  const limit = Number(req.query.limit || 10);
+  const userId =
       typeof req.query.userId === "string" && req.query.userId.length > 0
         ? req.query.userId
         : undefined;
