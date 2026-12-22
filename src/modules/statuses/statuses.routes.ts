@@ -84,7 +84,7 @@ router.post(
   "/image",
   express.raw({
     type: ["image/*"],
-    limit: "11mb",
+    limit: "4mb",
   }),
   validate({ query: uploadImageStatusQuerySchema }),
   createImageStatusHandler

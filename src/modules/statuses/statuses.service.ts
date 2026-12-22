@@ -43,10 +43,10 @@ import {
   B2VideoStatusUploadAuth,
   B2AudioStatusUploadAuth,
 } from "./statuses.types";
-export const MAX_STATUS_IMAGE_BYTES = 10 * 1024 * 1024;
-export const MAX_STATUS_VIDEO_BYTES = 100 * 1024 * 1024;
+export const MAX_STATUS_IMAGE_BYTES = 4 * 1024 * 1024;
+export const MAX_STATUS_VIDEO_BYTES = 25 * 1024 * 1024;
 export const MAX_STATUS_VIDEO_DURATION_SECONDS = 60;
-export const MAX_STATUS_AUDIO_BYTES = 25 * 1024 * 1024;
+export const MAX_STATUS_AUDIO_BYTES = 5 * 1024 * 1024;
 export const MAX_STATUS_AUDIO_DURATION_SECONDS = 300;
 const MAX_TEXT_STATUS_LENGTH = 500;
 const MAX_STATUS_CAPTION_LENGTH = 700;
@@ -514,7 +514,7 @@ export async function createImageStatus(
 
   if (input.fileBuffer.length > MAX_STATUS_IMAGE_BYTES) {
     throw new AppError(
-      "Status image exceeds maximum size of 10 MB",
+      "Status image exceeds maximum size of 4 MB",
       413,
       "STATUS_IMAGE_TOO_LARGE"
     );
@@ -1097,7 +1097,7 @@ export async function authorizeVideoStatusUpload(
   const normalizedMime = normalizeStatusVideoMimeType(input.mimeType);
   if (input.byteSize <= 0 || input.byteSize > MAX_STATUS_VIDEO_BYTES) {
     throw new AppError(
-      "Optimized video exceeds maximum size of 100 MB",
+      "Optimized video exceeds maximum size of 25 MB",
       413,
       "STATUS_VIDEO_TOO_LARGE"
     );
@@ -1172,7 +1172,7 @@ export async function createVideoStatus(
   const normalizedMime = normalizeStatusVideoMimeType(input.mimeType);
   if (input.bytes <= 0 || input.bytes > MAX_STATUS_VIDEO_BYTES) {
     throw new AppError(
-      "Optimized video exceeds maximum size of 100 MB",
+      "Optimized video exceeds maximum size of 25 MB",
       413,
       "STATUS_VIDEO_TOO_LARGE"
     );
@@ -1214,8 +1214,8 @@ export async function createVideoStatus(
          music_start_seconds,
          music_end_seconds
        )
-       VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', $10, $11, $12)
-       RETURNING id`,
+        VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', $10, $11, $12)
+        RETURNING id`,
       [
         userId,
         caption,
@@ -1258,7 +1258,7 @@ export async function authorizeAudioStatusUpload(
   );
   if (input.byteSize <= 0 || input.byteSize > MAX_STATUS_AUDIO_BYTES) {
     throw new AppError(
-      "Audio file exceeds maximum size of 25 MB",
+      "Audio file exceeds maximum size of 5 MB",
       413,
       "STATUS_AUDIO_TOO_LARGE"
     );
@@ -1333,7 +1333,7 @@ export async function createAudioStatus(
   );
   if (input.bytes <= 0 || input.bytes > MAX_STATUS_AUDIO_BYTES) {
     throw new AppError(
-      "Audio file exceeds maximum size of 25 MB",
+      "Audio file exceeds maximum size of 5 MB",
       413,
       "STATUS_AUDIO_TOO_LARGE"
     );
@@ -1374,7 +1374,7 @@ export async function createAudioStatus(
          visibility
        )
         VALUES ($1, 'audio', $2, $3, $4, $5, $6, $7, $8::jsonb, 'public')
-       RETURNING id`,
+        RETURNING id`,
       [
         userId,
         caption,

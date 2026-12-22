@@ -89,7 +89,7 @@ export const listStatusReactionsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional().default(30),
 });
 
-export const MAX_STATUS_VIDEO_BYTES = 100 * 1024 * 1024;
+export const MAX_STATUS_VIDEO_BYTES = 25 * 1024 * 1024;
 export const MAX_STATUS_VIDEO_DURATION_SECONDS = 60;
 
 export const authorizeVideoStatusSchema = z.object({
@@ -99,7 +99,7 @@ export const authorizeVideoStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Video file cannot be empty")
-    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 100 MB"),
+    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 25 MB"),
   durationSeconds: z.coerce
     .number()
     .positive("Video duration must be greater than 0")
@@ -123,7 +123,7 @@ export const createVideoStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Video file cannot be empty")
-    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 100 MB"),
+    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 25 MB"),
   durationSeconds: z.coerce
     .number()
     .positive("Video duration must be greater than 0")
@@ -144,7 +144,7 @@ export const createVideoStatusSchema = z.object({
   musicEndSeconds: z.coerce.number().int().min(1).optional(),
 });
 
-export const MAX_STATUS_AUDIO_BYTES = 25 * 1024 * 1024;
+export const MAX_STATUS_AUDIO_BYTES = 5 * 1024 * 1024;
 export const MAX_STATUS_AUDIO_DURATION_SECONDS = 300;
 
 export const authorizeAudioStatusSchema = z.object({
@@ -154,7 +154,7 @@ export const authorizeAudioStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Audio file cannot be empty")
-    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 25 MB"),
+    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 5 MB"),
   durationSeconds: z.coerce
     .number()
     .positive("Audio duration must be greater than 0")
@@ -178,7 +178,7 @@ export const createAudioStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Audio file cannot be empty")
-    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 25 MB"),
+    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 5 MB"),
   durationSeconds: z.coerce
     .number()
     .positive("Audio duration must be greater than 0")
