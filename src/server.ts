@@ -1,7 +1,7 @@
 import http from "http";
 import app from "./app";
 import config from "./config";
-import { closeDatabasePool, testDatabaseConnection } from "./config/database";
+import { closeDatabasePool, logDatabaseConfig, testDatabaseConnection } from "./config/database";
 import { ensureDatabaseInitialized } from "./database/init";
 import {
   startDisappearingCleanupJob,
@@ -14,6 +14,7 @@ import {
 import { initializeSocketServer } from "./sockets";
 
 async function startServer(): Promise<void> {
+  logDatabaseConfig();
   await testDatabaseConnection();
   console.log("Connected to PostgreSQL database.");
 
