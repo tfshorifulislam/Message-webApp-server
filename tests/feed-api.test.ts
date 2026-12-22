@@ -803,9 +803,18 @@ describe("Feed refresh variation, session stability, and author diversity", () =
   it("supports audio posts across creation, feed retrieval, type filter pagination, likes, comments, and caption editing", async () => {
     let audioId: string | null = null;
 
+    // Use a dedicated poster who hasn't hit the daily limit
+    const audioPoster = await createUser("audio-poster");
+    const [mfOne, mfTwo] = [divViewer.id, audioPoster.id].sort();
+    await pool.query(
+      `INSERT INTO mutual_friendships (user_one_id, user_two_id, accepted_request_id)
+       VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING`,
+      [mfOne, mfTwo]
+    );
+
     const authRes = await request(app)
       .post("/api/statuses/audio/authorize")
-      .set(auth(mutual3))
+      .set(auth(audioPoster))
       .send({
         fileName: "podcast-clip.m4a",
         mimeType: "audio/mp4",
@@ -817,11 +826,11 @@ describe("Feed refresh variation, session stability, and author diversity", () =
 
     const created = await request(app)
       .post("/api/statuses/audio")
-      .set(auth(mutual3))
+      .set(auth(audioPoster))
       .send({
         uploadToken,
-        publicId: `qmeet/statuses/${mutual3.id}/${publicId}`,
-        secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${mutual3.id}/${publicId}.m4a`,
+        publicId: `qmeet/statuses/${audioPoster.id}/${publicId}`,
+        secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${audioPoster.id}/${publicId}.m4a`,
         bytes: 409600,
         durationSeconds: 32.5,
         mimeType: "audio/mp4",
@@ -861,7 +870,7 @@ describe("Feed refresh variation, session stability, and author diversity", () =
 
     const editRes = await request(app)
       .patch(`/api/statuses/${audioId}`)
-      .set(auth(mutual3))
+      .set(auth(audioPoster))
       .send({ caption: "Updated audio caption" });
     expect(editRes.status).toBe(200);
     expect(editRes.body.data.status.textContent).toBe("Updated audio caption");

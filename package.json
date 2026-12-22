@@ -28,6 +28,7 @@
     "jsonwebtoken": "^9.0.3",
     "livekit-server-sdk": "^2.20.1",
     "pg": "^8.23.1",
+    "sharp": "^0.35.6",
     "socket.io": "^4.8.4",
     "zod": "^4.6.7"
   },

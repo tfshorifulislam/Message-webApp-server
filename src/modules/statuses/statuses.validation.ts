@@ -10,7 +10,7 @@ export const statusIdParamSchema = z.object({
   statusId: z.string().uuid("Invalid status ID"),
 });
 
-export const MAX_TEXT_STATUS_LENGTH = 500;
+export const MAX_TEXT_STATUS_LENGTH = 350;
 export const MAX_STATUS_CAPTION_LENGTH = 700;
 
 export const editStatusCaptionSchema = z
@@ -36,7 +36,7 @@ export const editStatusCaptionSchema = z
 export const createTextStatusSchema = z.object({
   textContent: z
     .string()
-    .max(MAX_TEXT_STATUS_LENGTH, "Text Status cannot exceed 500 characters")
+    .max(MAX_TEXT_STATUS_LENGTH, "Text Status cannot exceed 350 characters")
     .refine((val) => val.trim().length >= 1, "Status text cannot be empty")
     .transform((val) => val.trim()),
   backgroundColor: z
@@ -53,8 +53,8 @@ export const uploadImageStatusQuerySchema = z.object({
   caption: z
     .string()
     .trim()
-    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters")
-    .optional(),
+    .min(1, "Caption is required for image posts")
+    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters"),
   fileName: z.string().trim().min(1).max(255).optional().default("status"),
   musicTrackId: z.string().uuid("Invalid music track ID").optional(),
   musicStartSeconds: z.coerce.number().int().min(0).optional(),
@@ -89,8 +89,8 @@ export const listStatusReactionsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional().default(30),
 });
 
-export const MAX_STATUS_VIDEO_BYTES = 25 * 1024 * 1024;
-export const MAX_STATUS_VIDEO_DURATION_SECONDS = 60;
+export const MAX_STATUS_VIDEO_BYTES = 15 * 1024 * 1024;
+export const MAX_STATUS_VIDEO_DURATION_SECONDS = 30;
 
 export const authorizeVideoStatusSchema = z.object({
   fileName: z.string().trim().min(1).max(255),
@@ -99,13 +99,13 @@ export const authorizeVideoStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Video file cannot be empty")
-    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 25 MB"),
+    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 15 MB"),
   durationSeconds: z.coerce
     .number()
     .positive("Video duration must be greater than 0")
     .max(
       MAX_STATUS_VIDEO_DURATION_SECONDS,
-      "Video duration cannot exceed 60 seconds"
+      "Video duration cannot exceed 30 seconds"
     ),
 });
 
@@ -123,13 +123,13 @@ export const createVideoStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Video file cannot be empty")
-    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 25 MB"),
+    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 15 MB"),
   durationSeconds: z.coerce
     .number()
     .positive("Video duration must be greater than 0")
     .max(
       MAX_STATUS_VIDEO_DURATION_SECONDS,
-      "Video duration cannot exceed 60 seconds"
+      "Video duration cannot exceed 30 seconds"
     ),
   width: z.coerce.number().int().min(1).max(10000),
   height: z.coerce.number().int().min(1).max(10000),
@@ -137,15 +137,15 @@ export const createVideoStatusSchema = z.object({
   caption: z
     .string()
     .trim()
-    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters")
-    .optional(),
+    .min(1, "Caption is required for video posts")
+    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters"),
   musicTrackId: z.string().uuid("Invalid music track ID").optional(),
   musicStartSeconds: z.coerce.number().int().min(0).optional(),
   musicEndSeconds: z.coerce.number().int().min(1).optional(),
 });
 
-export const MAX_STATUS_AUDIO_BYTES = 5 * 1024 * 1024;
-export const MAX_STATUS_AUDIO_DURATION_SECONDS = 300;
+export const MAX_STATUS_AUDIO_BYTES = 3 * 1024 * 1024;
+export const MAX_STATUS_AUDIO_DURATION_SECONDS = 180;
 
 export const authorizeAudioStatusSchema = z.object({
   fileName: z.string().trim().min(1).max(255),
@@ -154,13 +154,13 @@ export const authorizeAudioStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Audio file cannot be empty")
-    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 5 MB"),
+    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 3 MB"),
   durationSeconds: z.coerce
     .number()
     .positive("Audio duration must be greater than 0")
     .max(
       MAX_STATUS_AUDIO_DURATION_SECONDS,
-      "Audio duration cannot exceed 300 seconds"
+      "Audio duration cannot exceed 3 minutes"
     ),
 });
 
@@ -178,21 +178,21 @@ export const createAudioStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Audio file cannot be empty")
-    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 5 MB"),
+    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 3 MB"),
   durationSeconds: z.coerce
     .number()
     .positive("Audio duration must be greater than 0")
     .max(
       MAX_STATUS_AUDIO_DURATION_SECONDS,
-      "Audio duration cannot exceed 300 seconds"
+      "Audio duration cannot exceed 3 minutes"
     ),
   mimeType: z.string().trim().min(1).max(120),
   fileName: z.string().trim().min(1).max(255).optional(),
   caption: z
     .string()
     .trim()
-    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters")
-    .optional(),
+    .min(1, "Caption is required for audio posts")
+    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters"),
   waveform: z
     .array(z.coerce.number().min(0).max(1))
     .min(4)

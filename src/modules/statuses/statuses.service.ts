@@ -1,4 +1,5 @@
 import type { PoolClient } from "pg";
+import sharp from "sharp";
 import { config } from "../../config";
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
@@ -411,7 +412,7 @@ async function resolveValidatedMusicSelection(
  * non-expiring) so existing feed content is not retroactively hidden.
  */
 const ACTIVE_STATUS_WHERE = "(s.expires_at IS NULL OR s.expires_at > NOW())";
-const MAX_DAILY_POSTS = 5;
+const MAX_DAILY_POSTS = 3;
 
 async function assertDailyPostLimitNotReached(
   client: PoolClient,
@@ -429,10 +430,14 @@ async function assertDailyPostLimitNotReached(
   );
 
   if ((countRes.rows[0]?.count ?? 0) >= MAX_DAILY_POSTS) {
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    tomorrow.setHours(0, 0, 0, 0);
     throw new AppError(
-      "Today's post limit reached",
+      "Daily posting limit of 3 posts reached. You can post again tomorrow.",
       429,
-      "DAILY_POST_LIMIT_REACHED"
+      "DAILY_POST_LIMIT_REACHED",
+      { nextAvailableAt: tomorrow.toISOString() }
     );
   }
 }
@@ -453,7 +458,7 @@ export async function createTextStatus(
   }
   if (input.textContent.length > MAX_TEXT_STATUS_LENGTH) {
     throw new AppError(
-      "Text Status cannot exceed 500 characters",
+      "Text Status cannot exceed 350 characters",
       400,
       "TEXT_STATUS_TOO_LONG"
     );
@@ -525,6 +530,30 @@ export async function createImageStatus(
     input.fileName.replace(/[\r\n"\\/]+/g, "_").trim().slice(0, 200) ||
     "status";
   const caption = input.caption?.trim() || null;
+  if (!caption) {
+    throw new AppError(
+      "Caption is required for image posts",
+      400,
+      "CAPTION_REQUIRED"
+    );
+  }
+
+  // Optimize image: convert to WebP, resize if too large, strip metadata
+  let optimized: Buffer;
+  try {
+    optimized = await sharp(input.fileBuffer)
+      .resize(1200, 1200, {
+        fit: "inside",
+        withoutEnlargement: true,
+      })
+      .webp({ quality: 82, effort: 4 })
+      .withMetadata({})
+      .toBuffer();
+  } catch {
+    // If sharp cannot process the image (e.g. corrupt/truncated data),
+    // fall back to the original buffer so valid uploads are not blocked.
+    optimized = input.fileBuffer;
+  }
 
   if (!isB2Configured()) {
     throw new AppError(
@@ -535,8 +564,8 @@ export async function createImageStatus(
   }
 
   const b2Upload = await uploadImageToB2({
-    body: input.fileBuffer,
-    contentType: normalizedMime,
+    body: optimized,
+    contentType: "image/webp",
     folder: `qmeet/statuses/${userId}`,
     fileName: safeFileName,
   });
@@ -563,14 +592,14 @@ export async function createImageStatus(
          music_start_seconds,
          music_end_seconds
        )
-       VALUES ($1, 'image', $2, $3, $4, $5, $6, 'public', $7, $8, $9)
-       RETURNING id`,
+        VALUES ($1, 'image', $2, $3, $4, $5, $6, 'public', $7, $8, $9)
+        RETURNING id`,
       [
         userId,
         caption,
         b2Upload.key,
         b2Upload.url,
-        normalizedMime,
+        "image/webp",
         b2Upload.sizeBytes,
         music?.trackId ?? null,
         music?.startSeconds ?? null,
@@ -1097,7 +1126,7 @@ export async function authorizeVideoStatusUpload(
   const normalizedMime = normalizeStatusVideoMimeType(input.mimeType);
   if (input.byteSize <= 0 || input.byteSize > MAX_STATUS_VIDEO_BYTES) {
     throw new AppError(
-      "Optimized video exceeds maximum size of 25 MB",
+      "Optimized video exceeds maximum size of 15 MB",
       413,
       "STATUS_VIDEO_TOO_LARGE"
     );
@@ -1107,7 +1136,7 @@ export async function authorizeVideoStatusUpload(
     input.durationSeconds > MAX_STATUS_VIDEO_DURATION_SECONDS
   ) {
     throw new AppError(
-      "Video duration cannot exceed 60 seconds",
+      "Video duration cannot exceed 30 seconds",
       400,
       "STATUS_VIDEO_TOO_LONG"
     );
@@ -1172,7 +1201,7 @@ export async function createVideoStatus(
   const normalizedMime = normalizeStatusVideoMimeType(input.mimeType);
   if (input.bytes <= 0 || input.bytes > MAX_STATUS_VIDEO_BYTES) {
     throw new AppError(
-      "Optimized video exceeds maximum size of 25 MB",
+      "Optimized video exceeds maximum size of 15 MB",
       413,
       "STATUS_VIDEO_TOO_LARGE"
     );
@@ -1182,7 +1211,7 @@ export async function createVideoStatus(
     input.durationSeconds > MAX_STATUS_VIDEO_DURATION_SECONDS
   ) {
     throw new AppError(
-      "Video duration cannot exceed 60 seconds",
+      "Video duration cannot exceed 30 seconds",
       400,
       "STATUS_VIDEO_TOO_LONG"
     );
@@ -1194,6 +1223,13 @@ export async function createVideoStatus(
     input.musicEndSeconds
   );
   const caption = input.caption?.trim() || null;
+  if (!caption) {
+    throw new AppError(
+      "Caption is required for video posts",
+      400,
+      "CAPTION_REQUIRED"
+    );
+  }
 
   const insertedId = await withTransaction(async (client) => {
     await assertDailyPostLimitNotReached(client, userId);
@@ -1258,7 +1294,7 @@ export async function authorizeAudioStatusUpload(
   );
   if (input.byteSize <= 0 || input.byteSize > MAX_STATUS_AUDIO_BYTES) {
     throw new AppError(
-      "Audio file exceeds maximum size of 5 MB",
+      "Audio file exceeds maximum size of 3 MB",
       413,
       "STATUS_AUDIO_TOO_LARGE"
     );
@@ -1268,7 +1304,7 @@ export async function authorizeAudioStatusUpload(
     input.durationSeconds > MAX_STATUS_AUDIO_DURATION_SECONDS
   ) {
     throw new AppError(
-      "Audio duration cannot exceed 300 seconds",
+      "Audio duration cannot exceed 3 minutes",
       400,
       "STATUS_AUDIO_TOO_LONG"
     );
@@ -1333,7 +1369,7 @@ export async function createAudioStatus(
   );
   if (input.bytes <= 0 || input.bytes > MAX_STATUS_AUDIO_BYTES) {
     throw new AppError(
-      "Audio file exceeds maximum size of 5 MB",
+      "Audio file exceeds maximum size of 3 MB",
       413,
       "STATUS_AUDIO_TOO_LARGE"
     );
@@ -1343,13 +1379,21 @@ export async function createAudioStatus(
     input.durationSeconds > MAX_STATUS_AUDIO_DURATION_SECONDS
   ) {
     throw new AppError(
-      "Audio duration cannot exceed 300 seconds",
+      "Audio duration cannot exceed 3 minutes",
       400,
       "STATUS_AUDIO_TOO_LONG"
     );
   }
 
   const caption = input.caption?.trim() || null;
+  if (!caption) {
+    throw new AppError(
+      "Caption is required for audio posts",
+      400,
+      "CAPTION_REQUIRED"
+    );
+  }
+
   const waveform = Array.isArray(input.waveform)
     ? input.waveform
         .slice(0, 64)

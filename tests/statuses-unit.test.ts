@@ -357,6 +357,15 @@ vi.mock("../src/config/database", () => ({
       return { rows: [{ id: String(params[0]) }] };
     }
 
+    if (normalized.includes("SELECT COUNT(*)::int AS count") && normalized.includes("FROM user_statuses") && normalized.includes("AT TIME ZONE 'Asia/Dhaka'")) {
+      const uid = String(params[0]);
+      const today = new Date().toISOString().split("T")[0];
+      const count = Array.from(statuses.values()).filter(
+        (s) => s.user_id === uid && !s.deleted_at && s.created_at.toISOString().split("T")[0] === today
+      ).length;
+      return { rows: [{ count }] };
+    }
+
     if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, video_public_id,")) {
       seq += 1;
       const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
@@ -588,22 +597,22 @@ describe("Callink Status API (unit)", () => {
     expect(imgRes.headers.location).toBeDefined();
   });
 
-  it("enforces the 500-character limit on text status posts", async () => {
-    const exact500 = "a".repeat(500);
+  it("enforces the 350-character limit on text status posts", async () => {
+    const exact350 = "a".repeat(350);
     const okRes = await request(app)
       .post("/api/statuses")
       .set("Authorization", `Bearer ${aliceToken}`)
-      .send({ textContent: exact500 });
+      .send({ textContent: exact350 });
     expect(okRes.status).toBe(201);
 
-    const over500 = "a".repeat(501);
+    const over350 = "a".repeat(351);
     const errRes = await request(app)
       .post("/api/statuses")
       .set("Authorization", `Bearer ${aliceToken}`)
-      .send({ textContent: over500 });
+      .send({ textContent: over350 });
     expect(errRes.status).toBe(400);
     expect(JSON.stringify(errRes.body)).toContain(
-      "Text Status cannot exceed 500 characters"
+      "Text Status cannot exceed 350 characters"
     );
   });
 
@@ -781,14 +790,14 @@ describe("Callink Status API (unit)", () => {
     expect(okRes.body.data.music.track.artist).toBe("Hemanta Mukherjee");
   });
 
-  it("authorizes direct Cloudinary video uploads, rejects >60s videos, and allows unlimited daily uploads", async () => {
+  it("authorizes direct video uploads, rejects >30s videos, and enforces 3-post daily limit", async () => {
     const tooBig = await request(app)
       .post("/api/statuses/video/authorize")
       .set("Authorization", `Bearer ${aliceToken}`)
       .send({
         fileName: "huge.mp4",
         mimeType: "video/mp4",
-        byteSize: 110 * 1024 * 1024,
+        byteSize: 20 * 1024 * 1024,
         durationSeconds: 25,
       });
     expect(tooBig.status).toBe(400);
@@ -800,12 +809,12 @@ describe("Callink Status API (unit)", () => {
         fileName: "long.mp4",
         mimeType: "video/mp4",
         byteSize: 5_000_000,
-        durationSeconds: 61,
+        durationSeconds: 31,
       });
     expect(tooLong.status).toBe(400);
 
-    // No daily limit - can upload multiple videos
-    for (let i = 1; i <= 5; i += 1) {
+    // Daily limit of 3 posts - only 3 videos can be created
+    for (let i = 1; i <= 3; i += 1) {
       const authRes = await request(app)
         .post("/api/statuses/video/authorize")
         .set("Authorization", `Bearer ${aliceToken}`)
@@ -836,8 +845,38 @@ describe("Callink Status API (unit)", () => {
       expect(createRes.body.data.type).toBe("video");
       expect(createRes.body.data.videoWidth).toBe(1080);
       expect(createRes.body.data.videoHeight).toBe(1920);
-      expect(createRes.body.data.quota).toBeUndefined();
     }
+
+    // 4th video should hit daily limit
+    const fourthAuth = await request(app)
+      .post("/api/statuses/video/authorize")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        fileName: "clip-4.mp4",
+        mimeType: "video/mp4",
+        byteSize: 4_000_000,
+        durationSeconds: 25,
+      });
+    expect(fourthAuth.status).toBe(200);
+    const { uploadToken, publicId } = fourthAuth.body.data;
+    const fourthCreate = await request(app)
+      .post("/api/statuses/video")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        uploadToken,
+        publicId: `qmeet/statuses/${ALICE_ID}/${publicId}`,
+        secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${ALICE_ID}/${publicId}.mp4`,
+        bytes: 4_000_000,
+        durationSeconds: 25,
+        width: 1080,
+        height: 1920,
+        mimeType: "video/mp4",
+        caption: "Clip 4",
+      });
+    expect(fourthCreate.status).toBe(429);
+    expect(JSON.stringify(fourthCreate.body)).toContain(
+      "DAILY_POST_LIMIT_REACHED"
+    );
   });
 
   it("authorizes and creates audio posts with MIME/extension/size/duration validation, waveform metadata, reactions, share, type filtering, and deletion", async () => {
@@ -881,7 +920,7 @@ describe("Callink Status API (unit)", () => {
         fileName: "long.mp3",
         mimeType: "audio/mpeg",
         byteSize: 2 * 1024 * 1024,
-        durationSeconds: 301,
+        durationSeconds: 181,
       });
     expect(tooLong.status).toBe(400);
 
