@@ -23,7 +23,7 @@ export const listWalletTransactionsHandler = asyncHandler(
     const result = await listWalletTransactions(
       authUser.id,
       Number(req.query.page ?? 1),
-      Number(req.query.limit ?? 20)
+      Number(req.query.limit ?? 10)
     );
     res.status(200).json({ success: true, data: result });
   }

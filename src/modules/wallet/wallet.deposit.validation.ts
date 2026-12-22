@@ -4,7 +4,7 @@ export const depositPaymentMethodsQuerySchema = z.object({});
 
 export const depositRequestsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(100).optional().default(20),
+  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
 });
 
 export const depositRequestIdParamSchema = z.object({

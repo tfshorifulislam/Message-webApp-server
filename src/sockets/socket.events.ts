@@ -1,5 +1,6 @@
 import { Server, Socket } from "socket.io";
 import { z } from "zod";
+import { query } from "../config/database";
 import {
   acceptCall,
   assertCallParticipant,
@@ -40,7 +41,6 @@ import {
   assertConversationParticipant,
   getPresenceAudienceUserIds,
   getUserActiveConversationIds,
-  isPrivateConversationBlocked,
 } from "../modules/conversations/conversations.service";
 import {
   markConversationAsRead,
@@ -123,6 +123,56 @@ function replyAck(ack: unknown, payload: { ok: boolean; data?: unknown; error?: 
   if (typeof ack === "function") {
     (ack as AckCallback)(payload);
   }
+}
+
+// Typing indicators are ephemeral UI hints: they must not persist to
+// PostgreSQL and must not cost a DB round trip per keystroke-group. We
+// cache the (participant AND not-blocked) check per (user, conversation)
+// with a short TTL, so typing emits with at most one query per TTL window
+// instead of two per event. Real messaging still re-authorizes on every
+// send against the database, so security-critical paths are unaffected.
+const typingAuthzCache = new Map<string, { expiresAt: number; allowed: boolean }>();
+const TYPING_AUTHZ_TTL_MS = 15_000;
+const TYPING_AUTHZ_MAX_ENTRIES = 5000;
+
+async function canTypeInConversation(conversationId: string, userId: string): Promise<boolean> {
+  const key = `${userId}:${conversationId}`;
+  const cached = typingAuthzCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.allowed;
+  }
+
+  const res = await query<{ is_participant: boolean; is_blocked: boolean }>(
+    `SELECT
+       EXISTS(
+         SELECT 1 FROM conversation_participants cp
+         WHERE cp.conversation_id = $1 AND cp.user_id = $2
+       ) AS is_participant,
+       CASE
+         WHEN c.type = 'group' THEN false
+         WHEN COALESCE(
+               ur.status,
+               CASE WHEN c.request_status = 'rejected'
+                    THEN 'blocked' ELSE c.request_status END
+             ) = 'blocked' THEN true
+         ELSE false
+       END AS is_blocked
+     FROM conversations c
+     LEFT JOIN user_relationships ur ON ur.id = c.relationship_id
+     WHERE c.id = $1`,
+    [conversationId, userId]
+  );
+  const row = res.rows[0];
+  const allowed = !!row && row.is_participant && !row.is_blocked;
+
+  typingAuthzCache.set(key, { expiresAt: Date.now() + TYPING_AUTHZ_TTL_MS, allowed });
+  if (typingAuthzCache.size > TYPING_AUTHZ_MAX_ENTRIES) {
+    const now = Date.now();
+    for (const [k, v] of typingAuthzCache) {
+      if (v.expiresAt <= now) typingAuthzCache.delete(k);
+    }
+  }
+  return allowed;
 }
 
 export async function registerSocketEvents(io: Server, socket: Socket): Promise<void> {
@@ -292,38 +342,26 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
     const parsed = uuidSchema.safeParse(payload?.conversationId);
     if (!parsed.success) return;
 
-    try {
-      await assertConversationParticipant(parsed.data, user.id);
-      if (await isPrivateConversationBlocked(parsed.data)) {
-        return;
-      }
-      socket.to(`conversation:${parsed.data}`).emit(SOCKET_EVENTS.TYPING_START, {
-        conversationId: parsed.data,
-        userId: user.id,
-        userName: user.name,
-      });
-    } catch {
-      // Ignore unauthorized typing events
-    }
+    if (!(await canTypeInConversation(parsed.data, user.id))) return;
+
+    socket.to(`conversation:${parsed.data}`).emit(SOCKET_EVENTS.TYPING_START, {
+      conversationId: parsed.data,
+      userId: user.id,
+      userName: user.name,
+    });
   });
 
   socket.on(SOCKET_EVENTS.TYPING_STOP, async (payload: { conversationId?: string }) => {
     const parsed = uuidSchema.safeParse(payload?.conversationId);
     if (!parsed.success) return;
 
-    try {
-      await assertConversationParticipant(parsed.data, user.id);
-      if (await isPrivateConversationBlocked(parsed.data)) {
-        return;
-      }
-      socket.to(`conversation:${parsed.data}`).emit(SOCKET_EVENTS.TYPING_STOP, {
-        conversationId: parsed.data,
-        userId: user.id,
-        userName: user.name,
-      });
-    } catch {
-      // Ignore unauthorized typing events
-    }
+    if (!(await canTypeInConversation(parsed.data, user.id))) return;
+
+    socket.to(`conversation:${parsed.data}`).emit(SOCKET_EVENTS.TYPING_STOP, {
+      conversationId: parsed.data,
+      userId: user.id,
+      userName: user.name,
+    });
   });
 
   socket.on(

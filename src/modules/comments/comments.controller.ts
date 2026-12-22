@@ -33,7 +33,7 @@ export const listPostCommentsHandler = asyncHandler(
       authUser.id,
       String(req.params.postId),
       Number(req.query.page ?? 1),
-      Number(req.query.limit ?? 20)
+      Number(req.query.limit ?? 10)
     );
 
     res.status(200).json({
@@ -51,7 +51,7 @@ export const listPostCommentRepliesHandler = asyncHandler(
       String(req.params.postId),
       String(req.params.commentId),
       Number(req.query.page ?? 1),
-      Number(req.query.limit ?? 20)
+      Number(req.query.limit ?? 10)
     );
 
     res.status(200).json({

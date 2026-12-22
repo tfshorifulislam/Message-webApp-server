@@ -63,7 +63,7 @@ export const uploadImageStatusQuerySchema = z.object({
 
 export const listStatusesQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(100).optional().default(30),
+  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
   userId: z.string().uuid("Invalid user ID").optional(),
   // Optional media-type filter (Reels requests video-only posts).
   type: z.enum(["text", "image", "video", "audio"]).optional(),
@@ -86,7 +86,7 @@ export const toggleStatusReactionSchema = z.object({
 
 export const listStatusReactionsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(100).optional().default(30),
+  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
 });
 
 export const MAX_STATUS_VIDEO_BYTES = 15 * 1024 * 1024;

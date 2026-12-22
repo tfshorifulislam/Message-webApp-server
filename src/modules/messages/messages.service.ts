@@ -21,6 +21,7 @@ import { AppError } from "../../utils/app-error";
 import { assertConversationParticipant } from "../conversations/conversations.service";
 import { sendMessagePushNotification } from "../notifications/push.service";
 import type {
+  ConversationRole,
   MessageRequestStatus,
   RelationshipStatus,
 } from "../conversations/conversations.types";
@@ -152,46 +153,95 @@ function countChars(value: string): number {
   return [...value].length;
 }
 
-async function assertMessageRequestAllowed(
+interface ConversationAuthz {
+  role: ConversationRole;
+  type: "private" | "group";
+  disappearingTtlSeconds: number | null;
+  relationshipId: string | null;
+  requestStatus: MessageRequestStatus;
+  requestInitiatorId: string | null;
+  effectiveStatus: RelationshipStatus;
+}
+
+/**
+ * Single combined authorization + snapshot read. Verifies the caller is a
+ * participant (throwing 403 otherwise) and returns everything the send/edit
+ * path needs up front: conversation type, disappearing-TTL snapshot,
+ * relationship linkage and effective relationship status. Replaces the
+ * separate assertConversationParticipant lookup plus the quota precheck
+ * SELECT, saving a round trip on the hot path while keeping the
+ * participation-before-idempotency guarantee.
+ */
+async function authorizeConversation(
   client: PoolClient,
-  input: {
-    conversationId: string;
-    userId: string;
-    additionalMessages: number;
-    charDelta: number;
-  }
-): Promise<{ disappearingTtlSeconds: number | null } | null> {
-  // Fast path: one lock-free combined read. Group conversations and
-  // accepted private conversations need no quota bookkeeping, so the
-  // FOR UPDATE row locks below (held until commit) are skipped entirely
-  // and the conversation's current disappearing TTL snapshot is returned
-  // for reuse. Pending/blocked conversations fall through to the locked
-  // path, which re-reads under lock and preserves quota race safety.
-  const precheck = await client.query<{
+  conversationId: string,
+  userId: string
+): Promise<ConversationAuthz> {
+  const res = await client.query<{
+    role: ConversationRole;
     type: "private" | "group";
     disappearing_ttl_seconds: number | null;
+    relationship_id: string | null;
+    request_status: MessageRequestStatus;
+    request_initiator_id: string | null;
     effective_status: RelationshipStatus;
   }>(
-    `SELECT c.type, c.disappearing_ttl_seconds,
+    `SELECT cp.role,
+            c.type,
+            c.disappearing_ttl_seconds,
+            c.relationship_id,
+            c.request_status,
+            c.request_initiator_id,
             CASE WHEN r.id IS NOT NULL THEN r.status
                  WHEN c.request_status = 'rejected' THEN 'blocked'
                  ELSE c.request_status END AS effective_status
      FROM conversations c
+     JOIN conversation_participants cp
+       ON cp.conversation_id = c.id AND cp.user_id = $2
      LEFT JOIN user_relationships r ON r.id = c.relationship_id
      WHERE c.id = $1`,
-    [input.conversationId]
+    [conversationId, userId]
   );
-  const pre = precheck.rows[0];
-  if (!pre) {
-    throw new AppError("Conversation not found", 404, "CONVERSATION_NOT_FOUND");
+  const row = res.rows[0];
+  if (!row) {
+    throw new AppError(
+      "You do not have access to this conversation",
+      403,
+      "FORBIDDEN_CONVERSATION"
+    );
   }
-  if (pre.type !== "private" || pre.effective_status === "accepted") {
-    return {
-      disappearingTtlSeconds:
-        pre.disappearing_ttl_seconds && pre.disappearing_ttl_seconds > 0
-          ? pre.disappearing_ttl_seconds
-          : null,
-    };
+  return {
+    role: row.role,
+    type: row.type,
+    disappearingTtlSeconds:
+      row.disappearing_ttl_seconds && row.disappearing_ttl_seconds > 0
+        ? row.disappearing_ttl_seconds
+        : null,
+    relationshipId: row.relationship_id,
+    requestStatus: row.request_status,
+    requestInitiatorId: row.request_initiator_id,
+    effectiveStatus: row.effective_status,
+  };
+}
+
+/**
+ * Enforces message-request quota for pending private conversations and
+ * returns the disappearing TTL to stamp on the message. Accepted/group
+ * conversations need no locked bookkeeping, so this is a zero-round-trip
+ * fast path returning the snapshot TTL. Pending/blocked fall through to the
+ * original locked path (row locks held until commit) which preserves quota
+ * race safety and now returns the TTL read from the locked row, eliminating
+ * a separate disappearing-TTL query.
+ */
+async function enforceRequestQuota(
+  client: PoolClient,
+  conversationId: string,
+  userId: string,
+  authz: ConversationAuthz,
+  input: { additionalMessages: number; charDelta: number }
+): Promise<number | null> {
+  if (authz.type === "group" || authz.effectiveStatus === "accepted") {
+    return authz.disappearingTtlSeconds;
   }
 
   const convRes = await client.query<{
@@ -200,12 +250,14 @@ async function assertMessageRequestAllowed(
     relationship_id: string | null;
     request_status: MessageRequestStatus;
     request_initiator_id: string | null;
+    disappearing_ttl_seconds: number | null;
   }>(
-    `SELECT id, type, relationship_id, request_status, request_initiator_id
+    `SELECT id, type, relationship_id, request_status, request_initiator_id,
+            disappearing_ttl_seconds
      FROM conversations
      WHERE id = $1
      FOR UPDATE`,
-    [input.conversationId]
+    [conversationId]
   );
 
   const conv = convRes.rows[0];
@@ -214,7 +266,9 @@ async function assertMessageRequestAllowed(
   }
 
   if (conv.type !== "private") {
-    return null;
+    return conv.disappearing_ttl_seconds && conv.disappearing_ttl_seconds > 0
+      ? conv.disappearing_ttl_seconds
+      : null;
   }
 
   let relationshipId = conv.relationship_id;
@@ -250,7 +304,9 @@ async function assertMessageRequestAllowed(
   }
 
   if (status === "accepted") {
-    return null;
+    return conv.disappearing_ttl_seconds && conv.disappearing_ttl_seconds > 0
+      ? conv.disappearing_ttl_seconds
+      : null;
   }
 
   if (status === "blocked") {
@@ -261,7 +317,7 @@ async function assertMessageRequestAllowed(
     );
   }
 
-  if (initiatorId && initiatorId !== input.userId) {
+  if (initiatorId && initiatorId !== userId) {
     throw new AppError(
       "Accept this message request before replying",
       403,
@@ -282,7 +338,7 @@ async function assertMessageRequestAllowed(
          COALESCE(SUM(CHAR_LENGTH(content)), 0)::int AS total_chars
        FROM messages
        WHERE conversation_id = $1 AND sender_id = $2`,
-      [input.conversationId, input.userId]
+      [conversationId, userId]
     );
     messageCount = Number(statsRes.rows[0]?.message_count || 0);
     totalChars = Number(statsRes.rows[0]?.total_chars || 0);
@@ -317,11 +373,13 @@ async function assertMessageRequestAllowed(
            pending_char_count = GREATEST(0, pending_char_count + $2),
            updated_at = NOW()
        WHERE id = $3`,
-       [input.additionalMessages, input.charDelta, relationshipId]
+      [input.additionalMessages, input.charDelta, relationshipId]
     );
   }
 
-  return null;
+  return conv.disappearing_ttl_seconds && conv.disappearing_ttl_seconds > 0
+    ? conv.disappearing_ttl_seconds
+    : null;
 }
 
 interface MessageRow {
@@ -381,51 +439,51 @@ function parseReactionsJson(raw: unknown): MessageReactionSummary[] {
  * changes apply only to newly sent messages. Null means the message
  * never expires. Expiry itself is read-triggered (see
  * applyDisappearingOnRead) — never computed at send time.
- */
-async function getDisappearingTtlSeconds(
-  client: PoolClient,
-  conversationId: string
-): Promise<number | null> {
-  const res = await client.query<{ disappearing_ttl_seconds: number | null }>(
-    `SELECT disappearing_ttl_seconds FROM conversations WHERE id = $1`,
-    [conversationId]
-  );
-  const ttl = res.rows[0]?.disappearing_ttl_seconds;
-  return ttl && ttl > 0 ? ttl : null;
-}
+  */
 
 /**
- * Un-hides the conversation for every other participant and lists those
- * participants in a single round trip (CTE): the unhide UPDATE runs first
- * and its RETURNING rows are LEFT JOINed onto the participant list, so
- * callers learn both the recipient ids and which of them were unhidden.
+ * Un-hides the conversation for every other participant, lists the
+ * recipients, and bumps the conversation's `updated_at` in a single
+ * round trip (data-modifying CTEs). The unhide UPDATE runs first and its
+ * RETURNING rows drive the recipient list, so callers learn both the
+ * recipient ids and which of them were unhidden — while the conversation
+ * ordering bump rides along in the same statement instead of a third
+ * query. Delivery statuses are inserted separately by insertRecipientStatuses.
  */
-async function unhideAndListRecipients(
+async function unhideRecipientsAndTouchConversation(
   client: PoolClient,
   conversationId: string,
   senderId: string
 ): Promise<{ recipientIds: string[]; unhiddenRecipientIds: string[] }> {
   const res = await client.query<{
-    recipient_id: string;
-    unhidden_id: string | null;
+    recipient_ids: string[];
+    unhidden_ids: string[];
   }>(
     `WITH unhidden AS (
        UPDATE conversation_participants
        SET is_hidden = FALSE
        WHERE conversation_id = $1 AND user_id != $2 AND is_hidden = TRUE
        RETURNING user_id
+     ),
+     recipients AS (
+       SELECT p.user_id AS recipient_id
+       FROM conversation_participants p
+       WHERE p.conversation_id = $1 AND p.user_id != $2
+     ),
+     touched AS (
+       UPDATE conversations SET updated_at = NOW() WHERE id = $1
+       RETURNING id
      )
-     SELECT p.user_id AS recipient_id, u.user_id AS unhidden_id
-     FROM conversation_participants p
-     LEFT JOIN unhidden u ON u.user_id = p.user_id
-     WHERE p.conversation_id = $1 AND p.user_id != $2`,
+     SELECT
+       COALESCE((SELECT array_agg(recipient_id) FROM recipients), '{}'::uuid[]) AS recipient_ids,
+       COALESCE((SELECT array_agg(user_id) FROM unhidden), '{}'::uuid[]) AS unhidden_ids,
+       EXISTS (SELECT 1 FROM touched) AS _touched`,
     [conversationId, senderId]
   );
+  const row = res.rows[0];
   return {
-    recipientIds: res.rows.map((r) => r.recipient_id),
-    unhiddenRecipientIds: res.rows
-      .filter((r) => r.unhidden_id)
-      .map((r) => r.unhidden_id as string),
+    recipientIds: row?.recipient_ids ?? [],
+    unhiddenRecipientIds: row?.unhidden_ids ?? [],
   };
 }
 
@@ -988,11 +1046,6 @@ export async function sendMessage(
   }
 ): Promise<MessageResponse> {
   const timingStartedAt = Date.now();
-  await assertConversationParticipant(conversationId, senderId);
-  logMessageTiming("authz_done", timingStartedAt, {
-    conversationId,
-    clientMessageId: input.clientMessageId ?? null,
-  });
 
   const verifiedAttachment = input.attachmentToken
     ? verifyAttachmentUploadToken(input.attachmentToken, conversationId, senderId)
@@ -1007,8 +1060,15 @@ export async function sendMessage(
 
   const { message, unhiddenRecipientIds, recipientIds, deduped } =
     await withTransaction(async (client) => {
-      // Idempotent retry: a previously persisted message with this
-      // client id is returned as-is (no quota change, no duplicate).
+      const authz = await authorizeConversation(client, conversationId, senderId);
+      logMessageTiming("authz_done", timingStartedAt, {
+        conversationId,
+        clientMessageId: input.clientMessageId ?? null,
+      });
+
+      // Idempotent retry: participation is already verified by
+      // authorizeConversation, so a retry reconciles to the original
+      // without a duplicate or quota change.
       if (input.clientMessageId) {
         const existing = await findMessageByClientId(
           client,
@@ -1026,31 +1086,31 @@ export async function sendMessage(
         }
       }
 
-      const sendPrecheck = await assertMessageRequestAllowed(client, {
-      conversationId,
-      userId: senderId,
-      additionalMessages: 1,
-      charDelta: countChars(trimmedContent),
-    });
-    logMessageTiming("quota_checked", timingStartedAt, { conversationId });
-
-    if (input.replyToId) {
-      const replyCheck = await client.query<{ id: string }>(
-        "SELECT id FROM messages WHERE id = $1 AND conversation_id = $2",
-        [input.replyToId, conversationId]
+      const disappearingTtlSeconds = await enforceRequestQuota(
+        client,
+        conversationId,
+        senderId,
+        authz,
+        {
+          additionalMessages: 1,
+          charDelta: countChars(trimmedContent),
+        }
       );
-      if (!replyCheck.rowCount || replyCheck.rowCount === 0) {
-        throw new AppError(
-          "Replied message not found in this conversation",
-          404,
-          "REPLY_MESSAGE_NOT_FOUND"
-        );
-      }
-    }
+      logMessageTiming("quota_checked", timingStartedAt, { conversationId });
 
-    const disappearingTtlSeconds = sendPrecheck
-      ? sendPrecheck.disappearingTtlSeconds
-      : await getDisappearingTtlSeconds(client, conversationId);
+      if (input.replyToId) {
+        const replyCheck = await client.query<{ id: string }>(
+          "SELECT id FROM messages WHERE id = $1 AND conversation_id = $2",
+          [input.replyToId, conversationId]
+        );
+        if (!replyCheck.rowCount || replyCheck.rowCount === 0) {
+          throw new AppError(
+            "Replied message not found in this conversation",
+            404,
+            "REPLY_MESSAGE_NOT_FOUND"
+          );
+        }
+      }
 
     const inserted = await client.query<MessageRow>(
       `INSERT INTO messages (
@@ -1126,17 +1186,12 @@ export async function sendMessage(
     const {
       recipientIds: sendRecipientIds,
       unhiddenRecipientIds: sendUnhiddenRecipientIds,
-    } = await unhideAndListRecipients(client, conversationId, senderId);
+    } = await unhideRecipientsAndTouchConversation(client, conversationId, senderId);
 
     const overallStatus = await insertRecipientStatuses(
       client,
       createdMessage.id,
       sendRecipientIds
-    );
-
-    await client.query(
-      "UPDATE conversations SET updated_at = NOW() WHERE id = $1",
-      [conversationId]
     );
 
     createdMessage.aggregated_status = overallStatus;
@@ -1161,7 +1216,7 @@ export async function sendMessage(
 
   if (deduped) {
     // Retry of an already-delivered message: reconcile silently.
-    return hydratedMessage;
+    return { ...hydratedMessage, deduped: true };
   }
 
   const io = getSocketIO();
@@ -1222,8 +1277,6 @@ export async function editMessage(
     throw new AppError("Message not found", 404, "MESSAGE_NOT_FOUND");
   }
 
-  await assertConversationParticipant(message.conversation_id, userId);
-
   if (message.sender_id !== userId) {
     throw new AppError(
       "You can only edit your own messages",
@@ -1249,9 +1302,8 @@ export async function editMessage(
   const charDelta = countChars(trimmedContent) - countChars(message.content);
 
   const mapped = await withTransaction(async (client) => {
-    await assertMessageRequestAllowed(client, {
-      conversationId: message.conversation_id,
-      userId,
+    const authz = await authorizeConversation(client, message.conversation_id, userId);
+    await enforceRequestQuota(client, message.conversation_id, userId, authz, {
       additionalMessages: 0,
       charDelta,
     });
@@ -1365,17 +1417,33 @@ export async function markMessageAsRead(
   status: MessageStatusType;
   expiresAt: string | null;
 }> {
-  const existing = await query<{ id: string; conversation_id: string; sender_id: string }>(
-    "SELECT id, conversation_id, sender_id FROM messages WHERE id = $1",
-    [messageId]
+  const existing = await query<{
+    id: string;
+    conversation_id: string;
+    sender_id: string;
+    disappearing_ttl_seconds: number | null;
+    participant_id: string | null;
+  }>(
+    `SELECT m.id, m.conversation_id, m.sender_id, m.disappearing_ttl_seconds,
+            cp.user_id AS participant_id
+     FROM messages m
+     LEFT JOIN conversation_participants cp
+       ON cp.conversation_id = m.conversation_id AND cp.user_id = $2
+     WHERE m.id = $1`,
+    [messageId, userId]
   );
 
   const message = existing.rows[0];
   if (!message) {
     throw new AppError("Message not found", 404, "MESSAGE_NOT_FOUND");
   }
-
-  await assertConversationParticipant(message.conversation_id, userId);
+  if (!message.participant_id) {
+    throw new AppError(
+      "You do not have access to this conversation",
+      403,
+      "FORBIDDEN_CONVERSATION"
+    );
+  }
 
   const expiryRef: { value: Date | null } = { value: null };
 
@@ -1395,8 +1463,11 @@ export async function markMessageAsRead(
         [message.conversation_id, userId]
       );
 
-      // Read-triggered disappearing expiry (idempotent, race-safe).
-      expiryRef.value = await applyDisappearingOnRead(client, messageId, userId);
+      // Read-triggered disappearing expiry (idempotent, race-safe);
+      // only when the conversation has a TTL configured.
+      if (message.disappearing_ttl_seconds) {
+        expiryRef.value = await applyDisappearingOnRead(client, messageId, userId);
+      }
 
       const aggRes = await client.query<{ aggregated_status: MessageStatusType }>(
         `SELECT
@@ -1594,7 +1665,6 @@ export async function sendVoiceMessage(
     clientMessageId?: string;
   }
 ): Promise<MessageResponse> {
-  await assertConversationParticipant(conversationId, senderId);
 
   if (!Buffer.isBuffer(input.audioBuffer) || input.audioBuffer.length === 0) {
     throw new AppError("Voice recording cannot be empty", 400, "EMPTY_VOICE_AUDIO");
@@ -1614,6 +1684,8 @@ export async function sendVoiceMessage(
 
   const { message, unhiddenRecipientIds, recipientIds, deduped } =
     await withTransaction(async (client) => {
+      const authz = await authorizeConversation(client, conversationId, senderId);
+
       if (input.clientMessageId) {
         const existing = await findMessageByClientId(
           client,
@@ -1631,12 +1703,16 @@ export async function sendVoiceMessage(
         }
       }
 
-      const sendPrecheck = await assertMessageRequestAllowed(client, {
+      const disappearingTtlSeconds = await enforceRequestQuota(
+        client,
         conversationId,
-        userId: senderId,
-        additionalMessages: 1,
-        charDelta: 0,
-      });
+        senderId,
+        authz,
+        {
+          additionalMessages: 1,
+          charDelta: 0,
+        }
+      );
 
     if (input.replyToId) {
       const replyCheck = await client.query<{ id: string }>(
@@ -1651,10 +1727,6 @@ export async function sendVoiceMessage(
         );
       }
     }
-
-    const disappearingTtlSeconds = sendPrecheck
-      ? sendPrecheck.disappearingTtlSeconds
-      : await getDisappearingTtlSeconds(client, conversationId);
 
     const inserted = await client.query<MessageRow>(
       `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at, disappearing_ttl_seconds, client_message_id)
@@ -1706,17 +1778,12 @@ export async function sendVoiceMessage(
     const {
       recipientIds: sendRecipientIds,
       unhiddenRecipientIds: sendUnhiddenRecipientIds,
-    } = await unhideAndListRecipients(client, conversationId, senderId);
+    } = await unhideRecipientsAndTouchConversation(client, conversationId, senderId);
 
     const overallStatus = await insertRecipientStatuses(
       client,
       createdMessage.id,
       sendRecipientIds
-    );
-
-    await client.query(
-      "UPDATE conversations SET updated_at = NOW() WHERE id = $1",
-      [conversationId]
     );
 
     createdMessage.aggregated_status = overallStatus;
@@ -2023,7 +2090,6 @@ export async function sendAttachmentMessage(
     clientMessageId?: string;
   }
 ): Promise<MessageResponse> {
-  await assertConversationParticipant(conversationId, senderId);
 
   if (!Buffer.isBuffer(input.fileBuffer) || input.fileBuffer.length === 0) {
     throw new AppError("Attachment file cannot be empty", 400, "EMPTY_ATTACHMENT");
@@ -2057,6 +2123,8 @@ export async function sendAttachmentMessage(
 
   const { message, unhiddenRecipientIds, recipientIds, deduped } =
     await withTransaction(async (client) => {
+      const authz = await authorizeConversation(client, conversationId, senderId);
+
       if (input.clientMessageId) {
         const existing = await findMessageByClientId(
           client,
@@ -2074,12 +2142,16 @@ export async function sendAttachmentMessage(
         }
       }
 
-      const sendPrecheck = await assertMessageRequestAllowed(client, {
+      const disappearingTtlSeconds = await enforceRequestQuota(
+        client,
         conversationId,
-        userId: senderId,
-        additionalMessages: 1,
-        charDelta: 0,
-      });
+        senderId,
+        authz,
+        {
+          additionalMessages: 1,
+          charDelta: 0,
+        }
+      );
 
       if (input.replyToId) {
         const replyCheck = await client.query<{ id: string }>(
@@ -2094,10 +2166,6 @@ export async function sendAttachmentMessage(
           );
         }
       }
-
-      const disappearingTtlSeconds = sendPrecheck
-        ? sendPrecheck.disappearingTtlSeconds
-        : await getDisappearingTtlSeconds(client, conversationId);
 
       const inserted = await client.query<MessageRow>(
         `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at, disappearing_ttl_seconds, client_message_id)
@@ -2159,17 +2227,12 @@ export async function sendAttachmentMessage(
       const {
         recipientIds: sendRecipientIds,
         unhiddenRecipientIds: sendUnhiddenRecipientIds,
-      } = await unhideAndListRecipients(client, conversationId, senderId);
+      } = await unhideRecipientsAndTouchConversation(client, conversationId, senderId);
 
       const overallStatus = await insertRecipientStatuses(
         client,
         createdMessage.id,
         sendRecipientIds
-      );
-
-      await client.query(
-        "UPDATE conversations SET updated_at = NOW() WHERE id = $1",
-        [conversationId]
       );
 
       createdMessage.aggregated_status = overallStatus;
@@ -2652,20 +2715,20 @@ export async function forwardMessage(
   const createdMessages: MessageResponse[] = [];
 
   for (const targetConvId of uniqueTargets) {
-    await assertConversationParticipant(targetConvId, senderId);
-
     const { message, unhiddenRecipientIds } = await withTransaction(
       async (client) => {
-        const sendPrecheck = await assertMessageRequestAllowed(client, {
-          conversationId: targetConvId,
-          userId: senderId,
-          additionalMessages: 1,
-          charDelta: countChars(source.content),
-        });
+        const authz = await authorizeConversation(client, targetConvId, senderId);
 
-        const disappearingTtlSeconds = sendPrecheck
-          ? sendPrecheck.disappearingTtlSeconds
-          : await getDisappearingTtlSeconds(client, targetConvId);
+        const disappearingTtlSeconds = await enforceRequestQuota(
+          client,
+          targetConvId,
+          senderId,
+          authz,
+          {
+            additionalMessages: 1,
+            charDelta: countChars(source.content),
+          }
+        );
         const inserted = await client.query<MessageRow>(
           `INSERT INTO messages (
              conversation_id, sender_id, content, message_type, forwarded_from_id, expires_at, disappearing_ttl_seconds
@@ -2759,17 +2822,12 @@ export async function forwardMessage(
         }
 
         const { recipientIds: sendRecipientIds, unhiddenRecipientIds: sendUnhiddenRecipientIds } =
-          await unhideAndListRecipients(client, targetConvId, senderId);
+          await unhideRecipientsAndTouchConversation(client, targetConvId, senderId);
 
         const overallStatus = await insertRecipientStatuses(
           client,
           created.id,
           sendRecipientIds
-        );
-
-        await client.query(
-          `UPDATE conversations SET updated_at = NOW() WHERE id = $1`,
-          [targetConvId]
         );
 
         created.aggregated_status = overallStatus;

@@ -26,7 +26,7 @@ export const listConversationsHandler = asyncHandler(async (req: Request, res: R
   const authUser = getAuthenticatedUser(req);
   const search = String(req.query.search ?? "");
   const page = Number(req.query.page ?? 1);
-  const limit = Number(req.query.limit ?? 20);
+  const limit = Number(req.query.limit ?? 10);
 
   const result = await listUserConversations(authUser.id, search, page, limit);
 

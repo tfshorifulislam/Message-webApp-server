@@ -13,7 +13,7 @@ export const listNotificationsHandler = asyncHandler(
     const authUser = getAuthenticatedUser(req);
     const result = await listNotifications(authUser.id, {
       page: Number(req.query.page ?? 1),
-      limit: Number(req.query.limit ?? 20),
+      limit: Number(req.query.limit ?? 10),
     });
     res.status(200).json({
       success: true,

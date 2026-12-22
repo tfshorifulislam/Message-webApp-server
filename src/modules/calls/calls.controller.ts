@@ -60,7 +60,7 @@ export const listConversationCallsHandler = asyncHandler(async (req: Request, re
     const authUser = getAuthenticatedUser(req);
     const conversationId = String(req.params.conversationId);
     const page = Number(req.query.page ?? 1);
-    const limit = Number(req.query.limit ?? 20);
+    const limit = Number(req.query.limit ?? 10);
 
     const result = await getConversationCalls(
       conversationId,

@@ -19,7 +19,7 @@ import {
 function paginationParams(req: Request) {
   return {
     page: Number(req.query.page ?? 1),
-    limit: Number(req.query.limit ?? 20),
+    limit: Number(req.query.limit ?? 10),
   };
 }
 

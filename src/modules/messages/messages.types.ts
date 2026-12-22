@@ -100,6 +100,8 @@ export interface MessageResponse {
   isForwarded?: boolean;
   /** Client-generated idempotency key echoed back for optimistic reconciliation. */
   clientMessageId?: string | null;
+  /** True when this send was an idempotent retry (no new message inserted). */
+  deduped?: boolean;
   /** Conversation TTL snapshot taken at send time (null = never expires). */
   disappearingTtlSeconds?: number | null;
   /** Server timestamp of the first recipient read, when known. */

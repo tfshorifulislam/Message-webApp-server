@@ -29,7 +29,7 @@ export const getMessagesHandler = asyncHandler(async (req: Request, res: Respons
   const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
   const page = Number(req.query.page ?? 1);
-  const limit = Number(req.query.limit ?? 30);
+  const limit = Number(req.query.limit ?? 10);
   const before =
     typeof req.query.before === "string" && req.query.before.length > 0
       ? req.query.before

@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { MAX_EXCLUDED_TOPICS, MAX_INTERESTS } from "./feed.ranking";
 
-export const MAX_FEED_LIMIT = 50;
+export const MAX_FEED_LIMIT = 10;
 
 export const feedQuerySchema = z.object({
   cursor: z.string().trim().min(1).max(1024).optional(),
-  limit: z.coerce.number().int().min(1).max(MAX_FEED_LIMIT).optional().default(20),
+  limit: z.coerce.number().int().min(1).max(MAX_FEED_LIMIT).optional().default(10),
   type: z.enum(["text", "image", "video", "audio"]).optional(),
   seed: z.string().trim().min(1).max(64).optional(),
 });

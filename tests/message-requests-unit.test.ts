@@ -48,10 +48,11 @@ vi.mock("../src/config/database", () => ({
       return { rows: conv && member ? [{ role: member.role, type: conv.type }] : [] };
     }
     if (
-      sql.includes("SELECT id, conversation_id, sender_id, content, deleted_at FROM messages")
+      sql.includes("FROM messages") &&
+      sql.includes("WHERE id = $1")
     ) {
       const msg = messages.find((m) => m.id === params[0]);
-      return { rows: msg ? [{ ...msg, deleted_at: null }] : [] };
+      return { rows: msg ? [{ ...msg, deleted_at: null, message_type: "text" }] : [] };
     }
     if (
       sql.includes("SELECT user_id FROM conversation_participants WHERE conversation_id = $1")
@@ -70,9 +71,49 @@ vi.mock("../src/config/database", () => ({
         ) => Promise<{ rows: unknown[]; rowCount?: number }>;
       }) => Promise<unknown>
     ) => {
-      const client = {
+const client = {
         query: async (sql: string, params: unknown[] = []) => {
           const normalized = sql.replace(/\s+/g, " ").trim();
+
+          // authorizeConversation (combined authz + snapshot)
+          if (normalized.includes("effective_status") && normalized.includes("JOIN conversation_participants cp")) {
+            const [convId, userId] = params as [string, string];
+            const conv = conversations.get(convId);
+            const member = (participants.get(convId) ?? []).find((p) => p.user_id === userId);
+            if (!conv || !member) return { rows: [] };
+            const rel = conv.relationship_id ? relationships.get(conv.relationship_id) : undefined;
+            const effectiveStatus = rel
+              ? rel.status
+              : conv.request_status === "rejected"
+                ? "blocked"
+                : conv.request_status;
+            return {
+              rows: [{
+                role: member.role,
+                type: conv.type,
+                disappearing_ttl_seconds: (conv as any).disappearing_ttl_seconds ?? null,
+                relationship_id: conv.relationship_id,
+                request_status: conv.request_status,
+                request_initiator_id: conv.request_initiator_id,
+                effective_status: effectiveStatus,
+              }],
+            };
+          }
+
+          // merged unhide + recipients + conversation updated_at
+          if (normalized.includes("recipient_ids") && normalized.includes("WITH unhidden")) {
+            const [convId, senderId] = params as [string, string];
+            return {
+              rows: [{
+                recipient_ids: (participants.get(convId) ?? [])
+                  .filter((p) => p.user_id !== senderId)
+                  .map((p) => p.user_id),
+                unhidden_ids: [],
+                _touched: true,
+              }],
+            };
+          }
+
           if (normalized.includes("FROM conversations") && normalized.includes("FOR UPDATE")) {
             const conv = conversations.get(String(params[0]));
             return { rows: conv ? [conv] : [] };

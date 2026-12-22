@@ -29,7 +29,7 @@ export const listMyAdCampaignsHandler = asyncHandler(
     const result = await listMyAdCampaigns(
       authUser.id,
       Number(req.query.page ?? 1),
-      Number(req.query.limit ?? 20)
+      Number(req.query.limit ?? 10)
     );
     res.status(200).json({ success: true, data: result });
   }
@@ -81,7 +81,7 @@ export const listMyAdPostsHandler = asyncHandler(
     const result = await listMyEligiblePosts(
       authUser.id,
       Number(req.query.page ?? 1),
-      Number(req.query.limit ?? 20)
+      Number(req.query.limit ?? 10)
     );
     res.status(200).json({ success: true, data: result });
   }
@@ -95,7 +95,7 @@ export const listMyAdPostsHandler = asyncHandler(
 export const getSponsoredFeedHandler = asyncHandler(
   async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);
-    const limit = Number(req.query.limit ?? 5);
+    const limit = Number(req.query.limit ?? 10);
     const type = req.query.type;
     const candidates = await fetchSponsoredCandidates(authUser.id, {
       limit,

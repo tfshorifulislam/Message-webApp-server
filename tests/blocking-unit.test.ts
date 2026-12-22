@@ -73,7 +73,8 @@ vi.mock("../src/config/database", () => ({
     }
 
     if (
-      normalized.startsWith("SELECT u.id, u.name, u.username, u.avatar_url, u.bio FROM user_relationships ur")
+      normalized.includes("FROM user_relationships ur") &&
+      normalized.includes("JOIN users u")
     ) {
       const me = String(params[0]);
       const rows: Array<{
@@ -252,6 +253,45 @@ vi.mock("../src/config/database", () => ({
       const client = {
         query: async (sql: string, params: unknown[] = []) => {
           const normalized = sql.replace(/\s+/g, " ").trim();
+
+          // authorizeConversation (combined authz + snapshot)
+          if (normalized.includes("effective_status") && normalized.includes("JOIN conversation_participants cp")) {
+            const [convId, userId] = params as [string, string];
+            const conv = conversations.get(convId);
+            const member = (participants.get(convId) ?? []).find((p) => p.user_id === userId);
+            if (!conv || !member) return { rows: [] };
+            const rel = conv.relationship_id ? relationships.get(conv.relationship_id) : undefined;
+            const effectiveStatus = rel
+              ? rel.status
+              : conv.request_status === "rejected"
+                ? "blocked"
+                : conv.request_status;
+            return {
+              rows: [{
+                role: member.role,
+                type: conv.type,
+                disappearing_ttl_seconds: null,
+                relationship_id: conv.relationship_id,
+                request_status: conv.request_status,
+                request_initiator_id: conv.request_initiator_id,
+                effective_status: effectiveStatus,
+              }],
+            };
+          }
+
+          // merged unhide + recipients + conversation updated_at
+          if (normalized.includes("recipient_ids") && normalized.includes("WITH unhidden")) {
+            const [convId, senderId] = params as [string, string];
+            return {
+              rows: [{
+                recipient_ids: (participants.get(convId) ?? [])
+                  .filter((p) => p.user_id !== senderId)
+                  .map((p) => p.user_id),
+                unhidden_ids: [],
+                _touched: true,
+              }],
+            };
+          }
 
           if (normalized.startsWith("INSERT INTO user_relationships")) {
             const [pairKey, userOneId, userTwoId, blockedBy] = params as [

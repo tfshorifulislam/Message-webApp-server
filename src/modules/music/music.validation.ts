@@ -14,5 +14,5 @@ export const listMusicTracksQuerySchema = z.object({
     .optional()
     .transform((val) => val === true || val === "true"),
   page: z.coerce.number().int().min(1).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(50).optional().default(24),
+  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
 });
