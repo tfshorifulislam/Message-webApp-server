@@ -1,12 +1,22 @@
 import { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
 import config from "./index";
 
+// Prisma Postgres / Neon require TLS. pg only enables SSL when the
+// connection string carries sslmode=... (or PGSSLMODE is set). When
+// neither is present we enable TLS explicitly so the pool never silently
+// falls back to plaintext against an SSL-only endpoint.
+const connectionStringHasSslMode = /sslmode=/i.test(config.databaseUrl);
+const sslConfig = connectionStringHasSslMode
+  ? undefined
+  : { rejectUnauthorized: true };
+
 export const pool = new Pool({
   connectionString: config.databaseUrl,
   max: 15,
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 10000,
   statement_timeout: 5000,
+  ssl: sslConfig,
 });
 
 pool.on("error", (error) => {
@@ -38,7 +48,13 @@ export async function withTransaction<T>(
 }
 
 export async function testDatabaseConnection(): Promise<void> {
-  await pool.query("SELECT 1");
+  try {
+    await pool.query("SELECT 1");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("Database connection test failed:", message);
+    throw error;
+  }
 }
 
 export async function closeDatabasePool(): Promise<void> {

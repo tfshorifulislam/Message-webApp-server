@@ -59,7 +59,7 @@ export const config = {
   nodeEnv,
   isProduction,
   port: Number(process.env.PORT) || 8000,
-  databaseUrl: getRequiredEnv("DATABASE_URL", "DATABASE_URL_POOLED"),
+  databaseUrl: getRequiredEnv("DATABASE_URL_POOLED", "DATABASE_URL"),
   google: {
     clientId: getRequiredEnv("GOOGLE_CLIENT_ID"),
     clientSecret: getRequiredEnv("GOOGLE_CLIENT_SECRET"),
