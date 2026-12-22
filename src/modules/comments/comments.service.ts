@@ -301,7 +301,7 @@ export async function createPostComment(
   const outcome = await withTransaction(async (client) => {
     const postRes = await client.query<PostGateRow>(
       `${POST_GATE_SQL} FOR UPDATE OF s`,
-      [postId]
+      [postId, userId]
     );
     const post = postRes.rows[0];
     if (!post) {
@@ -451,7 +451,7 @@ export async function listPostComments(
   page: number,
   limit: number
 ): Promise<ListPostCommentsResult> {
-  const postRes = await query<PostGateRow>(POST_GATE_SQL, [postId]);
+  const postRes = await query<PostGateRow>(POST_GATE_SQL, [postId, viewerUserId]);
   const post = postRes.rows[0];
   if (!post) {
     throw new AppError("Post not found", 404, "POST_NOT_FOUND");
@@ -502,7 +502,7 @@ export async function listPostCommentReplies(
   page: number,
   limit: number
 ): Promise<ListPostCommentRepliesResult> {
-  const postRes = await query<PostGateRow>(POST_GATE_SQL, [postId]);
+  const postRes = await query<PostGateRow>(POST_GATE_SQL, [postId, viewerUserId]);
   if (!postRes.rows[0]) {
     throw new AppError("Post not found", 404, "POST_NOT_FOUND");
   }
@@ -679,3 +679,5 @@ async function fetchPostCommentCountInTx(
   );
   return Number(res.rows[0]?.comment_count ?? 0);
 }
+
+
