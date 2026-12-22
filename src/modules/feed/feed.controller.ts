@@ -22,7 +22,7 @@ export const getFeedHandler = asyncHandler(
         typeof req.query.cursor === "string" && req.query.cursor.length > 0
           ? req.query.cursor
           : undefined,
-      limit: Number(req.query.limit ?? 10),
+      limit: Number(req.query.limit ?? 20),
       type:
         requestedType === "text" ||
         requestedType === "image" ||
