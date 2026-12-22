@@ -190,7 +190,8 @@ const POST_GATE_SQL = `
   SELECT s.id, s.user_id AS author_id, s.comment_count
   FROM user_statuses s
   JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
-  WHERE s.id = $1 AND s.deleted_at IS NULL AND s.visibility = 'public'
+  WHERE s.id = $1 AND s.deleted_at IS NULL
+    AND (s.visibility = 'public' OR s.user_id = $2)
     AND (s.expires_at IS NULL OR s.expires_at > NOW())
 `;
 
