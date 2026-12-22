@@ -236,6 +236,7 @@ export async function searchUsers(
   searchQuery: string,
   limit: number
 ): Promise<PublicUser[]> {
+  const cappedLimit = Math.max(1, Math.min(Math.trunc(limit) || 10, 10));
   const cleaned = searchQuery.replace(/^@+/, "").trim();
   const blockMap = await getBlockedStatusMapForUser(currentUserId);
 
@@ -244,9 +245,9 @@ export async function searchUsers(
       `SELECT id, name, email, username, avatar_url, bio, verified_until, last_seen, created_at
        FROM users
        WHERE id != $1 AND is_active = TRUE
-       ORDER BY last_seen DESC
-       LIMIT $2`,
-      [currentUserId, limit]
+        ORDER BY last_seen DESC
+        LIMIT $2`,
+      [currentUserId, cappedLimit]
     );
     return result.rows.map((row) =>
       mapPublicUser(row, blockMap.get(row.id), currentUserId)
@@ -262,9 +263,9 @@ export async function searchUsers(
        AND (LOWER(username) LIKE LOWER($2) OR LOWER(name) LIKE LOWER($2))
      ORDER BY
        CASE WHEN LOWER(username) = LOWER($3) THEN 0 ELSE 1 END,
-       name ASC
-     LIMIT $4`,
-    [currentUserId, pattern, cleaned, limit]
+        name ASC
+      LIMIT $4`,
+    [currentUserId, pattern, cleaned, cappedLimit]
   );
 
   return result.rows.map((row) =>

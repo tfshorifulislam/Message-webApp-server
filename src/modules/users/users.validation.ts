@@ -24,7 +24,7 @@ export const updateProfileSchema = z
 
 export const searchUsersQuerySchema = z.object({
   q: z.string().trim().max(100).optional().default(""),
-  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
+  limit: z.coerce.number().int().min(1).optional().default(10),
 });
 
 export const usernameParamSchema = z.object({

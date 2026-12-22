@@ -53,7 +53,7 @@ export const authorizeAvatarUploadHandler = asyncHandler(
 export const searchUsersHandler = asyncHandler(async (req: Request, res: Response) => {
   const authUser = getAuthenticatedUser(req);
   const q = String(req.query.q ?? "");
-  const limit = Number(req.query.limit ?? 10);
+  const limit = Math.min(Math.max(Number(req.query.limit ?? 10) || 10, 1), 10);
   const users = await searchUsers(authUser.id, q, limit);
 
   res.status(200).json({
