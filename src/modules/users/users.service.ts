@@ -339,9 +339,17 @@ export async function updateOwnSettings(
   userId: string,
   partial: Partial<UserPrivacySettings>
 ): Promise<UserPrivacySettings> {
-  const current = await getOwnProfile(userId);
+  const current = await query<{ privacy_settings: unknown }>(
+    `SELECT privacy_settings FROM users WHERE id = $1 AND is_active = TRUE`,
+    [userId]
+  );
+
+  if (!current.rows[0]) {
+    throw new AppError("User not found", 404, "USER_NOT_FOUND");
+  }
+
   const merged = normalizeUserSettings({
-    ...(current.settings ?? DEFAULT_USER_SETTINGS),
+    ...(current.rows[0].privacy_settings ?? DEFAULT_USER_SETTINGS),
     ...partial,
   });
 

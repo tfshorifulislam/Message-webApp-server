@@ -866,12 +866,13 @@ export async function createGroupConversation(
       [convId, currentUserId]
     );
 
-    for (const memberId of uniqueMemberIds) {
+    if (uniqueMemberIds.length > 0) {
       await client.query(
         `INSERT INTO conversation_participants (conversation_id, user_id, role)
-         VALUES ($1, $2, 'member')
+         SELECT $1, user_id, 'member'
+         FROM unnest($2::uuid[]) AS t(user_id)
          ON CONFLICT (conversation_id, user_id) DO NOTHING`,
-        [convId, memberId]
+        [convId, uniqueMemberIds]
       );
     }
 
@@ -1049,12 +1050,13 @@ export async function addGroupParticipants(
   }
 
   await withTransaction(async (client) => {
-    for (const memberId of uniqueIds) {
+    if (uniqueIds.length > 0) {
       await client.query(
         `INSERT INTO conversation_participants (conversation_id, user_id, role)
-         VALUES ($1, $2, 'member')
+         SELECT $1, user_id, 'member'
+         FROM unnest($2::uuid[]) AS t(user_id)
          ON CONFLICT (conversation_id, user_id) DO NOTHING`,
-        [conversationId, memberId]
+        [conversationId, uniqueIds]
       );
     }
 

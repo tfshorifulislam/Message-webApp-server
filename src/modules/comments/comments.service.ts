@@ -170,14 +170,14 @@ async function insertMentions(
   commentId: string,
   users: Array<{ id: string; username: string }>
 ): Promise<void> {
-  for (const user of users) {
-    await client.query(
-      `INSERT INTO post_comment_mentions (comment_id, user_id)
-       VALUES ($1, $2)
-       ON CONFLICT (comment_id, user_id) DO NOTHING`,
-      [commentId, user.id]
-    );
-  }
+  if (users.length === 0) return;
+  await client.query(
+    `INSERT INTO post_comment_mentions (comment_id, user_id)
+     SELECT $1, user_id
+     FROM unnest($2::uuid[]) AS t(user_id)
+     ON CONFLICT (comment_id, user_id) DO NOTHING`,
+    [commentId, users.map((u) => u.id)]
+  );
 }
 
 interface PostGateRow {
@@ -394,16 +394,33 @@ export async function createPostComment(
     recipients.delete(userId);
 
     const createdNotifications: CreatedNotification[] = [];
-    for (const [recipientId, type] of recipients) {
-      const created = await createCommentNotification(client, {
-        recipientId,
-        actorId: userId,
-        type,
-        statusId: postId,
-        commentId,
-      });
-      if (created) {
-        createdNotifications.push({ ...created, recipientId, type });
+    const recipientEntries = Array.from(recipients.entries());
+    if (recipientEntries.length > 0) {
+      const notificationResult = await client.query<{
+        id: string;
+        created_at: Date;
+        recipient_id: string;
+        type: CommentNotificationType;
+      }>(
+        `INSERT INTO notifications (recipient_id, actor_id, type, status_id, comment_id)
+         SELECT t.recipient_id, $2, t.type, $3, $4
+         FROM unnest($1::uuid[], $5::text[]) AS t(recipient_id, type)
+         RETURNING id, created_at, recipient_id, type`,
+        [
+          recipientEntries.map(([r]) => r),
+          userId,
+          postId,
+          commentId,
+          recipientEntries.map(([, t]) => t),
+        ]
+      );
+      for (const row of notificationResult.rows) {
+        createdNotifications.push({
+          id: row.id,
+          createdAt: row.created_at,
+          recipientId: row.recipient_id,
+          type: row.type,
+        });
       }
     }
 

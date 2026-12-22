@@ -1210,9 +1210,10 @@ export async function editMessage(
     conversation_id: string;
     sender_id: string;
     content: string;
+    message_type: MessageContentType;
     deleted_at: Date | null;
   }>(
-    "SELECT id, conversation_id, sender_id, content, deleted_at FROM messages WHERE id = $1",
+    "SELECT id, conversation_id, sender_id, content, message_type, deleted_at FROM messages WHERE id = $1",
     [messageId]
   );
 
@@ -1235,11 +1236,7 @@ export async function editMessage(
     throw new AppError("Cannot edit a deleted message", 400, "MESSAGE_DELETED");
   }
 
-  const typeCheck = await query<{ message_type: MessageContentType }>(
-    "SELECT message_type FROM messages WHERE id = $1",
-    [messageId]
-  );
-  if (typeCheck.rows[0]?.message_type === "voice") {
+  if (message.message_type === "voice") {
     throw new AppError(
       "Voice messages cannot be edited",
       400,
