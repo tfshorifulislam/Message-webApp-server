@@ -42,28 +42,16 @@ export function getGoogleAuthUrl(state: string): string {
   });
 }
 
-export async function verifyGoogleCodeAndGetProfile(
-  code: string
+export async function verifyGoogleIdTokenAndGetProfile(
+  idToken: string
 ): Promise<GoogleUserProfile> {
-  let idToken: string | null | undefined;
-
-  try {
-    const { tokens } = await googleOAuthClient.getToken({
-      code,
-      redirect_uri: googleRedirectUri,
-    });
-    idToken = tokens.id_token;
-  } catch {
-    throw new AppError("Failed to exchange Google authorization code", 401, "GOOGLE_AUTH_FAILED");
-  }
-
-  if (!idToken) {
-    throw new AppError("Google ID token was not returned", 401, "GOOGLE_AUTH_FAILED");
+  if (!idToken || !idToken.trim()) {
+    throw new AppError("Google ID token is required", 400, "MISSING_ID_TOKEN");
   }
 
   try {
     const ticket = await googleOAuthClient.verifyIdToken({
-      idToken,
+      idToken: idToken.trim(),
       audience: config.google.clientId,
     });
 
@@ -86,8 +74,30 @@ export async function verifyGoogleCodeAndGetProfile(
     if (error instanceof AppError) {
       throw error;
     }
-    throw new AppError("Invalid Google ID token", 401, "GOOGLE_AUTH_FAILED");
+    throw new AppError("Invalid or expired Google ID token", 401, "GOOGLE_AUTH_FAILED");
   }
+}
+
+export async function verifyGoogleCodeAndGetProfile(
+  code: string
+): Promise<GoogleUserProfile> {
+  let idToken: string | null | undefined;
+
+  try {
+    const { tokens } = await googleOAuthClient.getToken({
+      code,
+      redirect_uri: googleRedirectUri,
+    });
+    idToken = tokens.id_token;
+  } catch {
+    throw new AppError("Failed to exchange Google authorization code", 401, "GOOGLE_AUTH_FAILED");
+  }
+
+  if (!idToken) {
+    throw new AppError("Google ID token was not returned", 401, "GOOGLE_AUTH_FAILED");
+  }
+
+  return verifyGoogleIdTokenAndGetProfile(idToken);
 }
 
 export async function findOrCreateGoogleUser(

@@ -19,6 +19,7 @@ import {
   getAuthenticatedUserProfile,
   getGoogleAuthUrl,
   verifyGoogleCodeAndGetProfile,
+  verifyGoogleIdTokenAndGetProfile,
 } from "./auth.service";
 
 function isMatchingState(cookieState: string, queryState: string): boolean {
@@ -175,6 +176,23 @@ export const handleGoogleCallback = asyncHandler(async (req: Request, res: Respo
     res.redirect(`${config.frontendUrl}/login?error=${errorCode}`);
   }
 });
+
+export const handleGoogleMobileAuth = asyncHandler(
+  async (req: Request, res: Response) => {
+    const idToken =
+      typeof req.body?.idToken === "string" ? req.body.idToken : "";
+    const profile = await verifyGoogleIdTokenAndGetProfile(idToken);
+    const { user, token } = await findOrCreateGoogleUser(profile);
+
+    res.status(200).json({
+      success: true,
+      data: {
+        token,
+        user,
+      },
+    });
+  }
+);
 
 export const logout = asyncHandler(async (_req: Request, res: Response) => {
   clearAuthCookies(res);
