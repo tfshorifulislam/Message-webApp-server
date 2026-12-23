@@ -1,5 +1,8 @@
+import fs from "fs";
+import path from "path";
 import { PoolClient } from "pg";
 import { closeDatabasePool, pool } from "../config/database";
+import { getOrderedMigrationFiles } from "./migrate";
 
 export const REQUIRED_TABLES = [
   "users",
@@ -43,6 +46,7 @@ export const REQUIRED_TABLES = [
   "payment_method_configs",
 "wallet_deposit_requests",
 "verification_payment_requests",
+  "payment_transaction_registry",
   "schema_migrations",
 ] as const;
 
@@ -1113,6 +1117,18 @@ Important: Send the money first, then submit this form.',
     `,
   },
   {
+    table: "payment_transaction_registry",
+    sql: `
+      CREATE TABLE IF NOT EXISTS payment_transaction_registry (
+        transaction_id VARCHAR(64) PRIMARY KEY,
+        request_type VARCHAR(32) NOT NULL CHECK (
+          request_type IN ('wallet_deposit', 'verification_payment')
+        ),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `,
+  },
+  {
     table: "schema_migrations",
     sql: `
       CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1197,6 +1213,119 @@ export async function initializeDatabaseSchema(options?: {
   } finally {
     client.release();
   }
+}
+
+export const REQUIRED_CRITICAL_COLUMNS: ReadonlyArray<{
+  table: RequiredTableName;
+  column: string;
+}> = [
+  { table: "users", column: "post_edit_date" },
+  { table: "users", column: "post_edit_count" },
+  { table: "users", column: "verified_until" },
+  { table: "users", column: "privacy_settings" },
+  { table: "users", column: "role" },
+  { table: "user_statuses", column: "audio_public_id" },
+  { table: "user_statuses", column: "video_public_id" },
+  { table: "user_statuses", column: "view_count" },
+  { table: "user_statuses", column: "comment_count" },
+  { table: "user_statuses", column: "expires_at" },
+  { table: "user_statuses", column: "deleted_at" },
+  { table: "user_devices", column: "is_revoked" },
+  { table: "payment_transaction_registry", column: "transaction_id" },
+  { table: "payment_transaction_registry", column: "request_type" },
+];
+
+export const REQUIRED_CRITICAL_INDEXES: readonly string[] = [
+  "idx_user_statuses_active_feed",
+  "idx_rate_limit_counters_reset_time",
+  "idx_users_verified_until",
+  "idx_verification_payment_requests_user_created",
+];
+
+export async function verifyDatabaseSchema(options?: {
+  schema?: string;
+  checkMigrations?: boolean;
+}): Promise<{ schema: string; verifiedTables: RequiredTableName[] }> {
+  const schema = options?.schema ?? "public";
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(schema)) {
+    throw new Error(`Invalid PostgreSQL schema name: ${schema}`);
+  }
+
+  const res = await pool.query<{ tablename: string }>(
+    `SELECT tablename
+     FROM pg_tables
+     WHERE schemaname = $1`,
+    [schema]
+  );
+  const existing = new Set(res.rows.map((row) => row.tablename));
+  const missingTables = REQUIRED_TABLES.filter((table) => !existing.has(table));
+
+  if (missingTables.length > 0) {
+    throw new Error(
+      `Database schema verification failed: missing tables (${missingTables.join(", ")}). Run "npm run db:migrate" or "npm run db:init" before starting the server.`
+    );
+  }
+
+  const colRes = await pool.query<{ table_name: string; column_name: string }>(
+    `SELECT table_name, column_name
+     FROM information_schema.columns
+     WHERE table_schema = $1`,
+    [schema]
+  );
+  const existingCols = new Set(
+    colRes.rows.map((r) => `${r.table_name}.${r.column_name}`)
+  );
+  const missingCols = REQUIRED_CRITICAL_COLUMNS.filter(
+    (c) => !existingCols.has(`${c.table}.${c.column}`)
+  ).map((c) => `${c.table}.${c.column}`);
+
+  if (missingCols.length > 0) {
+    throw new Error(
+      `Database schema verification failed: missing critical columns (${missingCols.join(", ")}). Run "npm run db:migrate" before starting the server.`
+    );
+  }
+
+  const idxRes = await pool.query<{ indexname: string }>(
+    `SELECT indexname
+     FROM pg_indexes
+     WHERE schemaname = $1`,
+    [schema]
+  );
+  const existingIndexes = new Set(idxRes.rows.map((r) => r.indexname));
+  const missingIndexes = REQUIRED_CRITICAL_INDEXES.filter(
+    (idx) => !existingIndexes.has(idx)
+  );
+
+  if (missingIndexes.length > 0) {
+    throw new Error(
+      `Database schema verification failed: missing critical indexes (${missingIndexes.join(", ")}). Run "npm run db:migrate" before starting the server.`
+    );
+  }
+
+  if (options?.checkMigrations !== false) {
+    const migrationsDir = path.join(process.cwd(), "database", "migrations");
+    if (fs.existsSync(migrationsDir)) {
+      const expectedMigrations = getOrderedMigrationFiles(migrationsDir);
+      const migRes = await pool.query<{ version: string }>(
+        `SELECT version FROM ${schema === "public" ? "schema_migrations" : `"${schema}".schema_migrations`}`
+      );
+      const appliedMigrations = new Set(migRes.rows.map((r) => r.version));
+      const pendingMigrations = expectedMigrations.filter(
+        (m) => !appliedMigrations.has(m)
+      );
+
+      if (pendingMigrations.length > 0) {
+        throw new Error(
+          `Database schema verification failed: unapplied migrations (${pendingMigrations.join(", ")}). Run "npm run db:migrate" before starting the server.`
+        );
+      }
+    }
+  }
+
+  return {
+    schema,
+    verifiedTables: [...REQUIRED_TABLES],
+  };
 }
 
 let initPromise: Promise<DatabaseInitResult> | null = null;

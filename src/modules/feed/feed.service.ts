@@ -63,7 +63,9 @@ const HISTORY_KIND_WEIGHTS = { like: 1, comment: 1.5, view: 0.4 } as const;
 type FeedCandidateRow = StatusRow & { is_mutual: boolean };
 
 interface RankedEntry {
-  item: FeedItem;
+  row: FeedCandidateRow;
+  feedSource: FeedItem["feedSource"];
+  recommendationReason?: string;
   /** Diversity-adjusted score; this is what the cursor stores. */
   score: number;
   createdAtMs: number;
@@ -603,7 +605,12 @@ async function insertSponsoredItems(args: {
   });
   if (candidates.length === 0) return args.organicItems;
 
-  const scored: Array<{ relevance: number; createdAtMs: number; item: FeedItem }> = [];
+  const scored: Array<{
+    relevance: number;
+    createdAtMs: number;
+    row: StatusRow;
+    campaignId: string;
+  }> = [];
   for (const candidate of candidates) {
     const row = candidate.row;
     const topics = extractStatusTopics({
@@ -632,11 +639,8 @@ async function insertSponsoredItems(args: {
     scored.push({
       relevance,
       createdAtMs: new Date(row.created_at).getTime(),
-      item: {
-        ...(await mapAndSignStatusRow(row)),
-        feedSource: "sponsored",
-        sponsoredCampaignId: candidate.campaignId,
-      },
+      row,
+      campaignId: candidate.campaignId,
     });
   }
 
@@ -644,11 +648,20 @@ async function insertSponsoredItems(args: {
     (a, b) => b.relevance - a.relevance || b.createdAtMs - a.createdAtMs
   );
 
+  const pickedCandidates = scored.slice(0, SPONSORED_PER_PAGE);
+  const signedPicked = await Promise.all(
+    pickedCandidates.map(async (picked) => ({
+      ...(await mapAndSignStatusRow(picked.row)),
+      feedSource: "sponsored" as const,
+      sponsoredCampaignId: picked.campaignId,
+    }))
+  );
+
   const items = [...args.organicItems];
-  for (const picked of scored.slice(0, SPONSORED_PER_PAGE)) {
+  for (const sponsoredItem of signedPicked) {
     // Random varying position, never displacing the first organic post.
     const position = 1 + Math.floor(Math.random() * items.length);
-    items.splice(position, 0, picked.item);
+    items.splice(position, 0, sponsoredItem);
   }
   return items;
 }
@@ -671,17 +684,14 @@ export async function getPersonalizedFeed(
     cursorPosition?.sessionSeed ??
     (cursorPosition ? "v1-default" : options.seed?.trim() || randomBytes(8).toString("hex"));
 
-  const [preferences, candidates, history, reportedAuthorIds] =
-    await Promise.all([
-      getFeedPreferences(userId),
-      fetchFeedCandidates(
-        userId,
-        options.type,
-        cursorPosition?.anchorMs
-      ),
-      fetchViewerHistory(userId),
-      fetchReportedAuthorIds(userId),
-    ]);
+  const [preferences, reportedAuthorIds] = await Promise.all([
+    getFeedPreferences(userId),
+    fetchReportedAuthorIds(userId),
+  ]);
+  const [candidates, history] = await Promise.all([
+    fetchFeedCandidates(userId, options.type, cursorPosition?.anchorMs),
+    fetchViewerHistory(userId),
+  ]);
   const mutualEngagement = await fetchMutualEngagement(
     userId,
     candidates.map((row) => row.id)
@@ -735,13 +745,11 @@ export async function getPersonalizedFeed(
       id: row.id,
       authorId: row.user_id,
       type: row.type,
-      item: {
-        ...(await mapAndSignStatusRow(row)),
-        feedSource: classification.feedSource,
-        ...(classification.recommendationReason
-          ? { recommendationReason: classification.recommendationReason }
-          : {}),
-      },
+      row,
+      feedSource: classification.feedSource,
+      ...(classification.recommendationReason
+        ? { recommendationReason: classification.recommendationReason }
+        : {}),
     });
   }
 
@@ -760,7 +768,15 @@ export async function getPersonalizedFeed(
   const page = visible.slice(0, limit);
   const hasMore = visible.length > limit;
 
-  const organicItems = page.map((entry) => entry.item);
+  const organicItems: FeedItem[] = await Promise.all(
+    page.map(async (entry) => ({
+      ...(await mapAndSignStatusRow(entry.row)),
+      feedSource: entry.feedSource,
+      ...(entry.recommendationReason
+        ? { recommendationReason: entry.recommendationReason }
+        : {}),
+    }))
+  );
   const items =
     organicItems.length > 0
       ? await insertSponsoredItems({

@@ -109,11 +109,14 @@ export const listPublicStatusesHandler = asyncHandler(
 export const listMyStatusesHandler = asyncHandler(
   async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);
-    const items = await listMyStatuses(authUser.id);
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
+    const result = await listMyStatuses(authUser.id, { page, limit });
 
     res.status(200).json({
       success: true,
-      data: items,
+      data: result.items,
+      pagination: result.pagination,
     });
   }
 );

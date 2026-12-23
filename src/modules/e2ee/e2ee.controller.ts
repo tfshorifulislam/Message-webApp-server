@@ -45,7 +45,7 @@ export const revokeDeviceHandler = asyncHandler(
 
 export const getUserPreKeyBundlesHandler = asyncHandler(
   async (req: Request, res: Response) => {
-    getAuthenticatedUser(req);
+    const authUser = getAuthenticatedUser(req);
     const userId = String(req.params.userId);
     const specificDeviceId = req.query.deviceId
       ? Number(req.query.deviceId)
@@ -54,7 +54,8 @@ export const getUserPreKeyBundlesHandler = asyncHandler(
     const bundles = await getPreKeyBundlesForUser(
       userId,
       specificDeviceId,
-      consumePreKey
+      consumePreKey,
+      authUser.id
     );
     res.status(200).json({ success: true, data: bundles });
   }

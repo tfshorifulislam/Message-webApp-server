@@ -1,6 +1,9 @@
 import { Router } from "express";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { authenticate } from "../../middleware/auth.middleware";
+import { PostgresRateLimitStore } from "../../middleware/postgres-rate-limit.store";
 import { validate } from "../../middleware/validate.middleware";
+import { getAuthenticatedUser } from "../../types/auth";
 import {
   getUserPreKeyBundlesHandler,
   listDevicesHandler,
@@ -14,6 +17,30 @@ import {
   replenishPreKeysSchema,
   userIdParamSchema,
 } from "./e2ee.validation";
+
+const e2eeBundleRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  store: new PostgresRateLimitStore("rl:e2ee_bundle:"),
+  keyGenerator: (req) => {
+    try {
+      const requesterId = getAuthenticatedUser(req).id;
+      const targetId = String(req.params.userId || "unknown");
+      return `${requesterId}:${targetId}`;
+    } catch {
+      return ipKeyGenerator(req.ip ?? "anonymous");
+    }
+  },
+  message: {
+    success: false,
+    error: {
+      code: "E2EE_BUNDLE_RATE_LIMIT_EXCEEDED",
+      message: "Too many prekey bundle requests, please try again later",
+    },
+  },
+});
 
 const router = Router();
 router.use(authenticate);
@@ -40,6 +67,7 @@ router.delete(
 
 router.get(
   "/users/:userId/bundle",
+  e2eeBundleRateLimiter,
   validate({ params: userIdParamSchema }),
   getUserPreKeyBundlesHandler
 );

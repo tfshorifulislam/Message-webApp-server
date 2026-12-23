@@ -11,6 +11,23 @@ import { AppError } from "../../utils/app-error";
  */
 export const MAX_DIRECT_ATTACHMENT_BYTES = 10_000_000;
 
+const CLOUDINARY_UPLOAD_TIMEOUT_MS = 30_000;
+const CLOUDINARY_DESTROY_TIMEOUT_MS = 10_000;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export type CloudinaryResourceType = "image" | "video" | "raw";
 
 export interface CloudinaryUploadResult {
@@ -112,10 +129,14 @@ export async function uploadAttachmentToCloudinary(input: {
     cloudName
   )}/${resourceType}/upload`;
 
-  const response = await fetch(endpoint, {
-    method: "POST",
-    body: form,
-  });
+  const response = await fetchWithTimeout(
+    endpoint,
+    {
+      method: "POST",
+      body: form,
+    },
+    CLOUDINARY_UPLOAD_TIMEOUT_MS
+  );
 
   if (!response.ok) {
     const errText = await response.text().catch(() => "");
@@ -338,10 +359,14 @@ export async function uploadPublicImageToCloudinary(input: {
     cloudName
   )}/image/upload`;
 
-  const response = await fetch(endpoint, {
-    method: "POST",
-    body: form,
-  });
+  const response = await fetchWithTimeout(
+    endpoint,
+    {
+      method: "POST",
+      body: form,
+    },
+    CLOUDINARY_UPLOAD_TIMEOUT_MS
+  );
 
   if (!response.ok) {
     const errText = await response.text().catch(() => "");
@@ -406,10 +431,14 @@ export async function deleteCloudinaryAsset(
       cloudName
     )}/${resourceType}/destroy`;
 
-    await fetch(endpoint, {
-      method: "POST",
-      body: form,
-    });
+    await fetchWithTimeout(
+      endpoint,
+      {
+        method: "POST",
+        body: form,
+      },
+      CLOUDINARY_DESTROY_TIMEOUT_MS
+    );
   } catch {
     // Best-effort cleanup; status deletion in DB already succeeded
   }

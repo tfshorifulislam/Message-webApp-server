@@ -54,6 +54,7 @@ import {
   sendPushToUsers,
 } from "../modules/notifications/push.service";
 import { updateLastSeen } from "../modules/users/users.service";
+import { canAccessStatusRoom } from "../modules/statuses/statuses.service";
 import { addOnlineSocket, removeOnlineSocket } from "./presence";
 
 export const SOCKET_EVENTS = {
@@ -113,6 +114,8 @@ export const SOCKET_EVENTS = {
   GROUP_CALL_CAMERA: "group-call:camera",
   GROUP_CALL_END: "group-call:end",
   GROUP_CALL_PARTICIPANT_UPDATE: "group-call:participant-update",
+  STATUS_JOIN: "status:join",
+  STATUS_LEAVE: "status:leave",
 } as const;
 
 const uuidSchema = z.string().uuid();
@@ -260,6 +263,44 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
   socket.on(SOCKET_EVENTS.CONVERSATION_LEAVE, handleLeaveRoom);
   socket.on(SOCKET_EVENTS.GROUP_JOIN, handleJoinRoom);
   socket.on(SOCKET_EVENTS.GROUP_LEAVE, handleLeaveRoom);
+
+  socket.on(
+    SOCKET_EVENTS.STATUS_JOIN,
+    async (payload: { statusId?: string }, ack: unknown) => {
+      const parsed = uuidSchema.safeParse(payload?.statusId);
+      if (!parsed.success) {
+        replyAck(ack, { ok: false, error: "Invalid statusId" });
+        return;
+      }
+      try {
+        const allowed = await canAccessStatusRoom(parsed.data, user.id);
+        if (!allowed) {
+          replyAck(ack, {
+            ok: false,
+            error: "Not authorized to join this status room",
+          });
+          return;
+        }
+        socket.join(`status:${parsed.data}`);
+        replyAck(ack, { ok: true });
+      } catch {
+        replyAck(ack, { ok: false, error: "Failed to join status room" });
+      }
+    }
+  );
+
+  socket.on(
+    SOCKET_EVENTS.STATUS_LEAVE,
+    (payload: { statusId?: string }, ack: unknown) => {
+      const parsed = uuidSchema.safeParse(payload?.statusId);
+      if (!parsed.success) {
+        replyAck(ack, { ok: false, error: "Invalid statusId" });
+        return;
+      }
+      socket.leave(`status:${parsed.data}`);
+      replyAck(ack, { ok: true });
+    }
+  );
 
   socket.on(
     SOCKET_EVENTS.MESSAGE_SEND,

@@ -277,11 +277,67 @@ export async function revokeDevice(
   return revoked;
 }
 
+export async function assertAuthorizedE2eePeer(
+  requesterUserId: string,
+  targetUserId: string
+): Promise<void> {
+  if (requesterUserId === targetUserId) {
+    return;
+  }
+
+  const res = await query<{
+    is_blocked: boolean;
+    has_shared_conversation: boolean;
+    is_mutual: boolean;
+  }>(
+    `SELECT
+       EXISTS (
+         SELECT 1 FROM user_relationships ur
+         WHERE ur.status = 'blocked'
+           AND (
+             (ur.user_one_id = $1 AND ur.user_two_id = $2)
+             OR (ur.user_one_id = $2 AND ur.user_two_id = $1)
+           )
+       ) AS is_blocked,
+       EXISTS (
+         SELECT 1
+         FROM conversation_participants cp1
+         JOIN conversation_participants cp2
+           ON cp2.conversation_id = cp1.conversation_id
+         JOIN conversations c
+           ON c.id = cp1.conversation_id
+         WHERE cp1.user_id = $1
+           AND cp2.user_id = $2
+           AND (c.request_status IS NULL OR c.request_status != 'rejected')
+       ) AS has_shared_conversation,
+       EXISTS (
+         SELECT 1 FROM mutual_friendships mf
+         WHERE (mf.user_a_id = $1 AND mf.user_b_id = $2)
+            OR (mf.user_a_id = $2 AND mf.user_b_id = $1)
+       ) AS is_mutual`,
+    [requesterUserId, targetUserId]
+  );
+
+  const row = res.rows[0];
+  if (!row || row.is_blocked || (!row.has_shared_conversation && !row.is_mutual)) {
+    throw new AppError(
+      "You are not authorized to access this user's encryption bundle",
+      403,
+      "E2EE_PEER_NOT_AUTHORIZED"
+    );
+  }
+}
+
 export async function getPreKeyBundlesForUser(
   targetUserId: string,
   specificDeviceId?: number,
-  consumePreKey = true
+  consumePreKey = true,
+  requesterUserId?: string
 ): Promise<DevicePreKeyBundle[]> {
+  if (requesterUserId) {
+    await assertAuthorizedE2eePeer(requesterUserId, targetUserId);
+  }
+
   return withTransaction(async (client) => {
     const devRes = await client.query<{
       user_id: string;

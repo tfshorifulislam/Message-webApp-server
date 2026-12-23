@@ -246,39 +246,69 @@ async function scheduleJobRetry(job: PushJobRow, error: string): Promise<void> {
   ).catch(() => {});
 }
 
-async function sendChunkToExpo(jobs: PushJobRow[]): Promise<ExpoTicket[] | null> {
+export const EXPO_PUSH_TIMEOUT_MS = 10_000;
+
+async function sendChunkToExpo(
+  jobs: PushJobRow[]
+): Promise<{ tickets: ExpoTicket[] | null; errorReason?: string }> {
   const payloads = jobs.map((job) => ({ to: job.token, ...job.payload }));
-  const response = await fetch(EXPO_PUSH_URL, {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payloads),
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), EXPO_PUSH_TIMEOUT_MS);
 
-  if (!response.ok) return null;
+  try {
+    const response = await fetch(EXPO_PUSH_URL, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payloads),
+      signal: controller.signal,
+    });
 
-  const result = (await response.json().catch(() => null)) as {
-    data?: ExpoTicket[];
-  } | null;
-  if (!Array.isArray(result?.data)) return null;
-  return result.data;
+    if (!response.ok) {
+      const errorReason = `Expo push HTTP ${response.status}`;
+      console.error("[Push] Expo push request returned non-OK status", {
+        status: response.status,
+        jobCount: jobs.length,
+      });
+      return { tickets: null, errorReason };
+    }
+
+    const result = (await response.json().catch(() => null)) as {
+      data?: ExpoTicket[];
+    } | null;
+    if (!Array.isArray(result?.data)) {
+      return { tickets: null, errorReason: "Expo push returned invalid JSON" };
+    }
+    return { tickets: result.data };
+  } catch (error) {
+    const isAbort =
+      error instanceof Error && error.name === "AbortError";
+    const errorReason = isAbort
+      ? `Expo push request timed out after ${EXPO_PUSH_TIMEOUT_MS}ms`
+      : error instanceof Error
+        ? `Expo push network error: ${error.message}`
+        : "Expo push network error";
+    console.error("[Push] Expo push request failed", {
+      timedOut: isAbort,
+      jobCount: jobs.length,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return { tickets: null, errorReason };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function processClaimedJobs(jobs: PushJobRow[]): Promise<void> {
-  let tickets: ExpoTicket[] | null;
-  try {
-    tickets = await sendChunkToExpo(jobs);
-  } catch {
-    tickets = null;
-  }
+  const { tickets, errorReason } = await sendChunkToExpo(jobs);
 
   if (!tickets) {
     // Provider/network failure before acceptance: retry everything with
     // backoff (or dead-letter if exhausted). Nothing is lost.
     for (const job of jobs) {
-      await scheduleJobRetry(job, "Expo push request failed");
+      await scheduleJobRetry(job, errorReason || "Expo push request failed");
     }
     return;
   }

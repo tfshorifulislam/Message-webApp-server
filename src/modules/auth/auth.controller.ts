@@ -6,8 +6,11 @@ import { AppError } from "../../utils/app-error";
 import { asyncHandler } from "../../utils/async-handler";
 import {
   clearAuthCookies,
+  clearMobileRedirectCookie,
   clearOAuthStateCookie,
   setAuthCookies,
+  setCsrfCookie,
+  setMobileRedirectCookie,
   setOAuthStateCookie,
 } from "../../utils/cookies";
 import { signSocketToken } from "../../utils/jwt";
@@ -58,15 +61,9 @@ export const initiateGoogleAuth = asyncHandler(async (req: Request, res: Respons
 
   const redirectUri = req.query.redirectUri;
   if (isAllowedMobileRedirectUri(redirectUri)) {
-    res.cookie(MOBILE_REDIRECT_COOKIE, redirectUri.trim(), {
-      httpOnly: true,
-      secure: config.isProduction,
-      sameSite: "lax",
-      maxAge: 5 * 60 * 1000,
-      path: "/",
-    });
+    setMobileRedirectCookie(res, redirectUri.trim());
   } else {
-    res.clearCookie(MOBILE_REDIRECT_COOKIE, { path: "/" });
+    clearMobileRedirectCookie(res);
   }
 
   console.info("[OAuth] Initiating Google auth", {
@@ -100,7 +97,7 @@ export const handleGoogleCallback = asyncHandler(async (req: Request, res: Respo
   });
 
   clearOAuthStateCookie(res);
-  res.clearCookie(MOBILE_REDIRECT_COOKIE, { path: "/" });
+  clearMobileRedirectCookie(res);
 
   if (typeof error === "string" && error.length > 0) {
     console.warn("[OAuth] Callback denied by user/provider", { requestId, error });
@@ -193,13 +190,7 @@ export const getCurrentAuthUser = asyncHandler(async (req: Request, res: Respons
 
   let csrfToken = req.cookies?.[config.cookie.csrfName];
   if (typeof csrfToken !== "string" || !csrfToken) {
-    csrfToken = crypto.randomBytes(24).toString("hex");
-    res.cookie(config.cookie.csrfName, csrfToken, {
-      secure: config.isProduction,
-      sameSite: "lax",
-      httpOnly: false,
-      path: "/",
-    });
+    csrfToken = setCsrfCookie(res);
   }
 
   res.status(200).json({

@@ -8,7 +8,10 @@ const mockDeleteCloudinaryAsset = vi.fn();
 
 vi.mock("../src/config/database", () => ({
   query: (...args: unknown[]) => mockQuery(...args),
-  withTransaction: vi.fn(),
+  withTransaction: vi.fn(
+    async (fn: (client: { query: typeof mockQuery }) => Promise<unknown>) =>
+      fn({ query: (...args: unknown[]) => mockQuery(...args) })
+  ),
 }));
 
 vi.mock("../src/services/b2", () => ({
@@ -67,7 +70,8 @@ describe("Status B2 Integration (unit)", () => {
 
     const res = await getStatusImageData("status-1");
     expect(mockGetSignedDownloadUrl).toHaveBeenCalledWith(
-      "qmeet/statuses/user-1/img.png"
+      "qmeet/statuses/user-1/img.png",
+      { expiresInSeconds: 604800 }
     );
     expect(res.redirectUrl).toBe(
       "https://s3.us-west-004.backblazeb2.com/qmeet-media/signed-url"
@@ -105,9 +109,11 @@ describe("Status B2 Integration (unit)", () => {
             image_public_id: "qmeet/statuses/user-1/img.png",
             video_public_id: null,
             audio_public_id: null,
+            deleted_at: null,
           },
         ],
       })
+      .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] });
     mockDeleteB2File.mockResolvedValueOnce({ deleted: true });
 
@@ -129,9 +135,11 @@ describe("Status B2 Integration (unit)", () => {
             image_public_id: "qmeet/statuses/legacy-cloudinary-id",
             video_public_id: null,
             audio_public_id: null,
+            deleted_at: null,
           },
         ],
       })
+      .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] });
     mockDeleteB2File.mockRejectedValueOnce(new Error("B2 not found"));
 
@@ -153,9 +161,11 @@ describe("Status B2 Integration (unit)", () => {
             image_public_id: null,
             video_public_id: "qmeet/statuses/user-1/vid.mp4",
             audio_public_id: "qmeet/statuses/user-1/aud.mp3",
+            deleted_at: null,
           },
         ],
       })
+      .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] });
     mockDeleteB2File.mockResolvedValue({ deleted: true });
 

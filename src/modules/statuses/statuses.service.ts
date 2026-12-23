@@ -24,6 +24,7 @@ import {
   getSignedUploadUrl as getB2SignedUploadUrl,
   getWorkerFileUrl,
   isB2Configured,
+  isValidB2MediaUrl,
   uploadAudio as uploadAudioToB2,
   uploadImage as uploadImageToB2,
   uploadVideo as uploadVideoToB2,
@@ -47,13 +48,22 @@ import {
   B2VideoStatusUploadAuth,
   B2AudioStatusUploadAuth,
 } from "./statuses.types";
-export const MAX_STATUS_IMAGE_BYTES = 4 * 1024 * 1024;
-export const MAX_STATUS_VIDEO_BYTES = 25 * 1024 * 1024;
-export const MAX_STATUS_VIDEO_DURATION_SECONDS = 60;
-export const MAX_STATUS_AUDIO_BYTES = 5 * 1024 * 1024;
-export const MAX_STATUS_AUDIO_DURATION_SECONDS = 300;
-const MAX_TEXT_STATUS_LENGTH = 300;
-const MAX_STATUS_CAPTION_LENGTH = 300;
+import {
+  MAX_STATUS_AUDIO_BYTES,
+  MAX_STATUS_AUDIO_DURATION_SECONDS,
+  MAX_STATUS_CAPTION_LENGTH,
+  MAX_STATUS_IMAGE_BYTES,
+  MAX_STATUS_VIDEO_BYTES,
+  MAX_STATUS_VIDEO_DURATION_SECONDS,
+  MAX_TEXT_STATUS_LENGTH,
+} from "./statuses.limits";
+export {
+  MAX_STATUS_AUDIO_BYTES,
+  MAX_STATUS_AUDIO_DURATION_SECONDS,
+  MAX_STATUS_IMAGE_BYTES,
+  MAX_STATUS_VIDEO_BYTES,
+  MAX_STATUS_VIDEO_DURATION_SECONDS,
+};
 const DEFAULT_STATUS_BG = "#1f2c34";
 // Media access tokens issued to the Cloudflare Worker are short-lived so an
 // outstanding token cannot be reused long after a status is deleted or expires.
@@ -251,14 +261,6 @@ export interface StatusRow {
   mt_play_count?: number | null;
 }
 
-function safeHostname(url: string): string {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return "unknown";
-  }
-}
-
 async function buildMediaUrl(
   key: string,
   userId: string,
@@ -267,19 +269,9 @@ async function buildMediaUrl(
   try {
     const base = getWorkerFileUrl(key);
     const token = signMediaToken({ sub: userId, key });
-    const url = `${base}?token=${encodeURIComponent(token)}`;
-    console.log(
-      `[media-diag] worker-url ok hostname=${safeHostname(url)}`
-    );
-    return url;
+    return `${base}?token=${encodeURIComponent(token)}`;
   } catch {
-    const fallback = await getB2SignedDownloadUrl(key, options);
-    console.log(
-      `[media-diag] worker-url failed b2-fallback hostname=${safeHostname(
-        fallback
-      )}`
-    );
-    return fallback;
+    return getB2SignedDownloadUrl(key, options);
   }
 }
 
@@ -296,10 +288,6 @@ export async function mapAndSignStatusRow(row: StatusRow): Promise<StatusItem> {
     item.imageUrl = await buildMediaUrl(row.image_public_id, row.user_id, {
       expiresInSeconds: STATUS_MEDIA_EXPIRY_SECONDS,
     });
-  } else if (
-    row.image_url?.includes("res.cloudinary.com")
-  ) {
-    console.log("[media-diag] skipped cloudinary-hosted media");
   }
 
   if (
@@ -310,10 +298,6 @@ export async function mapAndSignStatusRow(row: StatusRow): Promise<StatusItem> {
     item.videoUrl = await buildMediaUrl(row.video_public_id, row.user_id, {
       expiresInSeconds: STATUS_MEDIA_EXPIRY_SECONDS,
     });
-  } else if (
-    item.videoUrl?.includes("res.cloudinary.com")
-  ) {
-    console.log("[media-diag] skipped cloudinary-hosted media");
   }
 
   if (
@@ -324,10 +308,6 @@ export async function mapAndSignStatusRow(row: StatusRow): Promise<StatusItem> {
     item.audioUrl = await buildMediaUrl(row.audio_public_id, row.user_id, {
       expiresInSeconds: STATUS_MEDIA_EXPIRY_SECONDS,
     });
-  } else if (
-    item.audioUrl?.includes("res.cloudinary.com")
-  ) {
-    console.log("[media-diag] skipped cloudinary-hosted media");
   }
   return item;
 }
@@ -468,6 +448,16 @@ async function resolveValidatedMusicSelection(
 const ACTIVE_STATUS_WHERE = "(s.expires_at IS NULL OR s.expires_at > NOW())";
 const MAX_DAILY_POSTS = 3;
 
+const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export function getNextDhakaMidnightIso(now: Date = new Date()): string {
+  const dhakaNowMs = now.getTime() + DHAKA_OFFSET_MS;
+  const currentDhakaMidnightUtcMs =
+    Math.floor(dhakaNowMs / DAY_MS) * DAY_MS - DHAKA_OFFSET_MS;
+  return new Date(currentDhakaMidnightUtcMs + DAY_MS).toISOString();
+}
+
 async function assertDailyPostLimitNotReached(
   client: PoolClient,
   userId: string
@@ -484,14 +474,11 @@ async function assertDailyPostLimitNotReached(
   );
 
   if ((countRes.rows[0]?.count ?? 0) >= MAX_DAILY_POSTS) {
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    tomorrow.setHours(0, 0, 0, 0);
     throw new AppError(
       "Daily posting limit of 3 posts reached. You can post again tomorrow.",
       429,
       "DAILY_POST_LIMIT_REACHED",
-      { nextAvailableAt: tomorrow.toISOString() }
+      { nextAvailableAt: getNextDhakaMidnightIso() }
     );
   }
 }
@@ -639,39 +626,45 @@ export async function createImageStatus(
     input.musicEndSeconds
   );
 
-  const inserted = await withTransaction(async (client) => {
-    await assertDailyPostLimitNotReached(client, userId);
-    const res = await client.query<{ id: string }>(
-      `INSERT INTO user_statuses (
-         user_id,
-         type,
-         text_content,
-         image_public_id,
-         image_url,
-         image_mime_type,
-         image_byte_size,
-         visibility,
-         music_track_id,
-         music_start_seconds,
-         music_end_seconds
-       )
-        VALUES ($1, 'image', $2, $3, $4, $5, $6, 'public', $7, $8, $9)
-        RETURNING id`,
-      [
-        userId,
-        caption,
-        b2Upload.key,
-        b2Upload.url,
-        "image/webp",
-        b2Upload.sizeBytes,
-        music?.trackId ?? null,
-        music?.startSeconds ?? null,
-        music?.endSeconds ?? null,
-      ]
-    );
-    await syncStatusHashtags(client, res.rows[0].id, caption);
-    return res;
-  });
+  let inserted: { rows: Array<{ id: string }> };
+  try {
+    inserted = await withTransaction(async (client) => {
+      await assertDailyPostLimitNotReached(client, userId);
+      const res = await client.query<{ id: string }>(
+        `INSERT INTO user_statuses (
+           user_id,
+           type,
+           text_content,
+           image_public_id,
+           image_url,
+           image_mime_type,
+           image_byte_size,
+           visibility,
+           music_track_id,
+           music_start_seconds,
+           music_end_seconds
+         )
+          VALUES ($1, 'image', $2, $3, $4, $5, $6, 'public', $7, $8, $9)
+          RETURNING id`,
+        [
+          userId,
+          caption,
+          b2Upload.key,
+          b2Upload.url,
+          "image/webp",
+          b2Upload.sizeBytes,
+          music?.trackId ?? null,
+          music?.startSeconds ?? null,
+          music?.endSeconds ?? null,
+        ]
+      );
+      await syncStatusHashtags(client, res.rows[0].id, caption);
+      return res;
+    });
+  } catch (error) {
+    await deleteB2File(b2Upload.key).catch(() => {});
+    throw error;
+  }
 
   if (music) {
     void incrementMusicTrackPlayCount(music.trackId).catch(() => {});
@@ -796,8 +789,21 @@ export async function listPublicStatuses(options: {
   };
 }
 
-export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
-  const rowsRes = await query<StatusRow>(
+export const DEFAULT_MY_STATUSES_LIMIT = 20;
+export const MAX_MY_STATUSES_LIMIT = 50;
+
+export async function listMyStatuses(
+  userId: string,
+  options?: { page?: number; limit?: number }
+): Promise<PaginatedStatuses> {
+  const page = Math.max(1, options?.page ?? 1);
+  const limit = Math.min(
+    MAX_MY_STATUSES_LIMIT,
+    Math.max(1, options?.limit ?? DEFAULT_MY_STATUSES_LIMIT)
+  );
+  const offset = (page - 1) * limit;
+
+  const rowsRes = await query<StatusRow & { total_count?: number }>(
     `SELECT
        s.id,
        s.user_id,
@@ -845,18 +851,32 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
        s.view_count,
-       EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me
+       EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me,
+       COUNT(*) OVER()::int AS total_count
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
      LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
        WHERE s.user_id = $1
          AND s.deleted_at IS NULL
          AND ${ACTIVE_STATUS_WHERE}
-       ORDER BY s.created_at DESC`,
-    [userId]
+       ORDER BY s.created_at DESC
+       LIMIT $2 OFFSET $3`,
+    [userId, limit, offset]
   );
 
-  return Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
+  const total = Number(rowsRes.rows[0]?.total_count ?? 0);
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const items = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
+
+  return {
+    items,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages,
+    },
+  };
 }
 
 export async function getStatusById(
@@ -1275,6 +1295,16 @@ export async function createVideoStatus(
     );
   }
 
+  if (
+    typeof token.maxBytes === "number" &&
+    input.bytes > token.maxBytes
+  ) {
+    throw new AppError(
+      "Uploaded video exceeds the authorized byte size",
+      400,
+      "INVALID_VIDEO_UPLOAD_TOKEN"
+    );
+  }
   const normalizedMime = normalizeStatusVideoMimeType(input.mimeType);
   if (input.bytes <= 0 || input.bytes > MAX_STATUS_VIDEO_BYTES) {
     throw new AppError(
@@ -1315,46 +1345,66 @@ export async function createVideoStatus(
     );
   }
 
-  const insertedId = await withTransaction(async (client) => {
-    await assertDailyPostLimitNotReached(client, userId);
-    const inserted = await client.query<{ id: string }>(
-      `INSERT INTO user_statuses (
-         user_id,
-         type,
-         text_content,
-         video_public_id,
-         video_url,
-         video_mime_type,
-         video_byte_size,
-         video_duration_seconds,
-         video_width,
-         video_height,
-         visibility,
-         music_track_id,
-         music_start_seconds,
-         music_end_seconds
-       )
-        VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', $10, $11, $12)
-        RETURNING id`,
-      [
-        userId,
-        caption,
-        expectedB2PublicId,
-        input.secureUrl,
-        normalizedMime,
-        input.bytes,
-        input.durationSeconds,
-        input.width,
-        input.height,
-        music?.trackId ?? null,
-        music?.startSeconds ?? null,
-        music?.endSeconds ?? null,
-      ]
+  if (!isValidB2MediaUrl(input.secureUrl, expectedB2PublicId)) {
+    throw new AppError(
+      "Video URL must be a valid Backblaze B2 HTTPS URL for the authorized upload",
+      400,
+      "INVALID_VIDEO_URL"
     );
+  }
 
-    await syncStatusHashtags(client, inserted.rows[0].id, caption);
-    return inserted.rows[0].id;
-  });
+  const canonicalVideoUrl = isB2Configured()
+    ? getPublicFileUrl(expectedB2PublicId)
+    : input.secureUrl;
+
+  let insertedId: string;
+  try {
+    insertedId = await withTransaction(async (client) => {
+      await assertDailyPostLimitNotReached(client, userId);
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO user_statuses (
+           user_id,
+           type,
+           text_content,
+           video_public_id,
+           video_url,
+           video_mime_type,
+           video_byte_size,
+           video_duration_seconds,
+           video_width,
+           video_height,
+           visibility,
+           music_track_id,
+           music_start_seconds,
+           music_end_seconds
+         )
+          VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', $10, $11, $12)
+          RETURNING id`,
+        [
+          userId,
+          caption,
+          expectedB2PublicId,
+          canonicalVideoUrl,
+          normalizedMime,
+          input.bytes,
+          input.durationSeconds,
+          input.width,
+          input.height,
+          music?.trackId ?? null,
+          music?.startSeconds ?? null,
+          music?.endSeconds ?? null,
+        ]
+      );
+
+      await syncStatusHashtags(client, inserted.rows[0].id, caption);
+      return inserted.rows[0].id;
+    });
+  } catch (error) {
+    if (isB2Configured()) {
+      await deleteB2File(expectedB2PublicId).catch(() => {});
+    }
+    throw error;
+  }
 
   if (music) {
     void incrementMusicTrackPlayCount(music.trackId).catch(() => {});
@@ -1448,6 +1498,16 @@ export async function createAudioStatus(
     );
   }
 
+  if (
+    typeof token.maxBytes === "number" &&
+    input.bytes > token.maxBytes
+  ) {
+    throw new AppError(
+      "Uploaded audio exceeds the authorized byte size",
+      400,
+      "INVALID_AUDIO_UPLOAD_TOKEN"
+    );
+  }
   const normalizedMime = normalizeStatusAudioMetadata(
     input.mimeType,
     input.fileName
@@ -1494,38 +1554,58 @@ export async function createAudioStatus(
         )
     : null;
 
-  const insertedId = await withTransaction(async (client) => {
-    await assertDailyPostLimitNotReached(client, userId);
-    const inserted = await client.query<{ id: string }>(
-      `INSERT INTO user_statuses (
-         user_id,
-         type,
-         text_content,
-         audio_public_id,
-         audio_url,
-         audio_mime_type,
-         audio_byte_size,
-         audio_duration_seconds,
-         audio_waveform,
-         visibility
-       )
-        VALUES ($1, 'audio', $2, $3, $4, $5, $6, $7, $8::jsonb, 'public')
-        RETURNING id`,
-      [
-        userId,
-        caption,
-        expectedB2PublicId,
-        input.secureUrl,
-        normalizedMime,
-        input.bytes,
-        input.durationSeconds,
-        waveform ? JSON.stringify(waveform) : null,
-      ]
+  if (!isValidB2MediaUrl(input.secureUrl, expectedB2PublicId)) {
+    throw new AppError(
+      "Audio URL must be a valid Backblaze B2 HTTPS URL for the authorized upload",
+      400,
+      "INVALID_AUDIO_URL"
     );
+  }
 
-    await syncStatusHashtags(client, inserted.rows[0].id, caption);
-    return inserted.rows[0].id;
-  });
+  const canonicalAudioUrl = isB2Configured()
+    ? getPublicFileUrl(expectedB2PublicId)
+    : input.secureUrl;
+
+  let insertedId: string;
+  try {
+    insertedId = await withTransaction(async (client) => {
+      await assertDailyPostLimitNotReached(client, userId);
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO user_statuses (
+           user_id,
+           type,
+           text_content,
+           audio_public_id,
+           audio_url,
+           audio_mime_type,
+           audio_byte_size,
+           audio_duration_seconds,
+           audio_waveform,
+           visibility
+         )
+          VALUES ($1, 'audio', $2, $3, $4, $5, $6, $7, $8::jsonb, 'public')
+          RETURNING id`,
+        [
+          userId,
+          caption,
+          expectedB2PublicId,
+          canonicalAudioUrl,
+          normalizedMime,
+          input.bytes,
+          input.durationSeconds,
+          waveform ? JSON.stringify(waveform) : null,
+        ]
+      );
+
+      await syncStatusHashtags(client, inserted.rows[0].id, caption);
+      return inserted.rows[0].id;
+    });
+  } catch (error) {
+    if (isB2Configured()) {
+      await deleteB2File(expectedB2PublicId).catch(() => {});
+    }
+    throw error;
+  }
 
   return getStatusById(insertedId, userId);
 }
@@ -1546,6 +1626,34 @@ export async function sharePublicStatus(
     status,
     conversationIds: uniqueTargets,
   };
+}
+
+export async function canAccessStatusRoom(
+  statusId: string,
+  viewerUserId: string
+): Promise<boolean> {
+  const res = await query<{ ok: number }>(
+    `SELECT 1 AS ok
+     FROM user_statuses s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.id = $1
+       AND s.deleted_at IS NULL
+       AND ${ACTIVE_STATUS_WHERE}
+       AND u.is_active = TRUE
+       AND (s.visibility = 'public' OR s.user_id = $2)
+       AND NOT EXISTS (
+         SELECT 1 FROM user_relationships ur
+         WHERE ur.status = 'blocked'
+           AND (
+             (ur.user_one_id = $2 AND ur.user_two_id = s.user_id)
+             OR (ur.user_one_id = s.user_id AND ur.user_two_id = $2)
+           )
+       )
+     LIMIT 1`,
+    [statusId, viewerUserId]
+  );
+
+  return Boolean(res.rows[0]);
 }
 
 export async function toggleStatusLoveReaction(
@@ -1624,12 +1732,18 @@ export async function toggleStatusLoveReaction(
   const reactionCount = Number(summary.rows[0]?.reaction_count ?? 0);
   const reactedByMe = Boolean(summary.rows[0]?.reacted_by_me);
 
-  getSocketIO()?.emit("status:reaction:updated", {
-    statusId,
-    reactionCount,
-    userId,
-    reacted: reactedByMe,
-  });
+  const io = getSocketIO();
+  if (io) {
+    const targetRooms = Array.from(
+      new Set([`user:${status.userId}`, `user:${userId}`, `status:${statusId}`])
+    );
+    io.to(targetRooms).emit("status:reaction:updated", {
+      statusId,
+      reactionCount,
+      userId,
+      reacted: reactedByMe,
+    });
+  }
 
   if (createdNotification) {
     getSocketIO()?.to(`user:${status.userId}`).emit("notification:new", {

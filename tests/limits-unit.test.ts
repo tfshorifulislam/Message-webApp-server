@@ -314,6 +314,7 @@ vi.mock("../src/config", () => ({
 
 vi.mock("../src/services/b2", () => ({
   isB2Configured: () => true,
+  deleteFile: vi.fn(async () => ({ deleted: true })),
   uploadImage: vi.fn(() => ({
     key: "qmeet/statuses/user-1/img.png",
     url: "https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/user-1/img.png",
@@ -334,38 +335,41 @@ import {
   sendFriendshipRequest,
 } from "../src/modules/friendships/friendships.service";
 
-describe("Daily Post Limit (max 5 per Bangladesh calendar day)", () => {
+describe("Daily Post Limit (max 3 per Bangladesh calendar day)", () => {
   beforeEach(() => {
     state.now = new Date("2026-12-16T10:00:00.000Z"); // 16:00 Asia/Dhaka
     state.posts = [];
   });
 
-  it("allows 5 posts across mixed types and rejects the 6th with exact message", async () => {
-    for (let i = 0; i < 3; i++) {
-      await createImageStatus("user-1", {
-        fileBuffer: Buffer.from("img"),
-        fileName: `img-${i}.png`,
-        mimeType: "image/png",
-      });
-    }
+  it("allows 3 posts across mixed types and rejects the 4th with exact message", async () => {
+    await createImageStatus("user-1", {
+      fileBuffer: Buffer.from("img"),
+      fileName: "img-0.png",
+      mimeType: "image/png",
+      caption: "Image caption 0",
+    });
     await createTextStatus("user-1", { textContent: "Text 1" });
     await createTextStatus("user-1", { textContent: "Text 2" });
 
     await expect(
-      createTextStatus("user-1", { textContent: "6th post" })
+      createTextStatus("user-1", { textContent: "4th post" })
     ).rejects.toMatchObject({
-      message: "Today's post limit reached",
+      message: "Daily posting limit of 3 posts reached. You can post again tomorrow.",
       statusCode: 429,
+      code: "DAILY_POST_LIMIT_REACHED",
     });
   });
 
   it("resets the limit at 12:00 AM Bangladesh time (Asia/Dhaka)", async () => {
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 3; i++) {
       await createTextStatus("user-1", { textContent: `Post ${i}` });
     }
     await expect(
-      createTextStatus("user-1", { textContent: "6th" })
-    ).rejects.toMatchObject({ message: "Today's post limit reached" });
+      createTextStatus("user-1", { textContent: "4th" })
+    ).rejects.toMatchObject({
+      message: "Daily posting limit of 3 posts reached. You can post again tomorrow.",
+      statusCode: 429,
+    });
 
     // Advance to 18:01 UTC = 00:01 Asia/Dhaka next day
     state.now = new Date("2026-12-16T18:01:00.000Z");
@@ -380,21 +384,21 @@ describe("Daily Post Limit (max 5 per Bangladesh calendar day)", () => {
       createTextStatus("user-1", { textContent: "   " })
     ).rejects.toMatchObject({ code: "EMPTY_STATUS_TEXT" });
 
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 3; i++) {
       await createTextStatus("user-1", { textContent: `Post ${i}` });
     }
-    expect(state.posts).toHaveLength(5);
+    expect(state.posts).toHaveLength(3);
   });
 
-  it("prevents concurrent requests from exceeding 5 successful posts", async () => {
+  it("prevents concurrent requests from exceeding 3 successful posts", async () => {
     const results = await Promise.allSettled(
-      Array.from({ length: 8 }, (_, i) =>
+      Array.from({ length: 6 }, (_, i) =>
         createTextStatus("user-1", { textContent: `Concurrent ${i}` })
       )
     );
     const fulfilled = results.filter((r) => r.status === "fulfilled");
     const rejected = results.filter((r) => r.status === "rejected");
-    expect(fulfilled).toHaveLength(5);
+    expect(fulfilled).toHaveLength(3);
     expect(rejected).toHaveLength(3);
   });
 });
@@ -489,6 +493,7 @@ describe("Daily Post Edit Limit (max 5 per Bangladesh calendar day)", () => {
       fileBuffer: Buffer.from("img"),
       fileName: "photo.png",
       mimeType: "image/png",
+      caption: "Initial caption",
     });
 
     // Failed edits (empty text / non-owner) do not consume quota.

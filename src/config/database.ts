@@ -18,12 +18,21 @@ const sslConfig = connectionStringHasSslMode
   ? undefined
   : { rejectUnauthorized: true };
 
+function parsePositiveIntEnv(name: string, fallback: number, max?: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  const rounded = Math.floor(parsed);
+  return max !== undefined ? Math.min(rounded, max) : rounded;
+}
+
 export const pool = new Pool({
   connectionString: config.databaseUrl,
-  max: 15,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 10000,
-  statement_timeout: 5000,
+  max: parsePositiveIntEnv("PG_POOL_MAX", 15, 50),
+  idleTimeoutMillis: parsePositiveIntEnv("PG_IDLE_TIMEOUT_MS", 30000),
+  connectionTimeoutMillis: parsePositiveIntEnv("PG_CONNECTION_TIMEOUT_MS", 10000),
+  statement_timeout: parsePositiveIntEnv("PG_STATEMENT_TIMEOUT_MS", 5000),
   ssl: sslConfig,
 });
 

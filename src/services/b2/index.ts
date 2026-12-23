@@ -7,6 +7,7 @@ export {
   getSignedDownloadUrl,
   getSignedUploadUrl,
   getWorkerFileUrl,
+  isValidB2MediaUrl,
   uploadAudio,
   uploadImage,
   uploadVideo,

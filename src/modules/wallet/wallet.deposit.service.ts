@@ -1,4 +1,4 @@
-import { pool, query } from "../../config/database";
+import { pool, query, withTransaction } from "../../config/database";
 import { AppError } from "../../utils/app-error";
 import { creditWalletBalance, toPoisha } from "./wallet.service";
 import type {
@@ -183,14 +183,21 @@ export async function createDepositRequest(
   }
 
   try {
-    const res = await query<DepositRequestRow>(
-      `INSERT INTO wallet_deposit_requests
-         (user_id, amount_poisha, payment_method, transaction_id)
-       VALUES ($1, $2, $3, $4)
-       RETURNING ${DEPOSIT_SELECT}`,
-      [userId, amountPoisha, input.paymentMethod, transactionId]
-    );
-    return mapDepositRow(res.rows[0]);
+    return await withTransaction(async (client) => {
+      await client.query(
+        `INSERT INTO payment_transaction_registry (transaction_id, request_type)
+         VALUES ($1, 'wallet_deposit')`,
+        [transactionId]
+      );
+      const res = await client.query<DepositRequestRow>(
+        `INSERT INTO wallet_deposit_requests
+           (user_id, amount_poisha, payment_method, transaction_id)
+         VALUES ($1, $2, $3, $4)
+         RETURNING ${DEPOSIT_SELECT}`,
+        [userId, amountPoisha, input.paymentMethod, transactionId]
+      );
+      return mapDepositRow(res.rows[0]);
+    });
   } catch (error) {
     if (
       error &&

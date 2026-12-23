@@ -1,4 +1,4 @@
-import { pool, query } from "../../config/database";
+import { pool, query, withTransaction } from "../../config/database";
 import { AppError } from "../../utils/app-error";
 import { listDepositPaymentMethods } from "../wallet/wallet.deposit.service";
 import type { DepositPaymentMethodInfo } from "../wallet/wallet.deposit.types";
@@ -148,23 +148,22 @@ export async function createVerificationPaymentRequest(
     );
   }
 
-  const depositReuse = await query<{ id: string }>(
-    "SELECT id FROM wallet_deposit_requests WHERE transaction_id = $1",
-    [transactionId]
-  );
-  if (depositReuse.rows[0]) {
-    throw duplicateTransactionError();
-  }
-
   try {
-    const res = await query<VerificationPaymentRow>(
-      `INSERT INTO verification_payment_requests
-         (user_id, amount_poisha, payment_method, transaction_id)
-       VALUES ($1, $2, $3, $4)
-       RETURNING ${VERIFICATION_PAYMENT_SELECT}`,
-      [userId, VERIFICATION_PAYMENT_AMOUNT_POISHA, input.paymentMethod, transactionId]
-    );
-    return mapVerificationPaymentRow(res.rows[0]);
+    return await withTransaction(async (client) => {
+      await client.query(
+        `INSERT INTO payment_transaction_registry (transaction_id, request_type)
+         VALUES ($1, 'verification_payment')`,
+        [transactionId]
+      );
+      const res = await client.query<VerificationPaymentRow>(
+        `INSERT INTO verification_payment_requests
+           (user_id, amount_poisha, payment_method, transaction_id)
+         VALUES ($1, $2, $3, $4)
+         RETURNING ${VERIFICATION_PAYMENT_SELECT}`,
+        [userId, VERIFICATION_PAYMENT_AMOUNT_POISHA, input.paymentMethod, transactionId]
+      );
+      return mapVerificationPaymentRow(res.rows[0]);
+    });
   } catch (error) {
     if (
       error &&

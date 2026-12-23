@@ -22,6 +22,13 @@ import {
   PaginatedCalls,
 } from "./calls.types";
 
+/**
+ * In-memory active call session store.
+ *
+ * Single-instance limitation: active 1:1 call signaling state lives in
+ * process memory (no Redis). On server restart, `cleanupStaleCallsOnStartup`
+ * marks any orphaned DB rows from the previous process as `failed`.
+ */
 const activeCallsById = new Map<string, ActiveCallSession>();
 const activeCallByUser = new Map<string, string>();
 
@@ -209,6 +216,49 @@ export function clearActiveCallsForConversation(conversationId: string): void {
   }
     }
   }
+}
+
+export function clearAllActiveCallSessions(): void {
+  for (const session of activeCallsById.values()) {
+    if (session.ringTimeoutTimer) clearTimeout(session.ringTimeoutTimer);
+    if (session.disconnectTimer) clearTimeout(session.disconnectTimer);
+  }
+  activeCallsById.clear();
+  activeCallByUser.clear();
+}
+
+/**
+ * Marks any calls left in `ringing` or `accepted` from a prior server process
+ * as `failed` so users are not permanently stuck in stale active calls after
+ * a crash or restart.
+ */
+export async function cleanupStaleCallsOnStartup(): Promise<number> {
+  clearAllActiveCallSessions();
+  const res = await query<{ id: string }>(
+    `UPDATE calls
+     SET status = 'failed',
+         ended_at = COALESCE(ended_at, NOW()),
+         duration_seconds = CASE
+           WHEN started_at IS NOT NULL
+             THEN GREATEST(0, EXTRACT(EPOCH FROM (NOW() - started_at))::int)
+           ELSE 0
+         END
+     WHERE status IN ('ringing', 'accepted')
+     RETURNING id`
+  );
+
+  const staleIds = res.rows.map((r) => r.id);
+  if (staleIds.length > 0) {
+    await query(
+      `UPDATE call_participants
+       SET left_at = COALESCE(left_at, NOW())
+       WHERE call_id = ANY($1::uuid[])
+         AND left_at IS NULL`,
+      [staleIds]
+    ).catch(() => {});
+  }
+
+  return staleIds.length;
 }
 
 registerConversationCleanupHook(clearActiveCallsForConversation);

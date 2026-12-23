@@ -2,7 +2,11 @@ import http from "http";
 import app from "./app";
 import config from "./config";
 import { closeDatabasePool, logDatabaseConfig, testDatabaseConnection } from "./config/database";
-import { ensureDatabaseInitialized } from "./database/init";
+import { ensureDatabaseInitialized, verifyDatabaseSchema } from "./database/init";
+import {
+  cleanupStaleCallsOnStartup,
+  clearAllActiveCallSessions,
+} from "./modules/calls/calls.service";
 import {
   startDisappearingCleanupJob,
   stopDisappearingCleanupJob,
@@ -12,13 +16,25 @@ import {
   stopPushDeliveryWorker,
 } from "./modules/notifications/push.service";
 import { initializeSocketServer } from "./sockets";
+import { clearAllOnlineUsers } from "./sockets/presence";
+
+const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 async function startServer(): Promise<void> {
   logDatabaseConfig();
   await testDatabaseConnection();
   console.log("Connected to PostgreSQL database.");
 
-  await ensureDatabaseInitialized();
+  if (process.env.RUN_DB_INIT_ON_STARTUP === "true") {
+    await ensureDatabaseInitialized();
+  } else {
+    await verifyDatabaseSchema();
+  }
+
+  const cleanedStaleCalls = await cleanupStaleCallsOnStartup();
+  if (cleanedStaleCalls > 0) {
+    console.info(`[Calls] Cleaned up ${cleanedStaleCalls} stale call(s) on startup.`);
+  }
 
   const httpServer = http.createServer(app);
   const io = initializeSocketServer(httpServer);
@@ -29,15 +45,51 @@ async function startServer(): Promise<void> {
     console.log(`Callink server listening on ${config.backendUrl} (port ${config.port})`);
   });
 
-  const shutdown = async (signal: string) => {
-    console.log(`Received ${signal}. Shutting down gracefully...`);
-    stopDisappearingCleanupJob();
-    stopPushDeliveryWorker();
-    io.close();
-    httpServer.close(async () => {
-      await closeDatabasePool();
-      process.exit(0);
-    });
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (signal: string): Promise<void> => {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
+
+    shutdownPromise = (async () => {
+      console.log(`Received ${signal}. Shutting down gracefully...`);
+      const forceTimer = setTimeout(() => {
+        console.error("Graceful shutdown timed out; forcing exit.");
+        process.exit(1);
+      }, SHUTDOWN_TIMEOUT_MS);
+      forceTimer.unref?.();
+
+      let exitCode = 0;
+      try {
+        stopDisappearingCleanupJob();
+        stopPushDeliveryWorker();
+        clearAllActiveCallSessions();
+        clearAllOnlineUsers();
+
+        io.disconnectSockets(true);
+        await new Promise<void>((resolve) => {
+          io.close(() => resolve());
+        });
+
+        await new Promise<void>((resolve, reject) => {
+          httpServer.close((err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+          httpServer.closeAllConnections?.();
+        });
+
+        await closeDatabasePool();
+      } catch (error) {
+        console.error("Error during graceful shutdown:", error);
+        exitCode = 1;
+      } finally {
+        clearTimeout(forceTimer);
+        process.exit(exitCode);
+      }
+    })();
+
+    return shutdownPromise;
   };
 
   process.on("SIGINT", () => void shutdown("SIGINT"));

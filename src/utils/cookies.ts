@@ -46,15 +46,11 @@ function getBaseCookieOptions(): CookieOptions {
   };
 }
 
-export function setAuthCookies(res: Response, token: string): string {
+const MOBILE_REDIRECT_COOKIE = "callink_oauth_mobile_redirect";
+
+export function setCsrfCookie(res: Response): string {
   const maxAge = parseDurationToMs(config.jwt.expiresIn);
   const csrfToken = crypto.randomBytes(24).toString("hex");
-
-  res.cookie(config.cookie.authName, token, {
-    ...getBaseCookieOptions(),
-    httpOnly: true,
-    maxAge,
-  });
 
   res.cookie(config.cookie.csrfName, csrfToken, {
     ...getBaseCookieOptions(),
@@ -63,6 +59,36 @@ export function setAuthCookies(res: Response, token: string): string {
   });
 
   return csrfToken;
+}
+
+export function setAuthCookies(res: Response, token: string): string {
+  const maxAge = parseDurationToMs(config.jwt.expiresIn);
+
+  res.cookie(config.cookie.authName, token, {
+    ...getBaseCookieOptions(),
+    httpOnly: true,
+    maxAge,
+  });
+
+  return setCsrfCookie(res);
+}
+
+export function setMobileRedirectCookie(
+  res: Response,
+  redirectUri: string
+): void {
+  res.cookie(MOBILE_REDIRECT_COOKIE, redirectUri, {
+    ...getBaseCookieOptions(),
+    httpOnly: true,
+    maxAge: 5 * 60 * 1000,
+  });
+}
+
+export function clearMobileRedirectCookie(res: Response): void {
+  res.clearCookie(MOBILE_REDIRECT_COOKIE, {
+    ...getBaseCookieOptions(),
+    httpOnly: true,
+  });
 }
 
 export function clearAuthCookies(res: Response): void {

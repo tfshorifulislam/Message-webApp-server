@@ -29,6 +29,7 @@ import {
   createTextStatusSchema,
   createVideoStatusSchema,
   editStatusCaptionSchema,
+  listMyStatusesQuerySchema,
   listStatusReactionsQuerySchema,
   listStatusesQuerySchema,
   shareStatusSchema,
@@ -46,7 +47,11 @@ router.get(
   listPublicStatusesHandler
 );
 
-router.get("/me", listMyStatusesHandler);
+router.get(
+  "/me",
+  validate({ query: listMyStatusesQuerySchema }),
+  listMyStatusesHandler
+);
 
 // Active-Day summary for the Home story strip. Registered before
 // "/:statusId" so "days" is never parsed as a status id.

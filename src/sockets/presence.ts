@@ -1,3 +1,10 @@
+/**
+ * In-memory WebSocket presence store.
+ *
+ * Single-instance limitation: online presence is tracked in process memory
+ * rather than Redis, so presence is scoped to a single Node.js instance and
+ * resets on server restart.
+ */
 const onlineUsers = new Map<string, Set<string>>();
 
 export function addOnlineSocket(userId: string, socketId: string): boolean {
@@ -35,4 +42,8 @@ export function isUserOnline(userId: string): boolean {
 
 export function getOnlineUserIds(): string[] {
   return Array.from(onlineUsers.keys());
+}
+
+export function clearAllOnlineUsers(): void {
+  onlineUsers.clear();
 }

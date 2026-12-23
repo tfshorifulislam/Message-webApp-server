@@ -1,17 +1,33 @@
 import { z } from "zod";
+import { isValidB2MediaUrl } from "../../services/b2";
+import {
+  MAX_STATUS_AUDIO_BYTES,
+  MAX_STATUS_AUDIO_DURATION_MINUTES,
+  MAX_STATUS_AUDIO_DURATION_SECONDS,
+  MAX_STATUS_AUDIO_MB,
+  MAX_STATUS_CAPTION_LENGTH,
+  MAX_STATUS_VIDEO_BYTES,
+  MAX_STATUS_VIDEO_DURATION_SECONDS,
+  MAX_STATUS_VIDEO_MB,
+  MAX_TEXT_STATUS_LENGTH,
+} from "./statuses.limits";
+
+export {
+  MAX_STATUS_AUDIO_BYTES,
+  MAX_STATUS_AUDIO_DURATION_SECONDS,
+  MAX_STATUS_CAPTION_LENGTH,
+  MAX_STATUS_VIDEO_BYTES,
+  MAX_STATUS_VIDEO_DURATION_SECONDS,
+  MAX_TEXT_STATUS_LENGTH,
+};
 
 function isValidStatusMediaUrl(url: string): boolean {
-  if (!url) return false;
-  if (url.includes("backblazeb2.com")) return true;
-  return false;
+  return isValidB2MediaUrl(url);
 }
 
 export const statusIdParamSchema = z.object({
   statusId: z.string().uuid("Invalid status ID"),
 });
-
-export const MAX_TEXT_STATUS_LENGTH = 300;
-export const MAX_STATUS_CAPTION_LENGTH = 300;
 
 export const editStatusCaptionSchema = z
   .object({
@@ -79,6 +95,17 @@ export const listStatusesQuerySchema = z.object({
     .transform((val) => val === true || val === "true"),
 });
 
+export const listMyStatusesQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).optional().default(1),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .default(20)
+    .transform((val) => Math.min(val, 50)),
+});
+
 export const shareStatusSchema = z.object({
   conversationIds: z
     .array(z.string().uuid("Invalid conversation ID"))
@@ -95,9 +122,6 @@ export const listStatusReactionsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(10).optional().default(10),
 });
 
-export const MAX_STATUS_VIDEO_BYTES = 15 * 1024 * 1024;
-export const MAX_STATUS_VIDEO_DURATION_SECONDS = 30;
-
 export const authorizeVideoStatusSchema = z.object({
   fileName: z.string().trim().min(1).max(255),
   mimeType: z.string().trim().min(1).max(120),
@@ -105,13 +129,16 @@ export const authorizeVideoStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Video file cannot be empty")
-    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 15 MB"),
+    .max(
+      MAX_STATUS_VIDEO_BYTES,
+      `Optimized video exceeds maximum size of ${MAX_STATUS_VIDEO_MB} MB`
+    ),
   durationSeconds: z.coerce
     .number()
     .positive("Video duration must be greater than 0")
     .max(
       MAX_STATUS_VIDEO_DURATION_SECONDS,
-      "Video duration cannot exceed 30 seconds"
+      `Video duration cannot exceed ${MAX_STATUS_VIDEO_DURATION_SECONDS} seconds`
     ),
 });
 
@@ -129,13 +156,16 @@ export const createVideoStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Video file cannot be empty")
-    .max(MAX_STATUS_VIDEO_BYTES, "Optimized video exceeds maximum size of 15 MB"),
+    .max(
+      MAX_STATUS_VIDEO_BYTES,
+      `Optimized video exceeds maximum size of ${MAX_STATUS_VIDEO_MB} MB`
+    ),
   durationSeconds: z.coerce
     .number()
     .positive("Video duration must be greater than 0")
     .max(
       MAX_STATUS_VIDEO_DURATION_SECONDS,
-      "Video duration cannot exceed 30 seconds"
+      `Video duration cannot exceed ${MAX_STATUS_VIDEO_DURATION_SECONDS} seconds`
     ),
   width: z.coerce.number().int().min(1).max(10000),
   height: z.coerce.number().int().min(1).max(10000),
@@ -150,9 +180,6 @@ export const createVideoStatusSchema = z.object({
   musicEndSeconds: z.coerce.number().int().min(1).optional(),
 });
 
-export const MAX_STATUS_AUDIO_BYTES = 3 * 1024 * 1024;
-export const MAX_STATUS_AUDIO_DURATION_SECONDS = 180;
-
 export const authorizeAudioStatusSchema = z.object({
   fileName: z.string().trim().min(1).max(255),
   mimeType: z.string().trim().min(1).max(120),
@@ -160,13 +187,16 @@ export const authorizeAudioStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Audio file cannot be empty")
-    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 3 MB"),
+    .max(
+      MAX_STATUS_AUDIO_BYTES,
+      `Audio file exceeds maximum size of ${MAX_STATUS_AUDIO_MB} MB`
+    ),
   durationSeconds: z.coerce
     .number()
     .positive("Audio duration must be greater than 0")
     .max(
       MAX_STATUS_AUDIO_DURATION_SECONDS,
-      "Audio duration cannot exceed 3 minutes"
+      `Audio duration cannot exceed ${MAX_STATUS_AUDIO_DURATION_MINUTES} minutes`
     ),
 });
 
@@ -184,13 +214,16 @@ export const createAudioStatusSchema = z.object({
     .number()
     .int()
     .min(1, "Audio file cannot be empty")
-    .max(MAX_STATUS_AUDIO_BYTES, "Audio file exceeds maximum size of 3 MB"),
+    .max(
+      MAX_STATUS_AUDIO_BYTES,
+      `Audio file exceeds maximum size of ${MAX_STATUS_AUDIO_MB} MB`
+    ),
   durationSeconds: z.coerce
     .number()
     .positive("Audio duration must be greater than 0")
     .max(
       MAX_STATUS_AUDIO_DURATION_SECONDS,
-      "Audio duration cannot exceed 3 minutes"
+      `Audio duration cannot exceed ${MAX_STATUS_AUDIO_DURATION_MINUTES} minutes`
     ),
   mimeType: z.string().trim().min(1).max(120),
   fileName: z.string().trim().min(1).max(255).optional(),

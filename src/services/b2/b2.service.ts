@@ -8,7 +8,7 @@ import {
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { getB2Client } from "./b2.client";
-import { B2StorageError, getB2Config } from "./b2.config";
+import { B2StorageError, getB2Config, isB2Configured } from "./b2.config";
 import type {
   B2DeleteResult,
   B2DownloadResult,
@@ -272,6 +272,106 @@ export function getWorkerFileUrl(key: string): string {
     .map((segment) => encodeURIComponent(segment))
     .join("/");
   return `${config.workerMediaUrl}/${encodedKey}`;
+}
+
+const B2_HOST_REGEX = /^(?:s3\.[a-z0-9-]+\.backblazeb2\.com|f\d+\.backblazeb2\.com)$/i;
+
+/**
+ * Validates that a URL is a canonical HTTPS Backblaze B2 URL for this bucket
+ * (when B2 is configured) or a genuine Backblaze B2 S3/friendly host (when
+ * unconfigured in unit tests). Never trusts arbitrary substring matches.
+ */
+export function isValidB2MediaUrl(
+  rawUrl: string,
+  expectedKey?: string
+): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") {
+    return false;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+
+  // Reject raw path-traversal segments before URL normalization collapses them.
+  const rawPathBeforeNormalization = rawUrl
+    .trim()
+    .replace(/^[a-z]+:\/\/[^/?#]*/i, "")
+    .split(/[?#]/)[0];
+  if (
+    rawPathBeforeNormalization
+      .split("/")
+      .some((seg) => seg === "." || seg === ".." || seg === "%2e%2e" || seg === "%2E%2E")
+  ) {
+    return false;
+  }
+
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== ""
+  ) {
+    return false;
+  }
+
+  const rawSegments = parsed.pathname.split("/").filter(Boolean);
+  if (rawSegments.length < 2) {
+    return false;
+  }
+
+  let decodedSegments: string[];
+  try {
+    decodedSegments = rawSegments.map((seg) => decodeURIComponent(seg));
+  } catch {
+    return false;
+  }
+
+  if (decodedSegments.some((seg) => seg === "." || seg === ".." || seg === "")) {
+    return false;
+  }
+
+  const normalizedExpectedKey = expectedKey
+    ? expectedKey.trim().replace(/^\/+/, "")
+    : undefined;
+
+  if (isB2Configured()) {
+    const cfg = getB2Config();
+    let endpointUrl: URL;
+    try {
+      endpointUrl = new URL(cfg.endpoint);
+    } catch {
+      return false;
+    }
+
+    if (parsed.origin !== endpointUrl.origin) {
+      return false;
+    }
+
+    const [bucketSegment, ...keySegments] = decodedSegments;
+    if (bucketSegment !== cfg.bucketName || keySegments.length === 0) {
+      return false;
+    }
+
+    const objectKey = keySegments.join("/");
+    if (normalizedExpectedKey && objectKey !== normalizedExpectedKey) {
+      return false;
+    }
+    return true;
+  }
+
+  if (!B2_HOST_REGEX.test(parsed.hostname)) {
+    return false;
+  }
+
+  if (normalizedExpectedKey) {
+    const objectKey = decodedSegments.slice(1).join("/");
+    return objectKey === normalizedExpectedKey;
+  }
+
+  return true;
 }
 
 /**

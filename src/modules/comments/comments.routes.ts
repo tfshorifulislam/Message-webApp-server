@@ -1,6 +1,7 @@
 import express, { Router } from "express";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { authenticate } from "../../middleware/auth.middleware";
+import { PostgresRateLimitStore } from "../../middleware/postgres-rate-limit.store";
 import { validate } from "../../middleware/validate.middleware";
 import { getAuthenticatedUser } from "../../types/auth";
 import {
@@ -25,6 +26,7 @@ const commentCreateRateLimiter = rateLimit({
   max: 30,
   standardHeaders: true,
   legacyHeaders: false,
+  store: new PostgresRateLimitStore("rl:comment_create:"),
   keyGenerator: (req) => {
     try {
       return getAuthenticatedUser(req).id;
