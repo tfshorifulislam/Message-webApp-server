@@ -177,6 +177,9 @@ async function verifyMediaJwt(token, secret) {
   return payload;
 }
 
+
+
+
 /* ------------------------------------------------------------------ */
 /* AWS SigV4 signing for S3-compatible GET                            */
 /* ------------------------------------------------------------------ */
@@ -327,6 +330,9 @@ async function handleRequest(request, env) {
       headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
     });
   }
+
+
+
 
   // Decode each segment safely inside a try/catch so malformed percent
   // encoding always returns HTTP 400 instead of an unhandled Worker error.
