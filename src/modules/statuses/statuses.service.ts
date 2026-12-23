@@ -4,6 +4,7 @@ import { config } from "../../config";
 import { signMediaToken } from "../../utils/jwt";
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
+import { syncStatusHashtags } from "./hashtags.helper";
 import { AppError } from "../../utils/app-error";
 import {
   isVerifiedUntilActive,
@@ -525,7 +526,7 @@ export async function createTextStatus(
 
   const inserted = await withTransaction(async (client) => {
     await assertDailyPostLimitNotReached(client, userId);
-    return client.query<{ id: string }>(
+    const res = await client.query<{ id: string }>(
       `INSERT INTO user_statuses (
          user_id, type, text_content, background_color, visibility,
          music_track_id, music_start_seconds, music_end_seconds
@@ -541,6 +542,8 @@ export async function createTextStatus(
         music?.endSeconds ?? null,
       ]
     );
+    await syncStatusHashtags(client, res.rows[0].id, trimmed);
+    return res;
   });
 
   if (music) {
@@ -631,7 +634,7 @@ export async function createImageStatus(
 
   const inserted = await withTransaction(async (client) => {
     await assertDailyPostLimitNotReached(client, userId);
-    return client.query<{ id: string }>(
+    const res = await client.query<{ id: string }>(
       `INSERT INTO user_statuses (
          user_id,
          type,
@@ -659,6 +662,8 @@ export async function createImageStatus(
         music?.endSeconds ?? null,
       ]
     );
+    await syncStatusHashtags(client, res.rows[0].id, caption);
+    return res;
   });
 
   if (music) {
@@ -1000,12 +1005,17 @@ export async function deleteOwnStatus(
     );
   }
 
-  await query(
-    `UPDATE user_statuses
-     SET deleted_at = NOW()
-     WHERE id = $1 AND user_id = $2`,
-    [statusId, userId]
-  );
+  await withTransaction(async (client) => {
+    await client.query(
+      `UPDATE user_statuses
+       SET deleted_at = NOW()
+       WHERE id = $1 AND user_id = $2`,
+      [statusId, userId]
+    );
+    await client.query(`DELETE FROM status_hashtags WHERE status_id = $1`, [
+      statusId,
+    ]);
+  });
 
   if (row.image_public_id) {
     if (row.image_public_id.startsWith("qmeet/statuses/")) {
@@ -1144,6 +1154,7 @@ export async function editOwnStatusCaption(
        WHERE id = $2 AND user_id = $3 AND deleted_at IS NULL`,
       [nextTextContent, statusId, userId]
     );
+    await syncStatusHashtags(client, statusId, nextTextContent);
 
     const quotaUpdateRes = await client.query<{
       post_edit_date: string;
@@ -1327,6 +1338,7 @@ export async function createVideoStatus(
       ]
     );
 
+    await syncStatusHashtags(client, inserted.rows[0].id, caption);
     return inserted.rows[0].id;
   });
 
@@ -1490,6 +1502,7 @@ export async function createAudioStatus(
       ]
     );
 
+    await syncStatusHashtags(client, inserted.rows[0].id, caption);
     return inserted.rows[0].id;
   });
 

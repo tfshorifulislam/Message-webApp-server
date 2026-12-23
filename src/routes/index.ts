@@ -17,6 +17,7 @@ import {
   messagesRouter,
 } from "../modules/messages/messages.routes";
 import statusesRoutes from "../modules/statuses/statuses.routes";
+import searchRoutes from "../modules/search/search.routes";
 import musicRoutes from "../modules/music/music.routes";
 import usersRoutes from "../modules/users/users.routes";
 
@@ -39,6 +40,7 @@ router.use("/subscription", subscriptionRoutes);
 router.use("/wallet", walletRoutes);
 router.use("/notifications", notificationsRoutes);
 router.use("/statuses", statusesRoutes);
+router.use("/search", searchRoutes);
 router.use("/posts", commentsRoutes);
 router.use("/music", musicRoutes);
 

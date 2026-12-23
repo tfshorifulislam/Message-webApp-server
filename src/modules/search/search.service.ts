@@ -1,0 +1,463 @@
+import { query } from "../../config/database";
+import {
+  isVerifiedUntilActive,
+  verifiedUntilToIso,
+} from "../subscription/verified-status";
+import {
+  mapAndSignStatusRow,
+  type StatusRow,
+} from "../statuses/statuses.service";
+import type { StatusItem } from "../statuses/statuses.types";
+
+export type SearchTabType = "top" | "people" | "posts" | "hashtags";
+
+export interface SearchPersonItem {
+  id: string;
+  name: string;
+  username: string;
+  avatarUrl: string | null;
+  bio: string | null;
+  isVerified: boolean;
+  verifiedUntil: string | null;
+}
+
+export interface SearchHashtagItem {
+  id: string;
+  name: string;
+  postCount: number;
+}
+
+export interface SearchPagination {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+  hasMore: boolean;
+}
+
+export interface UnifiedSearchResult {
+  query: string;
+  type: SearchTabType;
+  people: SearchPersonItem[];
+  posts: StatusItem[];
+  hashtags: SearchHashtagItem[];
+  pagination: SearchPagination;
+}
+
+export interface HashtagPostsResult {
+  hashtag: string;
+  items: StatusItem[];
+  pagination: SearchPagination;
+}
+
+const ACTIVE_STATUS_WHERE = "(s.expires_at IS NULL OR s.expires_at > NOW())";
+
+const NOT_BLOCKED_USER_PREDICATE = (viewerParam: string, targetExpr: string) => `
+  NOT EXISTS (
+    SELECT 1 FROM user_relationships ur
+    WHERE ur.status = 'blocked'
+      AND (
+        (ur.user_one_id = ${viewerParam} AND ur.user_two_id = ${targetExpr})
+        OR (ur.user_one_id = ${targetExpr} AND ur.user_two_id = ${viewerParam})
+      )
+  )
+`;
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+function normalizeHashtagToken(raw: string): string {
+  return raw.replace(/^#+/, "").trim().toLowerCase();
+}
+
+function mapPersonRow(row: {
+  id: string;
+  name: string;
+  username: string;
+  avatar_url: string | null;
+  bio: string | null;
+  verified_until: Date | null;
+}): SearchPersonItem {
+  return {
+    id: row.id,
+    name: row.name,
+    username: row.username,
+    avatarUrl: row.avatar_url,
+    bio: row.bio,
+    isVerified: isVerifiedUntilActive(row.verified_until),
+    verifiedUntil: verifiedUntilToIso(row.verified_until),
+  };
+}
+
+function buildPagination(
+  page: number,
+  limit: number,
+  total: number
+): SearchPagination {
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  return {
+    page,
+    limit,
+    total,
+    totalPages,
+    hasMore: page < totalPages,
+  };
+}
+
+const STATUS_PROJECTION = `
+  s.id, s.user_id, s.type, s.text_content, s.background_color,
+  s.image_public_id, s.image_url, s.image_mime_type, s.image_byte_size,
+  s.video_public_id, s.video_url, s.video_mime_type, s.video_byte_size,
+  s.video_duration_seconds, s.video_width, s.video_height,
+  s.audio_public_id, s.audio_url, s.audio_mime_type, s.audio_byte_size,
+  s.audio_duration_seconds, s.audio_waveform,
+  s.visibility, s.expires_at, s.created_at,
+  s.music_track_id, s.music_start_seconds, s.music_end_seconds,
+  mt.title AS mt_title,
+  mt.artist AS mt_artist,
+  mt.language AS mt_language,
+  mt.genre AS mt_genre,
+  mt.mood AS mt_mood,
+  mt.duration_seconds AS mt_duration_seconds,
+  mt.audio_url AS mt_audio_url,
+  mt.cover_image_url AS mt_cover_image_url,
+  mt.license_type AS mt_license_type,
+  mt.source AS mt_source,
+  mt.is_trending AS mt_is_trending,
+  mt.play_count AS mt_play_count,
+  u.name AS author_name,
+  u.username AS author_username,
+  u.avatar_url AS author_avatar_url,
+  u.verified_until AS author_verified_until,
+  (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+  s.comment_count,
+  s.view_count,
+  EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me
+`;
+
+async function searchPeople(
+  viewerUserId: string,
+  rawQuery: string,
+  page: number,
+  limit: number
+): Promise<{ items: SearchPersonItem[]; total: number }> {
+  const cleaned = rawQuery.replace(/^[@#]+/, "").trim();
+  if (!cleaned) return { items: [], total: 0 };
+
+  const pattern = `%${escapeLikePattern(cleaned)}%`;
+  const offset = (page - 1) * limit;
+  const blockedFilter = NOT_BLOCKED_USER_PREDICATE("$1", "u.id");
+
+  const [rowsRes, countRes] = await Promise.all([
+    query<{
+      id: string;
+      name: string;
+      username: string;
+      avatar_url: string | null;
+      bio: string | null;
+      verified_until: Date | null;
+    }>(
+      `SELECT u.id, u.name, u.username, u.avatar_url, u.bio, u.verified_until
+       FROM users u
+       WHERE u.id <> $1
+         AND u.is_active = TRUE
+         AND ${blockedFilter}
+         AND (LOWER(u.username) LIKE LOWER($2) ESCAPE '\\' OR LOWER(u.name) LIKE LOWER($2) ESCAPE '\\')
+       ORDER BY
+         CASE WHEN LOWER(u.username) = LOWER($3) THEN 0
+              WHEN LOWER(u.username) LIKE LOWER($4) ESCAPE '\\' THEN 1
+              ELSE 2
+         END,
+         u.name ASC
+       LIMIT $5 OFFSET $6`,
+      [
+        viewerUserId,
+        pattern,
+        cleaned,
+        `${escapeLikePattern(cleaned)}%`,
+        limit,
+        offset,
+      ]
+    ),
+    query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count
+       FROM users u
+       WHERE u.id <> $1
+         AND u.is_active = TRUE
+         AND ${blockedFilter}
+         AND (LOWER(u.username) LIKE LOWER($2) ESCAPE '\\' OR LOWER(u.name) LIKE LOWER($2) ESCAPE '\\')`,
+      [viewerUserId, pattern]
+    ),
+  ]);
+
+  return {
+    items: rowsRes.rows.map(mapPersonRow),
+    total: Number(countRes.rows[0]?.count ?? 0),
+  };
+}
+
+async function searchPosts(
+  viewerUserId: string,
+  rawQuery: string,
+  page: number,
+  limit: number
+): Promise<{ items: StatusItem[]; total: number }> {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return { items: [], total: 0 };
+
+  const offset = (page - 1) * limit;
+  const blockedFilter = NOT_BLOCKED_USER_PREDICATE("$1", "s.user_id");
+  const isHashtagQuery = trimmed.startsWith("#");
+
+  if (isHashtagQuery) {
+    const tag = normalizeHashtagToken(trimmed);
+    if (!tag) return { items: [], total: 0 };
+    return getPostsByHashtag(viewerUserId, tag, page, limit);
+  }
+
+  const pattern = `%${escapeLikePattern(trimmed)}%`;
+  const tagCandidate = normalizeHashtagToken(trimmed);
+
+  const whereClause = `
+    s.deleted_at IS NULL
+    AND s.visibility = 'public'
+    AND ${ACTIVE_STATUS_WHERE}
+    AND u.is_active = TRUE
+    AND ${blockedFilter}
+    AND (
+      s.text_content ILIKE $2 ESCAPE '\\'
+      OR EXISTS (
+        SELECT 1
+        FROM status_hashtags sh
+        JOIN hashtags h ON h.id = sh.hashtag_id
+        WHERE sh.status_id = s.id AND h.name = $3
+      )
+    )
+  `;
+
+  const [rowsRes, countRes] = await Promise.all([
+    query<StatusRow>(
+      `SELECT ${STATUS_PROJECTION}
+       FROM user_statuses s
+       JOIN users u ON u.id = s.user_id
+       LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
+       WHERE ${whereClause}
+       ORDER BY s.created_at DESC
+       LIMIT $4 OFFSET $5`,
+      [viewerUserId, pattern, tagCandidate, limit, offset]
+    ),
+    query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count
+       FROM user_statuses s
+       JOIN users u ON u.id = s.user_id
+       WHERE ${whereClause}`,
+      [viewerUserId, pattern, tagCandidate]
+    ),
+  ]);
+
+  const items = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
+  return {
+    items,
+    total: Number(countRes.rows[0]?.count ?? 0),
+  };
+}
+
+async function searchHashtags(
+  viewerUserId: string,
+  rawQuery: string,
+  page: number,
+  limit: number
+): Promise<{ items: SearchHashtagItem[]; total: number }> {
+  const cleaned = normalizeHashtagToken(rawQuery);
+  if (!cleaned) return { items: [], total: 0 };
+
+  const pattern = `%${escapeLikePattern(cleaned)}%`;
+  const prefixPattern = `${escapeLikePattern(cleaned)}%`;
+  const offset = (page - 1) * limit;
+  const blockedFilter = NOT_BLOCKED_USER_PREDICATE("$1", "s.user_id");
+
+  const [rowsRes, countRes] = await Promise.all([
+    query<{ id: string; name: string; post_count: number }>(
+      `SELECT
+         h.id,
+         h.name,
+         COUNT(s.id)::int AS post_count
+       FROM hashtags h
+       JOIN status_hashtags sh ON sh.hashtag_id = h.id
+       JOIN user_statuses s ON s.id = sh.status_id
+         AND s.deleted_at IS NULL
+         AND s.visibility = 'public'
+         AND ${ACTIVE_STATUS_WHERE}
+       JOIN users u ON u.id = s.user_id
+         AND u.is_active = TRUE
+         AND ${blockedFilter}
+       WHERE h.name LIKE $2 ESCAPE '\\'
+       GROUP BY h.id, h.name
+       HAVING COUNT(s.id) > 0
+       ORDER BY
+         CASE WHEN h.name = $3 THEN 0
+              WHEN h.name LIKE $4 ESCAPE '\\' THEN 1
+              ELSE 2
+         END,
+         COUNT(s.id) DESC,
+         h.name ASC
+       LIMIT $5 OFFSET $6`,
+      [viewerUserId, pattern, cleaned, prefixPattern, limit, offset]
+    ),
+    query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count
+       FROM (
+         SELECT h.id
+         FROM hashtags h
+         JOIN status_hashtags sh ON sh.hashtag_id = h.id
+         JOIN user_statuses s ON s.id = sh.status_id
+           AND s.deleted_at IS NULL
+           AND s.visibility = 'public'
+           AND ${ACTIVE_STATUS_WHERE}
+         JOIN users u ON u.id = s.user_id
+           AND u.is_active = TRUE
+           AND ${blockedFilter}
+         WHERE h.name LIKE $2 ESCAPE '\\'
+         GROUP BY h.id
+       ) sub`,
+      [viewerUserId, pattern]
+    ),
+  ]);
+
+  return {
+    items: rowsRes.rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      postCount: Number(r.post_count ?? 0),
+    })),
+    total: Number(countRes.rows[0]?.count ?? 0),
+  };
+}
+
+export async function getPostsByHashtag(
+  viewerUserId: string,
+  rawTag: string,
+  page: number,
+  limit: number
+): Promise<HashtagPostsResult & { total: number }> {
+  const tag = normalizeHashtagToken(rawTag);
+  if (!tag) {
+    return {
+      hashtag: "",
+      items: [],
+      total: 0,
+      pagination: buildPagination(page, limit, 0),
+    };
+  }
+
+  const offset = (page - 1) * limit;
+  const blockedFilter = NOT_BLOCKED_USER_PREDICATE("$1", "s.user_id");
+
+  const [rowsRes, countRes] = await Promise.all([
+    query<StatusRow>(
+      `SELECT ${STATUS_PROJECTION}
+       FROM hashtags h
+       JOIN status_hashtags sh ON sh.hashtag_id = h.id
+       JOIN user_statuses s ON s.id = sh.status_id
+       JOIN users u ON u.id = s.user_id
+       LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
+       WHERE h.name = $2
+         AND s.deleted_at IS NULL
+         AND s.visibility = 'public'
+         AND ${ACTIVE_STATUS_WHERE}
+         AND u.is_active = TRUE
+         AND ${blockedFilter}
+       ORDER BY s.created_at DESC
+       LIMIT $3 OFFSET $4`,
+      [viewerUserId, tag, limit, offset]
+    ),
+    query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count
+       FROM hashtags h
+       JOIN status_hashtags sh ON sh.hashtag_id = h.id
+       JOIN user_statuses s ON s.id = sh.status_id
+       JOIN users u ON u.id = s.user_id
+       WHERE h.name = $2
+         AND s.deleted_at IS NULL
+         AND s.visibility = 'public'
+         AND ${ACTIVE_STATUS_WHERE}
+         AND u.is_active = TRUE
+         AND ${blockedFilter}`,
+      [viewerUserId, tag]
+    ),
+  ]);
+
+  const total = Number(countRes.rows[0]?.count ?? 0);
+  const items = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
+  return {
+    hashtag: tag,
+    items,
+    total,
+    pagination: buildPagination(page, limit, total),
+  };
+}
+
+export async function unifiedSearch(
+  viewerUserId: string,
+  options: {
+    q: string;
+    type: SearchTabType;
+    page: number;
+    limit: number;
+  }
+): Promise<UnifiedSearchResult> {
+  const { q, type, page, limit } = options;
+
+  if (type === "people") {
+    const res = await searchPeople(viewerUserId, q, page, limit);
+    return {
+      query: q,
+      type,
+      people: res.items,
+      posts: [],
+      hashtags: [],
+      pagination: buildPagination(page, limit, res.total),
+    };
+  }
+
+  if (type === "posts") {
+    const res = await searchPosts(viewerUserId, q, page, limit);
+    return {
+      query: q,
+      type,
+      people: [],
+      posts: res.items,
+      hashtags: [],
+      pagination: buildPagination(page, limit, res.total),
+    };
+  }
+
+  if (type === "hashtags") {
+    const res = await searchHashtags(viewerUserId, q, page, limit);
+    return {
+      query: q,
+      type,
+      people: [],
+      posts: [],
+      hashtags: res.items,
+      pagination: buildPagination(page, limit, res.total),
+    };
+  }
+
+  // "top" tab: single API call returning top people + top hashtags (page 1) and paginated posts
+  const [peopleRes, hashtagsRes, postsRes] = await Promise.all([
+    page === 1 ? searchPeople(viewerUserId, q, 1, 5) : Promise.resolve({ items: [], total: 0 }),
+    page === 1 ? searchHashtags(viewerUserId, q, 1, 5) : Promise.resolve({ items: [], total: 0 }),
+    searchPosts(viewerUserId, q, page, limit),
+  ]);
+
+  return {
+    query: q,
+    type,
+    people: peopleRes.items,
+    posts: postsRes.items,
+    hashtags: hashtagsRes.items,
+    pagination: buildPagination(page, limit, postsRes.total),
+  };
+}
