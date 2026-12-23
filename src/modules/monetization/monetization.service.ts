@@ -8,18 +8,14 @@ import type {
 } from "./monetization.types";
 
 /**
- * Fixed product eligibility criteria (all four must be met):
- *  1. At least 300 mutual connections (`mutual_friendships`).
+ * Fixed product eligibility criteria (all three must be met):
+ *  1. At least 100 mutual connections (`mutual_friendships`).
  *  2. Account at least 90 days old (`users.created_at`).
- *  3. At least 5 published reels. Reels in this app are video statuses
- *     (the Reels surface is the video-only status feed), so this counts
- *     the user's public, non-deleted video statuses.
- *  4. Verified account (paid monthly Verified Profile subscription,
+ *  3. Verified account (paid monthly Verified Profile subscription,
  *     `users.verified_until` in the future).
  */
-export const REQUIRED_MUTUALS = 300;
+export const REQUIRED_MUTUALS = 100;
 export const REQUIRED_ACCOUNT_AGE_DAYS = 90;
-export const REQUIRED_REEL_COUNT = 5;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -58,7 +54,7 @@ const REQUEST_COLUMNS = `
 export async function getMonetizationEligibility(
   userId: string
 ): Promise<MonetizationEligibility> {
-  const [mutualsRes, userRes, subscriptionRes, reelsRes] = await Promise.all([
+  const [mutualsRes, userRes, subscriptionRes] = await Promise.all([
     query<{ count: string }>(
       `SELECT COUNT(*)::text AS count FROM mutual_friendships
        WHERE user_one_id = $1 OR user_two_id = $1`,
@@ -70,12 +66,6 @@ export async function getMonetizationEligibility(
     ),
     query<{ expires_at: Date }>(
       "SELECT expires_at FROM creator_subscriptions WHERE user_id = $1",
-      [userId]
-    ),
-    query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM user_statuses
-       WHERE user_id = $1 AND type = 'video'
-         AND deleted_at IS NULL AND visibility = 'public'`,
       [userId]
     ),
   ]);
@@ -100,7 +90,6 @@ export async function getMonetizationEligibility(
     verifiedUntil !== null
       ? verifiedUntil > now
       : Boolean(subscriptionRow) && subscriptionRow.expires_at > now;
-  const reelCount = Number(reelsRes.rows[0]?.count ?? 0);
 
   const criteria: MonetizationCriterion[] = [
     {
@@ -118,13 +107,6 @@ export async function getMonetizationEligibility(
       met: accountAgeDays >= REQUIRED_ACCOUNT_AGE_DAYS,
     },
     {
-      key: "reels",
-      label: `${REQUIRED_REEL_COUNT} Reels`,
-      current: reelCount,
-      required: REQUIRED_REEL_COUNT,
-      met: reelCount >= REQUIRED_REEL_COUNT,
-    },
-    {
       key: "verified",
       label: "Verified Account",
       current: isVerified ? 1 : 0,
@@ -138,8 +120,6 @@ export async function getMonetizationEligibility(
     requiredMutuals: REQUIRED_MUTUALS,
     accountAgeDays,
     requiredAccountAgeDays: REQUIRED_ACCOUNT_AGE_DAYS,
-    reelCount,
-    requiredReelCount: REQUIRED_REEL_COUNT,
     isVerified,
     eligible: criteria.every((criterion) => criterion.met),
     criteria,

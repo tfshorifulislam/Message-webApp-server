@@ -35,17 +35,25 @@ export const adEventSchema = z.object({
   postId: z.string().uuid("Invalid post ID"),
 });
 
+const clampedAdLimitSchema = z.coerce
+  .number()
+  .int()
+  .min(1)
+  .optional()
+  .default(10)
+  .transform((value) => Math.min(value, 10));
+
 export const listAdCampaignsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
+  limit: clampedAdLimitSchema,
 });
 
 export const myAdPostsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
+  limit: clampedAdLimitSchema,
 });
 
 export const sponsoredFeedQuerySchema = z.object({
-  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
+  limit: clampedAdLimitSchema,
   type: z.enum(["text", "image", "video", "audio"]).optional(),
 });

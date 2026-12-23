@@ -1,4 +1,4 @@
-﻿import request from "supertest";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app";
 import { closeDatabasePool, pool } from "../src/config/database";
@@ -407,28 +407,24 @@ describe("monetization", () => {
       .expect(200);
     expect(res.body.data.eligible).toBe(false);
     expect(res.body.data.mutuals).toBe(1); // the dashboard fixture mutual
-    expect(res.body.data.requiredMutuals).toBe(300);
+    expect(res.body.data.requiredMutuals).toBe(100);
     expect(res.body.data.requiredAccountAgeDays).toBe(90);
-    expect(res.body.data.reelCount).toBe(0);
-    expect(res.body.data.requiredReelCount).toBe(5);
     expect(res.body.data.isVerified).toBe(false);
+    expect(res.body.data).not.toHaveProperty("reelCount");
+    expect(res.body.data).not.toHaveProperty("requiredReelCount");
     expect(res.body.data).not.toHaveProperty("activeDays");
     expect(res.body.data).not.toHaveProperty("isActiveUser");
-    expect(res.body.data.criteria).toHaveLength(4);
+    expect(res.body.data.criteria).toHaveLength(3);
     expect(
       res.body.data.criteria.find(
         (c: { key: string }) => c.key === "account_age"
       )?.met
     ).toBe(false);
-    const reelsCriterion = res.body.data.criteria.find(
-      (c: { key: string }) => c.key === "reels"
-    );
-    expect(reelsCriterion).toMatchObject({
-      label: "5 Reels",
-      current: 0,
-      required: 5,
-      met: false,
-    });
+    expect(
+      res.body.data.criteria.find(
+        (c: { key: string }) => c.key === "reels"
+      )
+    ).toBeUndefined();
     const verifiedCriterion = res.body.data.criteria.find(
       (c: { key: string }) => c.key === "verified"
     );
@@ -453,19 +449,15 @@ describe("monetization", () => {
       .set(auth(users.eligible))
       .expect(200);
     expect(res.body.data.mutuals).toBe(1000);
-    expect(res.body.data.requiredMutuals).toBe(300);
+    expect(res.body.data.requiredMutuals).toBe(100);
     expect(res.body.data.accountAgeDays).toBeGreaterThanOrEqual(180);
     expect(res.body.data.requiredAccountAgeDays).toBe(90);
-    expect(res.body.data.reelCount).toBe(5);
-    expect(res.body.data.requiredReelCount).toBe(5);
     expect(res.body.data.isVerified).toBe(true);
+    expect(res.body.data).not.toHaveProperty("reelCount");
+    expect(res.body.data).not.toHaveProperty("requiredReelCount");
     expect(res.body.data).not.toHaveProperty("activeDays");
     expect(res.body.data).not.toHaveProperty("isActiveUser");
-    expect(
-      res.body.data.criteria.find(
-        (c: { key: string }) => c.key === "reels"
-      )
-    ).toMatchObject({ label: "5 Reels", current: 5, required: 5, met: true });
+    expect(res.body.data.criteria).toHaveLength(3);
     expect(
       res.body.data.criteria.find(
         (c: { key: string }) => c.key === "verified"

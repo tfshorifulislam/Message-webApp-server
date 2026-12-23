@@ -1,7 +1,7 @@
 export type MonetizationRequestStatus = "pending" | "approved" | "rejected";
 
 export interface MonetizationCriterion {
-  key: "mutuals" | "account_age" | "reels" | "verified";
+  key: "mutuals" | "account_age" | "verified";
   label: string;
   current: number;
   required: number;
@@ -13,8 +13,6 @@ export interface MonetizationEligibility {
   requiredMutuals: number;
   accountAgeDays: number;
   requiredAccountAgeDays: number;
-  reelCount: number;
-  requiredReelCount: number;
   isVerified: boolean;
   eligible: boolean;
   criteria: MonetizationCriterion[];
