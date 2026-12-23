@@ -187,6 +187,21 @@ describe("Callink Backend Integration Tests", () => {
       });
       createdUserIds.push(created.user.id);
 
+      const dbBeforeUpdate = await pool.query<{
+        name: string;
+        username: string;
+        avatar_url: string | null;
+      }>(
+        "SELECT name, username, avatar_url FROM users WHERE id = $1",
+        [created.user.id]
+      );
+      expect(dbBeforeUpdate.rowCount).toBe(1);
+      expect(dbBeforeUpdate.rows[0]).toMatchObject({
+        name: "Regression Google User",
+        avatar_url: "https://example.com/regression-original.png",
+      });
+      expect(dbBeforeUpdate.rows[0].username).toMatch(/^[a-z0-9_]{3,30}$/);
+
       const meRes = await request(app)
         .get("/api/auth/me")
         .set("Cookie", `${config.cookie.authName}=${created.token}`);
@@ -213,6 +228,21 @@ describe("Callink Backend Integration Tests", () => {
       expect(updateRes.body.data.name).toBe(customName);
       expect(updateRes.body.data.avatarUrl).toBe(customAvatar);
       expect(updateRes.body.data.username).toBe(customUsername);
+
+      const dbAfterUpdate = await pool.query<{
+        name: string;
+        username: string;
+        avatar_url: string | null;
+      }>(
+        "SELECT name, username, avatar_url FROM users WHERE id = $1",
+        [created.user.id]
+      );
+      expect(dbAfterUpdate.rowCount).toBe(1);
+      expect(dbAfterUpdate.rows[0]).toMatchObject({
+        name: customName,
+        username: customUsername,
+        avatar_url: customAvatar,
+      });
 
       const getTokenSpy = vi
         .spyOn(googleOAuthClient, "getToken")
@@ -244,14 +274,36 @@ describe("Callink Backend Integration Tests", () => {
       getTokenSpy.mockRestore();
       verifySpy.mockRestore();
 
+      const dbAfterLogin = await pool.query<{
+        name: string;
+        username: string;
+        avatar_url: string | null;
+      }>(
+        "SELECT name, username, avatar_url FROM users WHERE id = $1",
+        [created.user.id]
+      );
+      expect(dbAfterLogin.rowCount).toBe(1);
+      expect(dbAfterLogin.rows[0]).toMatchObject({
+        name: customName,
+        username: customUsername,
+        avatar_url: customAvatar,
+      });
+
+      const callbackCookies = extractCookies(callbackRes.headers["set-cookie"]);
+      const freshAuthCookie =
+        callbackCookies[config.cookie.authName] ?? created.token;
+
       const afterRes = await request(app)
         .get("/api/users/me")
-        .set("Cookie", cookieHeader);
+        .set("Cookie", `${config.cookie.authName}=${freshAuthCookie}`);
 
       expect(afterRes.status).toBe(200);
       expect(afterRes.body.data.name).toBe(customName);
       expect(afterRes.body.data.avatarUrl).toBe(customAvatar);
       expect(afterRes.body.data.username).toBe(customUsername);
+      expect(afterRes.body.data.name).toBe(dbAfterLogin.rows[0].name);
+      expect(afterRes.body.data.avatarUrl).toBe(dbAfterLogin.rows[0].avatar_url);
+      expect(afterRes.body.data.username).toBe(dbAfterLogin.rows[0].username);
     });
 
     it("creates a new Google user with Google profile fields and a generated username", async () => {
