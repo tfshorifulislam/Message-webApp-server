@@ -231,6 +231,7 @@ export interface StatusRow {
   author_verified_until?: Date | null;
   reaction_count?: number | string;
   comment_count?: number | string;
+  view_count?: number | string;
   reacted_by_me?: boolean;
   music_track_id?: string | null;
   music_start_seconds?: number | null;
@@ -413,6 +414,7 @@ export function mapStatusRow(row: StatusRow): StatusItem {
     createdAt: row.created_at.toISOString(),
     reactionCount: Number(row.reaction_count ?? 0),
     commentCount: Number(row.comment_count ?? 0),
+    viewCount: Number(row.view_count ?? 0),
     reactedByMe: Boolean(row.reacted_by_me),
     music,
     author: {
@@ -760,6 +762,7 @@ export async function listPublicStatuses(options: {
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
+       s.view_count,
        ${reactedExpr} AS reacted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
@@ -829,6 +832,7 @@ export async function listMyStatuses(userId: string): Promise<StatusItem[]> {
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
+       s.view_count,
        EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
@@ -899,6 +903,7 @@ export async function getStatusById(
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
+       s.view_count,
        ${reactedExpr} AS reacted_by_me
       FROM user_statuses s
       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
@@ -1642,7 +1647,7 @@ export async function listActiveDaySummary(
   const res = await query<StatusRow & { viewed_by_me: boolean }>(
     `SELECT s.id, s.user_id, s.type, s.text_content, s.background_color,
             s.image_public_id, s.image_url, s.image_mime_type, s.image_byte_size,
-            s.visibility, s.expires_at, s.created_at,
+            s.visibility, s.view_count, s.expires_at, s.created_at,
             u.name AS author_name,
             u.username AS author_username,
             u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
@@ -1720,7 +1725,14 @@ export async function markStatusViewed(
     [statusId, userId]
   );
 
-  if (!inserted.rows[0]) {
+  if (inserted.rows[0]) {
+    await query(
+      `UPDATE user_statuses
+       SET view_count = view_count + 1
+       WHERE id = $1 AND user_id <> $2`,
+      [statusId, userId]
+    );
+  } else {
     const existing = await query<{ ok: number }>(
       `SELECT 1 AS ok FROM status_views WHERE status_id = $1 AND user_id = $2`,
       [statusId, userId]
@@ -1811,4 +1823,73 @@ export async function listStatusReactions(
       totalPages: Math.max(1, Math.ceil(total / limit)),
     },
   };
+}
+
+
+export interface BatchRecordViewsResult {
+  newlyCountedIds: string[];
+  updatedCounts: Record<string, number>;
+}
+
+/**
+ * Records unique post views in bulk for a single authenticated viewer.
+ * Excludes the viewer's own posts, deleted/private/expired posts, and
+ * repeated views from the same user via INSERT ... ON CONFLICT DO NOTHING,
+ * incrementing user_statuses.view_count only for newly inserted views.
+ */
+export async function recordStatusViewsBatch(
+  postIds: string[],
+  userId: string
+): Promise<BatchRecordViewsResult> {
+  const uniquePostIds = Array.from(new Set(postIds));
+  if (uniquePostIds.length === 0) {
+    return { newlyCountedIds: [], updatedCounts: {} };
+  }
+
+  return withTransaction(async (client) => {
+    const res = await client.query<{
+      newly_viewed_ids: string[] | null;
+      updated_counts: Array<{ postId: string; viewCount: number }> | null;
+    }>(
+      `WITH target_posts AS (
+         SELECT s.id
+         FROM user_statuses s
+         JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+         WHERE s.id = ANY($1::uuid[])
+           AND s.deleted_at IS NULL
+           AND s.visibility = 'public'
+           AND ${ACTIVE_STATUS_WHERE}
+           AND s.user_id <> $2
+       ),
+       inserted AS (
+         INSERT INTO status_views (status_id, user_id)
+         SELECT id, $2 FROM target_posts
+         ON CONFLICT (status_id, user_id) DO NOTHING
+         RETURNING status_id
+       ),
+       updated AS (
+         UPDATE user_statuses s
+         SET view_count = s.view_count + 1
+         FROM inserted i
+         WHERE s.id = i.status_id
+         RETURNING s.id, s.view_count
+       )
+       SELECT
+         COALESCE(ARRAY(SELECT status_id FROM inserted), ARRAY[]::uuid[]) AS newly_viewed_ids,
+         COALESCE(
+           (SELECT json_agg(json_build_object('postId', id, 'viewCount', view_count)) FROM updated),
+           '[]'::json
+         ) AS updated_counts`,
+      [uniquePostIds, userId]
+    );
+
+    const row = res.rows[0];
+    const newlyCountedIds = row?.newly_viewed_ids ?? [];
+    const updatedCounts: Record<string, number> = {};
+    for (const entry of row?.updated_counts ?? []) {
+      updatedCounts[entry.postId] = Number(entry.viewCount ?? 0);
+    }
+
+    return { newlyCountedIds, updatedCounts };
+  });
 }

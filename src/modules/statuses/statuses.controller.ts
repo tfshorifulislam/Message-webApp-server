@@ -17,6 +17,7 @@ import {
   listPublicStatuses,
   listStatusReactions,
   markStatusViewed,
+  recordStatusViewsBatch,
   sharePublicStatus,
   toggleStatusLoveReaction,
 } from "./statuses.service";
@@ -285,6 +286,17 @@ export const authorizeAudioStatusHandler = asyncHandler(
     res.status(200).json({
       success: true,
       data: result,
+    });
+  }
+);
+
+export const batchRecordStatusViewsHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const result = await recordStatusViewsBatch(req.body.postIds, authUser.id);
+    res.status(200).json({
+      success: true,
+      countedPostIds: result.newlyCountedIds,
     });
   }
 );

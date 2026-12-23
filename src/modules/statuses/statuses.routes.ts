@@ -4,6 +4,7 @@ import { validate } from "../../middleware/validate.middleware";
 import {
   authorizeAudioStatusHandler,
   authorizeVideoStatusHandler,
+  batchRecordStatusViewsHandler,
   createAudioStatusHandler,
   createImageStatusHandler,
   createTextStatusHandler,
@@ -23,6 +24,7 @@ import {
 import {
   authorizeAudioStatusSchema,
   authorizeVideoStatusSchema,
+  batchRecordStatusViewsSchema,
   createAudioStatusSchema,
   createTextStatusSchema,
   createVideoStatusSchema,
@@ -49,6 +51,12 @@ router.get("/me", listMyStatusesHandler);
 // Active-Day summary for the Home story strip. Registered before
 // "/:statusId" so "days" is never parsed as a status id.
 router.get("/days/summary", listDaySummaryHandler);
+
+router.post(
+  "/views/batch",
+  validate({ body: batchRecordStatusViewsSchema }),
+  batchRecordStatusViewsHandler
+);
 
 router.post(
   "/video/authorize",

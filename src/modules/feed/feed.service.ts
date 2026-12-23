@@ -295,6 +295,7 @@ const STATUS_SELECT_COLUMNS = `
   u.verified_until AS author_verified_until,
   (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
   s.comment_count,
+  s.view_count,
   EXISTS (
     SELECT 1 FROM status_reactions sr2
     WHERE sr2.status_id = s.id AND sr2.user_id = $1

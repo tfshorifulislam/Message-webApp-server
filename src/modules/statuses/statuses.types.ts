@@ -46,6 +46,7 @@ export interface StatusItem {
   createdAt: string;
   reactionCount: number;
   commentCount: number;
+  viewCount: number;
   reactedByMe: boolean;
   music: StatusMusicSelection | null;
   author: StatusAuthor;

@@ -205,3 +205,10 @@ export const createAudioStatusSchema = z.object({
     .max(64)
     .optional(),
 });
+
+export const batchRecordStatusViewsSchema = z.object({
+  postIds: z
+    .array(z.string().uuid("Invalid status ID"))
+    .min(1, "At least one postId is required")
+    .max(80, "Cannot record more than 80 post views at once"),
+});

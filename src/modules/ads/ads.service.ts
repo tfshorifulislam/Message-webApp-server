@@ -585,7 +585,7 @@ export async function listMyEligiblePosts(
          s.video_mime_type, s.video_byte_size, s.video_duration_seconds,
          s.video_width, s.video_height, s.audio_public_id, s.audio_url,
          s.audio_mime_type, s.audio_byte_size, s.audio_duration_seconds,
-         s.audio_waveform, s.visibility, s.created_at,
+         s.audio_waveform, s.visibility, s.view_count, s.created_at,
          s.music_track_id, s.music_start_seconds, s.music_end_seconds,
          NULL AS mt_title, NULL AS mt_artist, NULL AS mt_language,
          NULL AS mt_genre, NULL AS mt_mood, NULL AS mt_duration_seconds,
