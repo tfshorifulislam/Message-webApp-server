@@ -59,7 +59,7 @@ conversationMessagesRouter.post(
   "/:conversationId/voice",
   express.raw({
     type: ["audio/*", "video/webm", "application/octet-stream"],
-    limit: "6mb",
+    limit: "11mb",
   }),
   validate({ params: conversationMessagesParamSchema, query: uploadVoiceQuerySchema }),
   sendVoiceMessageHandler

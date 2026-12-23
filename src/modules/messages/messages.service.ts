@@ -41,7 +41,65 @@ import {
 
 export const MESSAGE_REQUEST_MAX_MESSAGES = 3;
 export const MESSAGE_REQUEST_MAX_CHARS = 50;
-export const MAX_VOICE_MESSAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_VOICE_MESSAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_IMAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_VIDEO_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+export const MAX_AUDIO_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const E2EE_FRAMING_OVERHEAD_BYTES = 4096;
+
+export function assertAttachmentSizeWithinLimit(
+  byteSize: number,
+  normalizedMime: string,
+  fileName?: string
+): void {
+  const isEncryptedOctet =
+    normalizedMime === "application/octet-stream" &&
+    Boolean(fileName?.toLowerCase().endsWith(".enc"));
+
+  if (normalizedMime.startsWith("image/")) {
+    if (byteSize > MAX_IMAGE_ATTACHMENT_BYTES) {
+      throw new AppError(
+        "Image exceeds maximum size of 10 MB",
+        413,
+        "ATTACHMENT_TOO_LARGE"
+      );
+    }
+    return;
+  }
+
+  if (normalizedMime.startsWith("video/")) {
+    if (byteSize > MAX_VIDEO_ATTACHMENT_BYTES) {
+      throw new AppError(
+        "Video exceeds maximum size of 25 MB",
+        413,
+        "ATTACHMENT_TOO_LARGE"
+      );
+    }
+    return;
+  }
+
+  if (normalizedMime.startsWith("audio/")) {
+    if (byteSize > MAX_AUDIO_ATTACHMENT_BYTES) {
+      throw new AppError(
+        "Audio exceeds maximum size of 10 MB",
+        413,
+        "ATTACHMENT_TOO_LARGE"
+      );
+    }
+    return;
+  }
+
+  const maxAllowed = isEncryptedOctet
+    ? MAX_ATTACHMENT_BYTES + E2EE_FRAMING_OVERHEAD_BYTES
+    : MAX_ATTACHMENT_BYTES;
+  if (byteSize > maxAllowed) {
+    throw new AppError(
+      "Attachment exceeds maximum size of 25 MB",
+      413,
+      "ATTACHMENT_TOO_LARGE"
+    );
+  }
+}
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 /** Direct-to-Cloudinary raw uploads (E2EE ciphertext) — Cloudinary Free raw cap. */
 export { MAX_DIRECT_ATTACHMENT_BYTES };
@@ -1672,7 +1730,7 @@ export async function sendVoiceMessage(
 
   if (input.audioBuffer.length > MAX_VOICE_MESSAGE_BYTES) {
     throw new AppError(
-      "Voice recording exceeds maximum size of 5 MB",
+      "Voice recording exceeds maximum size of 10 MB",
       413,
       "VOICE_TOO_LARGE"
     );
@@ -1903,7 +1961,7 @@ export async function uploadAttachmentForMessage(
     throw new AppError("Attachment file cannot be empty", 400, "EMPTY_ATTACHMENT");
   }
 
-  if (input.fileBuffer.length > MAX_ATTACHMENT_BYTES) {
+  if (input.fileBuffer.length > MAX_ATTACHMENT_BYTES + E2EE_FRAMING_OVERHEAD_BYTES) {
     throw new AppError(
       "Attachment exceeds maximum size of 25 MB",
       413,
@@ -1912,6 +1970,11 @@ export async function uploadAttachmentForMessage(
   }
 
   const normalizedMime = normalizeAttachmentMimeType(input.mimeType);
+  assertAttachmentSizeWithinLimit(
+    input.fileBuffer.length,
+    normalizedMime,
+    input.fileName
+  );
   const safeFileName =
     input.fileName.replace(/[\r\n"\\/]+/g, "_").trim().slice(0, 200) ||
     "attachment";
@@ -1964,6 +2027,11 @@ export async function authorizeDirectAttachmentUpload(
 
   const normalizedMime = normalizeAttachmentMimeType(input.mimeType);
 
+  assertAttachmentSizeWithinLimit(
+    input.byteSize,
+    normalizedMime,
+    input.fileName
+  );
   return createSignedDirectAttachmentUploadAuth({
     conversationId,
     senderId,
@@ -2095,7 +2163,7 @@ export async function sendAttachmentMessage(
     throw new AppError("Attachment file cannot be empty", 400, "EMPTY_ATTACHMENT");
   }
 
-  if (input.fileBuffer.length > MAX_ATTACHMENT_BYTES) {
+  if (input.fileBuffer.length > MAX_ATTACHMENT_BYTES + E2EE_FRAMING_OVERHEAD_BYTES) {
     throw new AppError(
       "Attachment exceeds maximum size of 25 MB",
       413,
@@ -2104,6 +2172,11 @@ export async function sendAttachmentMessage(
   }
 
   const normalizedMime = normalizeAttachmentMimeType(input.mimeType);
+  assertAttachmentSizeWithinLimit(
+    input.fileBuffer.length,
+    normalizedMime,
+    input.fileName
+  );
   const safeFileName =
     input.fileName.replace(/[\r\n"\\/]+/g, "_").trim().slice(0, 200) ||
     "attachment";

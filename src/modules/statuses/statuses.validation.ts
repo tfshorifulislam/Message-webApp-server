@@ -10,21 +10,21 @@ export const statusIdParamSchema = z.object({
   statusId: z.string().uuid("Invalid status ID"),
 });
 
-export const MAX_TEXT_STATUS_LENGTH = 350;
-export const MAX_STATUS_CAPTION_LENGTH = 700;
+export const MAX_TEXT_STATUS_LENGTH = 300;
+export const MAX_STATUS_CAPTION_LENGTH = 300;
 
 export const editStatusCaptionSchema = z
   .object({
     caption: z
       .string()
       .trim()
-      .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters")
+      .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters")
       .nullable()
       .optional(),
     textContent: z
       .string()
       .trim()
-      .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters")
+      .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters")
       .nullable()
       .optional(),
   })
@@ -36,9 +36,9 @@ export const editStatusCaptionSchema = z
 export const createTextStatusSchema = z.object({
   textContent: z
     .string()
-    .max(MAX_TEXT_STATUS_LENGTH, "Text Status cannot exceed 350 characters")
-    .refine((val) => val.trim().length >= 1, "Status text cannot be empty")
-    .transform((val) => val.trim()),
+    .trim()
+    .min(1, "Status text cannot be empty")
+    .max(MAX_TEXT_STATUS_LENGTH, "Text Status cannot exceed 300 characters"),
   backgroundColor: z
     .string()
     .trim()
@@ -54,7 +54,7 @@ export const uploadImageStatusQuerySchema = z.object({
     .string()
     .trim()
     .min(1, "Caption is required for image posts")
-    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters"),
+    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters"),
   fileName: z.string().trim().min(1).max(255).optional().default("status"),
   musicTrackId: z.string().uuid("Invalid music track ID").optional(),
   musicStartSeconds: z.coerce.number().int().min(0).optional(),
@@ -144,7 +144,7 @@ export const createVideoStatusSchema = z.object({
     .string()
     .trim()
     .min(1, "Caption is required for video posts")
-    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters"),
+    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters"),
   musicTrackId: z.string().uuid("Invalid music track ID").optional(),
   musicStartSeconds: z.coerce.number().int().min(0).optional(),
   musicEndSeconds: z.coerce.number().int().min(1).optional(),
@@ -198,7 +198,7 @@ export const createAudioStatusSchema = z.object({
     .string()
     .trim()
     .min(1, "Caption is required for audio posts")
-    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 700 characters"),
+    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters"),
   waveform: z
     .array(z.coerce.number().min(0).max(1))
     .min(4)

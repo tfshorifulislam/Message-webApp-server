@@ -52,8 +52,8 @@ export const MAX_STATUS_VIDEO_BYTES = 25 * 1024 * 1024;
 export const MAX_STATUS_VIDEO_DURATION_SECONDS = 60;
 export const MAX_STATUS_AUDIO_BYTES = 5 * 1024 * 1024;
 export const MAX_STATUS_AUDIO_DURATION_SECONDS = 300;
-const MAX_TEXT_STATUS_LENGTH = 500;
-const MAX_STATUS_CAPTION_LENGTH = 700;
+const MAX_TEXT_STATUS_LENGTH = 300;
+const MAX_STATUS_CAPTION_LENGTH = 300;
 const DEFAULT_STATUS_BG = "#1f2c34";
 // Media access tokens issued to the Cloudflare Worker are short-lived so an
 // outstanding token cannot be reused long after a status is deleted or expires.
@@ -510,9 +510,9 @@ export async function createTextStatus(
   if (!trimmed) {
     throw new AppError("Status text cannot be empty", 400, "EMPTY_STATUS_TEXT");
   }
-  if (input.textContent.length > MAX_TEXT_STATUS_LENGTH) {
+  if (trimmed.length > MAX_TEXT_STATUS_LENGTH) {
     throw new AppError(
-      "Text Status cannot exceed 350 characters",
+      "Text Status cannot exceed 300 characters",
       400,
       "TEXT_STATUS_TOO_LONG"
     );
@@ -591,6 +591,13 @@ export async function createImageStatus(
       "Caption is required for image posts",
       400,
       "CAPTION_REQUIRED"
+    );
+  }
+  if (caption.length > MAX_STATUS_CAPTION_LENGTH) {
+    throw new AppError(
+      "Caption cannot exceed 300 characters",
+      400,
+      "CAPTION_TOO_LONG"
     );
   }
 
@@ -1056,7 +1063,7 @@ export async function editOwnStatusCaption(
   const trimmed = typeof rawCaption === "string" ? rawCaption.trim() : "";
   if (trimmed.length > MAX_STATUS_CAPTION_LENGTH) {
     throw new AppError(
-      "Caption cannot exceed 700 characters",
+      "Caption cannot exceed 300 characters",
       400,
       "CAPTION_TOO_LONG"
     );
@@ -1128,7 +1135,7 @@ export async function editOwnStatusCaption(
       }
       if (nextTextContent.length > MAX_TEXT_STATUS_LENGTH) {
         throw new AppError(
-          "Text Status cannot exceed 500 characters",
+          "Text Status cannot exceed 300 characters",
           400,
           "TEXT_STATUS_TOO_LONG"
         );
@@ -1300,6 +1307,13 @@ export async function createVideoStatus(
       "CAPTION_REQUIRED"
     );
   }
+  if (caption.length > MAX_STATUS_CAPTION_LENGTH) {
+    throw new AppError(
+      "Caption cannot exceed 300 characters",
+      400,
+      "CAPTION_TOO_LONG"
+    );
+  }
 
   const insertedId = await withTransaction(async (client) => {
     await assertDailyPostLimitNotReached(client, userId);
@@ -1462,6 +1476,13 @@ export async function createAudioStatus(
       "Caption is required for audio posts",
       400,
       "CAPTION_REQUIRED"
+    );
+  }
+  if (caption.length > MAX_STATUS_CAPTION_LENGTH) {
+    throw new AppError(
+      "Caption cannot exceed 300 characters",
+      400,
+      "CAPTION_TOO_LONG"
     );
   }
 
