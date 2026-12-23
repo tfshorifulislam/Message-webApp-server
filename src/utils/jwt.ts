@@ -22,6 +22,12 @@ export function signSocketToken(payload: Omit<JwtPayload, "purpose">): string {
   });
 }
 
+export function signMediaToken(payload: { sub: string; key: string }): string {
+  return jwt.sign({ ...payload, purpose: "media" }, config.jwt.secret, {
+    expiresIn: "5m",
+  });
+}
+
 function verifyTokenInternal(
   token: string,
   allowedPurposes: ReadonlySet<"auth" | "socket">

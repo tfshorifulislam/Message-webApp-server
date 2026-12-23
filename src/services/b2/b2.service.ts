@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import path from "path";
+import { config } from "../../config";
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -255,6 +256,22 @@ export function getPublicFileUrl(key: string): string {
     .map((segment) => encodeURIComponent(segment))
     .join("/");
   return `${cfg.endpoint}/${encodeURIComponent(cfg.bucketName)}/${encodedKey}`;
+}
+
+/**
+ * Builds a Cloudflare Worker proxy URL for a B2 object key.
+ * The Worker fetches from the private B2 bucket using its own credentials.
+ */
+export function getWorkerFileUrl(key: string): string {
+  const cleanKey = key.trim().replace(/^\/+/, "");
+  if (!cleanKey) {
+    throw new B2StorageError("Object key cannot be empty", "B2_INVALID_KEY");
+  }
+  const encodedKey = cleanKey
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `${config.workerMediaUrl}/${encodedKey}`;
 }
 
 /**

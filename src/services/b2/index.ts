@@ -6,6 +6,7 @@ export {
   getPublicFileUrl,
   getSignedDownloadUrl,
   getSignedUploadUrl,
+  getWorkerFileUrl,
   uploadAudio,
   uploadImage,
   uploadVideo,

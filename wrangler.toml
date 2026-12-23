@@ -1,0 +1,17 @@
+name = "qmeet-media"
+main = "index.js"
+compatibility_date = "2024-11-01"
+
+# Required B2 configuration.
+[vars]
+B2_ENDPOINT = "https://s3.eu-central-003.backblazeb2.com"
+B2_REGION = "eu-central-003"
+B2_BUCKET_NAME = "qmeet-media"
+
+# Secrets — set these via `wrangler secret put <NAME>` and never commit them:
+#   wrangler secret put JWT_SECRET
+#   wrangler secret put B2_KEY_ID
+#   wrangler secret put B2_APPLICATION_KEY
+
+[observability]
+enabled = true

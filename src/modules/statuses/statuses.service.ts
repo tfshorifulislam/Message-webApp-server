@@ -1,6 +1,7 @@
 import type { PoolClient } from "pg";
 import sharp from "sharp";
 import { config } from "../../config";
+import { signMediaToken } from "../../utils/jwt";
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
 import { AppError } from "../../utils/app-error";
@@ -20,6 +21,7 @@ import {
   getPublicFileUrl,
   getSignedDownloadUrl as getB2SignedDownloadUrl,
   getSignedUploadUrl as getB2SignedUploadUrl,
+  getWorkerFileUrl,
   isB2Configured,
   uploadAudio as uploadAudioToB2,
   uploadImage as uploadImageToB2,
@@ -52,6 +54,11 @@ export const MAX_STATUS_AUDIO_DURATION_SECONDS = 300;
 const MAX_TEXT_STATUS_LENGTH = 500;
 const MAX_STATUS_CAPTION_LENGTH = 700;
 const DEFAULT_STATUS_BG = "#1f2c34";
+// Media access tokens issued to the Cloudflare Worker are short-lived so an
+// outstanding token cannot be reused long after a status is deleted or expires.
+const STATUS_MEDIA_TOKEN_TTL_SECONDS = 300;
+// B2 signed URLs (fallback path) may live up to 7 days, the B2 maximum.
+const STATUS_MEDIA_EXPIRY_SECONDS = 604800;
 
 const ALLOWED_STATUS_IMAGE_MIMES = new Set([
   "image/jpeg",
@@ -242,39 +249,83 @@ export interface StatusRow {
   mt_play_count?: number | null;
 }
 
+function safeHostname(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "unknown";
+  }
+}
+
+async function buildMediaUrl(
+  key: string,
+  userId: string,
+  options: { expiresInSeconds: number }
+): Promise<string> {
+  try {
+    const base = getWorkerFileUrl(key);
+    const token = signMediaToken({ sub: userId, key });
+    const url = `${base}?token=${encodeURIComponent(token)}`;
+    console.log(
+      `[media-diag] worker-url ok hostname=${safeHostname(url)}`
+    );
+    return url;
+  } catch {
+    const fallback = await getB2SignedDownloadUrl(key, options);
+    console.log(
+      `[media-diag] worker-url failed b2-fallback hostname=${safeHostname(
+        fallback
+      )}`
+    );
+    return fallback;
+  }
+}
+
 export async function mapAndSignStatusRow(row: StatusRow): Promise<StatusItem> {
   const item = mapStatusRow(row);
   if (!isB2Configured()) {
     return item;
   }
-  // Use 7-day expiration for status media (max allowed by B2)
-  const statusMediaExpirySeconds = 604800;
   if (
     row.image_url &&
     row.image_public_id &&
     !row.image_url.includes("res.cloudinary.com")
   ) {
-    item.imageUrl = await getB2SignedDownloadUrl(row.image_public_id, {
-      expiresInSeconds: statusMediaExpirySeconds,
+    item.imageUrl = await buildMediaUrl(row.image_public_id, row.user_id, {
+      expiresInSeconds: STATUS_MEDIA_EXPIRY_SECONDS,
     });
+  } else if (
+    row.image_url?.includes("res.cloudinary.com")
+  ) {
+    console.log("[media-diag] skipped cloudinary-hosted media");
   }
+
   if (
     item.videoUrl &&
     row.video_public_id &&
     !item.videoUrl.includes("res.cloudinary.com")
   ) {
-    item.videoUrl = await getB2SignedDownloadUrl(row.video_public_id, {
-      expiresInSeconds: statusMediaExpirySeconds,
+    item.videoUrl = await buildMediaUrl(row.video_public_id, row.user_id, {
+      expiresInSeconds: STATUS_MEDIA_EXPIRY_SECONDS,
     });
+  } else if (
+    item.videoUrl?.includes("res.cloudinary.com")
+  ) {
+    console.log("[media-diag] skipped cloudinary-hosted media");
   }
+
   if (
     item.audioUrl &&
     row.audio_public_id &&
     !item.audioUrl.includes("res.cloudinary.com")
   ) {
-    item.audioUrl = await getB2SignedDownloadUrl(row.audio_public_id, {
-      expiresInSeconds: statusMediaExpirySeconds,
+    item.audioUrl = await buildMediaUrl(row.audio_public_id, row.user_id, {
+      expiresInSeconds: STATUS_MEDIA_EXPIRY_SECONDS,
     });
+  } else if (
+    item.audioUrl?.includes("res.cloudinary.com")
+  ) {
+    console.log("[media-diag] skipped cloudinary-hosted media");
   }
   return item;
 }
@@ -873,11 +924,12 @@ export async function getStatusImageData(statusId: string): Promise<{
 }> {
   const res = await query<{
     type: StatusType;
+    user_id: string;
     image_public_id: string | null;
     image_url: string | null;
     image_mime_type: string | null;
   }>(
-    `SELECT s.type, s.image_public_id, s.image_url, s.image_mime_type
+    `SELECT s.type, s.user_id, s.image_public_id, s.image_url, s.image_mime_type
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      WHERE s.id = $1
@@ -901,7 +953,9 @@ export async function getStatusImageData(statusId: string): Promise<{
     isB2Configured() &&
     !row.image_url.includes("res.cloudinary.com");
   const redirectUrl = isB2Object
-    ? await getB2SignedDownloadUrl(row.image_public_id!)
+    ? await buildMediaUrl(row.image_public_id!, row.user_id, {
+        expiresInSeconds: STATUS_MEDIA_EXPIRY_SECONDS,
+      })
     : row.image_url;
   return {
     mimeType: row.image_mime_type || "image/jpeg",

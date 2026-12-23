@@ -106,6 +106,10 @@ export const config = {
     apiKey: (process.env.CLOUDINARY_API_KEY || "").trim(),
     apiSecret: (process.env.CLOUDINARY_API_SECRET || "").trim(),
   },
+  workerMediaUrl: (
+    process.env.WORKER_MEDIA_URL ||
+    "https://qmeet-media.tfshorifulislam.workers.dev/"
+  ).replace(/\/+$/, ""),
 } as const;
 
 export default config;
