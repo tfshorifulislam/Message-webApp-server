@@ -11,9 +11,13 @@
  * Responsibilities:
  *   1. Validate the JWT (exp present + not expired, purpose === "media",
  *      key matches the requested URL path, signature valid).
- *   2. Sign a GET request to B2 with AWS SigV4 and stream the object body
+ *   2. Cache immutable media by object key only after successful JWT
+ *      validation; never cache errors, invalid JWT responses, or missing
+ *      B2 objects.
+ *   3. Sign a GET request to B2 with AWS SigV4 and stream the object body
  *      straight back to the client (no arrayBuffer() buffering).
- *   3. Return Cache-Control: private, no-store.
+ *   4. Return Cache-Control: private, no-store for unauthenticated/error
+ *      responses; public, max-age=3600 for cached full-object responses.
  *
  * Cloudflare Workers compatibility notes:
  *   - The `Host` header is FORBIDDEN to set manually in `fetch()`. It is
@@ -45,9 +49,11 @@ function base64UrlDecode(input) {
 }
 
 function base64UrlToBytes(input) {
-  const binary = atob(
-    input.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "")
-  );
+  let base64 = input.replace(/-/g, "+").replace(/_/g, "/");
+  while (base64.length % 4) {
+    base64 += "=";
+  }
+  const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
@@ -293,21 +299,32 @@ async function signV4Get(
 
 async function handleRequest(request, env) {
   const url = new URL(request.url);
+  let b2Fetched = false;
 
-  // Only GET is supported.
-  if (request.method !== "GET") {
+  // Only GET and HEAD are supported.
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    console.log(
+      `[media-diag] cache BYPASS method=${request.method} b2Fetched=${b2Fetched}`
+    );
     return new Response("Method not allowed", {
       status: 405,
-      headers: { Allow: "GET", "Cache-Control": "private, no-store" },
+      headers: {
+        Allow: "GET, HEAD",
+        "Cache-Control": "private, no-store",
+        "X-QMeet-Cache": "BYPASS",
+      },
     });
   }
 
   // The object key lives in the path, segment-by-segment URL-encoded.
   const pathKey = url.pathname.slice(1); // strip leading "/"
   if (!pathKey) {
+    console.log(
+      `[media-diag] cache BYPASS missing-key b2Fetched=${b2Fetched}`
+    );
     return new Response("Missing object key", {
       status: 400,
-      headers: { "Cache-Control": "private, no-store" },
+      headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
     });
   }
 
@@ -326,29 +343,38 @@ async function handleRequest(request, env) {
       })
       .join("/");
   } catch {
+    console.log(
+      `[media-diag] cache BYPASS invalid-encoding b2Fetched=${b2Fetched}`
+    );
     return new Response("Invalid URL encoding", {
       status: 400,
-      headers: { "Cache-Control": "private, no-store" },
+      headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
     });
   }
 
   // Token is mandatory.
   const token = url.searchParams.get("token");
   if (!token) {
+    console.log(
+      `[media-diag] cache BYPASS missing-token b2Fetched=${b2Fetched}`
+    );
     return new Response("Missing token", {
       status: 401,
-      headers: { "Cache-Control": "private, no-store" },
+      headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
     });
   }
 
-  // Validate JWT.
+  // Validate JWT (always before any cache access).
   let payload;
   try {
     payload = await verifyMediaJwt(token, env.JWT_SECRET);
   } catch {
+    console.log(
+      `[media-diag] cache BYPASS invalid-jwt b2Fetched=${b2Fetched}`
+    );
     return new Response("Invalid or expired token", {
       status: 401,
-      headers: { "Cache-Control": "private, no-store" },
+      headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
     });
   }
 
@@ -360,7 +386,7 @@ async function handleRequest(request, env) {
   ) {
     return new Response("Forbidden key prefix", {
       status: 403,
-      headers: { "Cache-Control": "private, no-store" },
+      headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
     });
   }
 
@@ -371,27 +397,125 @@ async function handleRequest(request, env) {
     keySegments.includes("") ||
     payload.key.includes("\0")
   ) {
+    console.log(
+      `[media-diag] cache BYPASS invalid-key b2Fetched=${b2Fetched}`
+    );
     return new Response("Invalid object key", {
       status: 400,
-      headers: { "Cache-Control": "private, no-store" },
+      headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
     });
   }
 
   // The decoded URL path must exactly match the token-embedded key.
   if (payload.key !== key) {
+    console.log(
+      `[media-diag] cache BYPASS key-mismatch b2Fetched=${b2Fetched}`
+    );
     return new Response("Token key mismatch", {
       status: 403,
-      headers: { "Cache-Control": "private, no-store" },
+      headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
     });
   }
 
-  // Build the B2 (S3-compatible) GET URL: /<bucket>/<key>
-  const b2Url = `${B2_ENDPOINT}/${B2_BUCKET_NAME}/${pathKey}`;
+  // HEAD requests bypass cache — fetch headers only from B2.
+  if (request.method === "HEAD") {
+    const b2Url = `${B2_ENDPOINT}/${B2_BUCKET_NAME}/${pathKey}`;
+    const signHeaders = await signV4Get(
+      b2Url,
+      env.B2_KEY_ID,
+      env.B2_APPLICATION_KEY,
+      B2_REGION,
+      SIGV4_SERVICE
+    );
+    let headResponse;
+    try {
+      b2Fetched = true;
+      headResponse = await fetch(b2Url, {
+        method: "HEAD",
+        headers: signHeaders,
+        redirect: "manual",
+      });
+    } catch {
+      return new Response("Upstream fetch failed", {
+        status: 502,
+        headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
+      });
+    }
+    if (!headResponse.ok) {
+      return new Response("Object not found", {
+        status: headResponse.status >= 400 ? headResponse.status : 502,
+        headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
+      });
+    }
+    const forwardHeaders = {};
+    for (const h of [
+      "Content-Range",
+      "Accept-Ranges",
+      "Content-Length",
+      "Content-Type",
+      "ETag",
+    ]) {
+      const value = headResponse.headers.get(h);
+      if (value !== null) forwardHeaders[h] = value;
+    }
+    forwardHeaders["Cache-Control"] = "private, no-store";
+    forwardHeaders["X-QMeet-Cache"] = "BYPASS";
+    console.log(
+      `[media-diag] cache BYPASS key=${key} method=HEAD b2Fetched=${b2Fetched}`
+    );
+    return new Response(null, {
+      status: headResponse.status,
+      headers: forwardHeaders,
+    });
+  }
 
-  // Forward the client Range header (e.g. video seeking) and include it in
-  // the SigV4 signature so the request remains valid.
+  // GET requests: check Range header — Range bypasses cache.
   const rangeHeader = request.headers.get("Range");
-  const extraSignedHeaders = rangeHeader
+  const isRangeRequest = rangeHeader !== null;
+
+  // Cache lookup: GET without Range, after JWT validation, key-based only.
+  // The JWT token is never part of the cache key.
+  let cacheHit = false;
+  let cachedResponse = null;
+  if (!isRangeRequest) {
+    const cacheUrl = `${url.origin}${url.pathname}`;
+    const cacheRequest = new Request(cacheUrl, { method: "GET" });
+    try {
+      cachedResponse = await caches.default.match(cacheRequest);
+    } catch {
+      // Cache lookup failure is non-fatal; proceed to B2.
+    }
+    if (cachedResponse) {
+      cacheHit = true;
+    }
+  }
+
+  if (cacheHit && cachedResponse) {
+    const headers = new Headers(cachedResponse.headers);
+    headers.set("X-QMeet-Cache", "HIT");
+    headers.set("Cache-Control", "public, max-age=3600");
+    console.log(
+      `[media-diag] cache HIT key=${key} b2Fetched=${b2Fetched}`
+    );
+    return new Response(cachedResponse.body, {
+      status: cachedResponse.status,
+      headers: headers,
+    });
+  }
+
+  // Cache MISS or Range: fetch from B2.
+  if (!isRangeRequest) {
+    console.log(
+      `[media-diag] cache MISS key=${key} b2Fetched=${b2Fetched}`
+    );
+  } else {
+    console.log(
+      `[media-diag] cache BYPASS key=${key} range=true b2Fetched=${b2Fetched}`
+    );
+  }
+
+  const b2Url = `${B2_ENDPOINT}/${B2_BUCKET_NAME}/${pathKey}`;
+  const extraSignedHeaders = isRangeRequest
     ? [["range", rangeHeader]]
     : [];
 
@@ -409,6 +533,7 @@ async function handleRequest(request, env) {
   // straight through to the client response.
   let b2Response;
   try {
+    b2Fetched = true;
     b2Response = await fetch(b2Url, {
       method: "GET",
       headers: signHeaders,
@@ -417,21 +542,33 @@ async function handleRequest(request, env) {
       redirect: "manual",
     });
   } catch {
+    console.log(
+      `[media-diag] cache BYPASS b2-fetch-error key=${key} b2Fetched=${b2Fetched}`
+    );
     return new Response("Upstream fetch failed", {
       status: 502,
-      headers: { "Cache-Control": "private, no-store" },
+      headers: {
+        "Cache-Control": "private, no-store",
+        "X-QMeet-Cache": isRangeRequest ? "BYPASS" : "MISS",
+      },
     });
   }
 
-  // Preserve B2 response status (including 206 Partial Content).
+  // Do not cache errors or missing B2 objects.
   if (!b2Response.ok) {
+    console.log(
+      `[media-diag] cache BYPASS b2-status-${b2Response.status} key=${key} b2Fetched=${b2Fetched}`
+    );
     return new Response("Object not found", {
       status: b2Response.status >= 400 ? b2Response.status : 502,
-      headers: { "Cache-Control": "private, no-store" },
+      headers: {
+        "Cache-Control": "private, no-store",
+        "X-QMeet-Cache": isRangeRequest ? "BYPASS" : "MISS",
+      },
     });
   }
 
-  // Forward selected B2 response headers when present.
+  // Build response headers forwarded from B2 when present.
   const forwardHeaders = {};
   for (const h of [
     "Content-Range",
@@ -445,9 +582,48 @@ async function handleRequest(request, env) {
       forwardHeaders[h] = value;
     }
   }
-  forwardHeaders["Cache-Control"] = "private, no-store";
 
-  // Stream B2's response body directly to the client (no arrayBuffer()).
+  const isCacheable = b2Response.status === 200 && !isRangeRequest;
+
+  if (isCacheable) {
+    forwardHeaders["Cache-Control"] = "public, max-age=3600";
+    forwardHeaders["X-QMeet-Cache"] = "MISS";
+
+    // Clone for cache storage before consuming the body for the client.
+    // Each request has its own b2Response from its own fetch(), so
+    // concurrent misses do not share or corrupt streams.
+    const cacheResponse = b2Response.clone();
+    const cacheHeaders = new Headers(cacheResponse.headers);
+    cacheHeaders.set("Cache-Control", "public, max-age=3600");
+    cacheHeaders.delete("X-QMeet-Cache");
+
+    try {
+      const cacheRequest = new Request(`${url.origin}${url.pathname}`, {
+        method: "GET",
+      });
+      await caches.default.put(
+        cacheRequest,
+        new Response(cacheResponse.body, {
+          status: cacheResponse.status,
+          headers: cacheHeaders,
+        })
+      );
+    } catch {
+      // Cache put failure is non-fatal; client still gets the response.
+    }
+
+    return new Response(b2Response.body, {
+      status: b2Response.status,
+      headers: forwardHeaders,
+    });
+  }
+
+  // Range request: BYPASS, never cache partial content.
+  forwardHeaders["Cache-Control"] = "private, no-store";
+  forwardHeaders["X-QMeet-Cache"] = "BYPASS";
+  console.log(
+    `[media-diag] cache BYPASS key=${key} range=true b2Fetched=${b2Fetched}`
+  );
   return new Response(b2Response.body, {
     status: b2Response.status,
     headers: forwardHeaders,

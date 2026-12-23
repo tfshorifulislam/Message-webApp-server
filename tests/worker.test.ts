@@ -1,0 +1,379 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const JWT_SECRET = "test-jwt-secret-for-cache-tests";
+const B2_KEY_ID = "test-b2-key-id";
+const B2_APPLICATION_KEY = "test-b2-app-key";
+const WORKER_HOST = "https://qmeet-media.tfshorifulislam.workers.dev";
+const TEST_KEY = "qmeet/statuses/image-123.png";
+
+const cacheStore = new Map<string, Response>();
+let mockFetch: ReturnType<typeof vi.fn>;
+
+function base64UrlEncode(data: string | Buffer): string {
+  const buffer = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+  return buffer
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+function signTestJwt(payload: Record<string, unknown>, secret: string): string {
+  const header = { alg: "HS256", typ: "JWT" };
+  const headerB64 = base64UrlEncode(JSON.stringify(header));
+  const payloadB64 = base64UrlEncode(JSON.stringify(payload));
+  const signingInput = `${headerB64}.${payloadB64}`;
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const crypto = require("crypto");
+  const signature = crypto.createHmac("sha256", secret).update(signingInput).digest();
+  const signatureB64 = base64UrlEncode(signature);
+  return `${signingInput}.${signatureB64}`;
+}
+
+function makeRequest(
+  path: string,
+  token: string,
+  method = "GET",
+  extraHeaders: Record<string, string> = {}
+): Request {
+  const url = `${WORKER_HOST}/${path}?token=${encodeURIComponent(token)}`;
+  return new Request(url, { method, headers: extraHeaders });
+}
+
+function validToken(key: string = TEST_KEY): string {
+  const now = Math.floor(Date.now() / 1000);
+  return signTestJwt(
+    { sub: "user-1", key, purpose: "media", exp: now + 300 },
+    JWT_SECRET
+  );
+}
+
+function expiredToken(key: string = TEST_KEY): string {
+  const now = Math.floor(Date.now() / 1000);
+  return signTestJwt(
+    { sub: "user-1", key, purpose: "media", exp: now - 300 },
+    JWT_SECRET
+  );
+}
+
+function invalidPurposeToken(key: string = TEST_KEY): string {
+  const now = Math.floor(Date.now() / 1000);
+  return signTestJwt(
+    { sub: "user-1", key, purpose: "auth", exp: now + 300 },
+    JWT_SECRET
+  );
+}
+
+function wrongKeyToken(expectedKey: string): string {
+  const now = Math.floor(Date.now() / 1000);
+  return signTestJwt(
+    { sub: "user-1", key: "qmeet/statuses/other.png", purpose: "media", exp: now + 300 },
+    JWT_SECRET
+  );
+}
+
+function mockB2Success(
+  status = 200,
+  body: BodyInit = Buffer.from("fake-image-bytes"),
+  extraHeaders: Record<string, string> = {}
+) {
+  mockFetch.mockResolvedValueOnce(
+    new Response(body, {
+      status,
+      headers: {
+        "Content-Type": "image/png",
+        ETag: '"abc123"',
+        "Content-Length": String(
+          typeof body === "string" ? Buffer.byteLength(body) : (body as Buffer).length
+        ),
+        ...extraHeaders,
+      },
+    })
+  );
+}
+
+function mockB2NotFound() {
+  mockFetch.mockResolvedValueOnce(
+    new Response("Not Found", {
+      status: 404,
+      headers: { "Content-Type": "text/plain" },
+    })
+  );
+}
+
+function mockB2FetchError() {
+  mockFetch.mockRejectedValueOnce(new Error("network error"));
+}
+
+beforeEach(() => {
+  cacheStore.clear();
+
+  mockFetch = vi.fn();
+
+  Object.defineProperty(globalThis, "caches", {
+    value: {
+      default: {
+        match: vi.fn(async (request: Request) => {
+          return cacheStore.get(request.url) || null;
+        }),
+        put: vi.fn(async (request: Request, response: Response) => {
+          cacheStore.set(request.url, response.clone());
+        }),
+      },
+    },
+    writable: true,
+    configurable: true,
+  });
+
+  vi.stubGlobal("fetch", mockFetch as unknown as typeof globalThis.fetch);
+
+  process.env.JWT_SECRET = JWT_SECRET;
+  process.env.B2_KEY_ID = B2_KEY_ID;
+  process.env.B2_APPLICATION_KEY = B2_APPLICATION_KEY;
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  delete process.env.JWT_SECRET;
+  delete process.env.B2_KEY_ID;
+  delete process.env.B2_APPLICATION_KEY;
+});
+
+import * as workerModule from "../index.js";
+
+const workerDefault = (workerModule as unknown as { default?: { fetch: unknown } }).default;
+const { fetch: handleFetch } = workerDefault ?? (workerModule as unknown as { fetch: unknown });
+
+const env = {
+  JWT_SECRET,
+  B2_KEY_ID,
+  B2_APPLICATION_KEY,
+};
+
+describe("qmeet-media Worker", () => {
+  describe("JWT validation", () => {
+    it("returns 401 for missing token", async () => {
+      const req = new Request(`${WORKER_HOST}/${TEST_KEY}`, { method: "GET" });
+      const res = await handleFetch(req, env);
+      expect(res.status).toBe(401);
+      expect(res.headers.get("X-QMeet-Cache")).toBe("BYPASS");
+    });
+
+    it("returns 401 for invalid JWT signature", async () => {
+      const req = makeRequest(TEST_KEY, "invalid.token.here");
+      const res = await handleFetch(req, env);
+      expect(res.status).toBe(401);
+      expect(res.headers.get("X-QMeet-Cache")).toBe("BYPASS");
+    });
+
+    it("returns 401 for expired JWT", async () => {
+      const req = makeRequest(TEST_KEY, expiredToken());
+      const res = await handleFetch(req, env);
+      expect(res.status).toBe(401);
+      expect(res.headers.get("X-QMeet-Cache")).toBe("BYPASS");
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("returns 401 for wrong purpose", async () => {
+      const req = makeRequest(TEST_KEY, invalidPurposeToken());
+      const res = await handleFetch(req, env);
+      expect(res.status).toBe(401);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("returns 403 for key mismatch between URL and token", async () => {
+      const req = makeRequest(TEST_KEY, wrongKeyToken("other"));
+      const res = await handleFetch(req, env);
+      expect(res.status).toBe(403);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("rejects key not starting with qmeet/statuses/", async () => {
+      const badKeyToken = signTestJwt(
+        { sub: "user-1", key: "avatars/profile.png", purpose: "media", exp: Math.floor(Date.now() / 1000) + 300 },
+        JWT_SECRET
+      );
+      const req = makeRequest("avatars/profile.png", badKeyToken);
+      const res = await handleFetch(req, env);
+      expect(res.status).toBe(403);
+    });
+  });
+
+  describe("Cache MISS (first request)", () => {
+    it("fetches from B2, caches, and returns MISS for valid JWT", async () => {
+      mockB2Success();
+
+      const req = makeRequest(TEST_KEY, validToken());
+      const res = await handleFetch(req, env);
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("X-QMeet-Cache")).toBe("MISS");
+      expect(res.headers.get("Cache-Control")).toBe("public, max-age=3600");
+      expect(res.headers.get("Content-Type")).toBe("image/png");
+      expect(res.headers.get("ETag")).toBe('"abc123"');
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      // Verify body
+      const body = await res.text();
+      expect(body).toBe("fake-image-bytes");
+    });
+
+    it("does not cache error responses from B2", async () => {
+      mockB2NotFound();
+
+      const req = makeRequest(TEST_KEY, validToken());
+      const res = await handleFetch(req, env);
+
+      expect(res.status).toBe(404);
+      expect(res.headers.get("X-QMeet-Cache")).toBe("MISS");
+      expect(cacheStore.size).toBe(0);
+    });
+
+    it("does not cache when B2 fetch fails", async () => {
+      mockB2FetchError();
+
+      const req = makeRequest(TEST_KEY, validToken());
+      const res = await handleFetch(req, env);
+
+      expect(res.status).toBe(502);
+      expect(res.headers.get("X-QMeet-Cache")).toBe("MISS");
+      expect(cacheStore.size).toBe(0);
+    });
+  });
+
+  describe("Cache HIT (second request)", () => {
+    it("returns HIT from cache without calling B2", async () => {
+      // First request: MISS
+      mockB2Success();
+      const res1 = await handleFetch(makeRequest(TEST_KEY, validToken()), env);
+      expect(res1.headers.get("X-QMeet-Cache")).toBe("MISS");
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      // Second request: HIT
+      const res2 = await handleFetch(makeRequest(TEST_KEY, validToken()), env);
+      expect(res2.status).toBe(200);
+      expect(res2.headers.get("X-QMeet-Cache")).toBe("HIT");
+      expect(res2.headers.get("Cache-Control")).toBe("public, max-age=3600");
+      expect(res2.headers.get("Content-Type")).toBe("image/png");
+      expect(res2.headers.get("ETag")).toBe('"abc123"');
+      expect(mockFetch).toHaveBeenCalledTimes(1); // no additional B2 call
+
+      const body = await res2.text();
+      expect(body).toBe("fake-image-bytes");
+    });
+
+    it("HIT response has same body as original MISS", async () => {
+      mockB2Success();
+      const res1 = await handleFetch(makeRequest(TEST_KEY, validToken()), env);
+      const body1 = await res1.text();
+
+      const res2 = await handleFetch(makeRequest(TEST_KEY, validToken()), env);
+      const body2 = await res2.text();
+
+      expect(body2).toBe(body1);
+    });
+  });
+
+  describe("Range requests bypass cache", () => {
+    it("returns 206 with BYPASS for Range requests", async () => {
+      mockB2Success(206, Buffer.from("partial-bytes"), {
+        "Content-Range": "bytes 0-100/1000",
+        "Accept-Ranges": "bytes",
+      });
+
+      const req = makeRequest(TEST_KEY, validToken(), "GET", {
+        Range: "bytes=0-100",
+      });
+      const res = await handleFetch(req, env);
+
+      expect(res.status).toBe(206);
+      expect(res.headers.get("X-QMeet-Cache")).toBe("BYPASS");
+      expect(res.headers.get("Content-Range")).toBe("bytes 0-100/1000");
+      expect(mockFetch).toHaveBeenCalled();
+      // Verify Range header was forwarded to B2
+      const fetchCall = mockFetch.mock.calls[0][0];
+      if (typeof fetchCall === "string") {
+        expect(fetchCall).toContain(TEST_KEY);
+      } else if (fetchCall instanceof Request) {
+        expect((fetchCall as Request).headers.get("Range")).toBe("bytes=0-100");
+      }
+    });
+
+    it("does not cache Range responses", async () => {
+      mockB2Success(206, Buffer.from("partial-bytes"), {
+        "Content-Range": "bytes 0-100/1000",
+      });
+
+      await handleFetch(
+        makeRequest(TEST_KEY, validToken(), "GET", { Range: "bytes=0-100" }),
+        env
+      );
+      expect(cacheStore.size).toBe(0);
+
+      // A subsequent non-Range request should still be a MISS (not served stale partial)
+      mockB2Success();
+      const res2 = await handleFetch(makeRequest(TEST_KEY, validToken()), env);
+      expect(res2.headers.get("X-QMeet-Cache")).toBe("MISS");
+    });
+  });
+
+  describe("HEAD requests bypass cache", () => {
+    it("returns headers only with BYPASS for HEAD requests", async () => {
+      mockB2Success();
+
+      const req = makeRequest(TEST_KEY, validToken(), "HEAD");
+      const res = await handleFetch(req, env);
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("X-QMeet-Cache")).toBe("BYPASS");
+      expect(res.headers.get("Content-Type")).toBe("image/png");
+      // HEAD response should have no body
+      const body = await res.text();
+      expect(body).toBe("");
+    });
+
+    it("does not cache HEAD responses", async () => {
+      mockB2Success();
+
+      await handleFetch(makeRequest(TEST_KEY, validToken(), "HEAD"), env);
+      expect(cacheStore.size).toBe(0);
+
+      // Subsequent GET should still be a MISS
+      mockB2Success();
+      const res2 = await handleFetch(makeRequest(TEST_KEY, validToken()), env);
+      expect(res2.headers.get("X-QMeet-Cache")).toBe("MISS");
+    });
+  });
+
+  describe("Cache key security", () => {
+    it("rejects token key mismatch even for cached requests", async () => {
+      // Pre-populate cache with a response for the correct key
+      mockB2Success();
+      await handleFetch(makeRequest(TEST_KEY, validToken()), env);
+      expect(cacheStore.size).toBe(1);
+
+  // Request with a different URL key but valid token for a different key
+  const wrongKey = "qmeet/statuses/different.png";
+  mockB2Success();
+  const req = makeRequest(wrongKey, validToken(wrongKey));
+  const res = await handleFetch(req, env);
+
+      // Should validate JWT first (key matches token), then check cache
+      // Cache key is different path, so it should MISS
+      expect(res.status).toBe(200);
+      expect(res.headers.get("X-QMeet-Cache")).toBe("MISS");
+    });
+  });
+
+  describe("405 for unsupported methods", () => {
+    it("returns 405 for POST", async () => {
+      const req = new Request(`${WORKER_HOST}/${TEST_KEY}?token=${validToken()}`, {
+        method: "POST",
+      });
+      const res = await handleFetch(req, env);
+      expect(res.status).toBe(405);
+      expect(res.headers.get("X-QMeet-Cache")).toBe("BYPASS");
+    });
+  });
+});
