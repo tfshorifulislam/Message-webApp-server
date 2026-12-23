@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const MAX_COMMENT_CONTENT_LENGTH = 1000;
+export const MAX_COMMENT_CONTENT_LENGTH = 100;
 export const MAX_COMMENT_DEPTH = 10;
 
 const trimmedContent = z
@@ -38,3 +38,4 @@ export const listPostCommentsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: z.coerce.number().int().min(1).max(10).optional().default(10),
 });
+

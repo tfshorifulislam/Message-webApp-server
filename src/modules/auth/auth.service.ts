@@ -109,13 +109,10 @@ export async function findOrCreateGoogleUser(
 
       const updated = await client.query<UserRow>(
         `UPDATE users
-         SET name = $1,
-             avatar_url = COALESCE($2, avatar_url),
-             last_seen = NOW(),
-             updated_at = NOW()
-         WHERE id = $3
+         SET last_seen = NOW()
+         WHERE id = $1
          RETURNING id, google_id, name, email, username, avatar_url, bio, is_active, last_seen, created_at`,
-        [profile.name, profile.avatarUrl, existingUser.id]
+        [existingUser.id]
       );
 
       return updated.rows[0];

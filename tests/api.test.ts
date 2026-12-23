@@ -175,6 +175,141 @@ describe("Callink Backend Integration Tests", () => {
       verifySpy.mockRestore();
     });
 
+    it("keeps existing profile fields when a Google user logs in again", async () => {
+      const regressionGoogleId = `test_google_${testRunId}_profile_regression`;
+      const regressionEmail = `test_${testRunId}_profile_regression@example.com`;
+
+      const created = await findOrCreateGoogleUser({
+        googleId: regressionGoogleId,
+        email: regressionEmail,
+        name: "Regression Google User",
+        avatarUrl: "https://example.com/regression-original.png",
+      });
+      createdUserIds.push(created.user.id);
+
+      const meRes = await request(app)
+        .get("/api/auth/me")
+        .set("Cookie", `${config.cookie.authName}=${created.token}`);
+      const csrf =
+        extractCookies(meRes.headers["set-cookie"])[config.cookie.csrfName] ||
+        meRes.body.csrfToken;
+      const cookieHeader = `${config.cookie.authName}=${created.token}; ${config.cookie.csrfName}=${csrf}`;
+
+      const customName = "Custom QMeet Name";
+      const customAvatar = "https://example.com/custom-avatar.png";
+      const customUsername = `custom_${Date.now().toString(36)}`;
+
+      const updateRes = await request(app)
+        .patch("/api/users/me")
+        .set("Cookie", cookieHeader)
+        .set("x-csrf-token", csrf)
+        .send({
+          name: customName,
+          avatarUrl: customAvatar,
+          username: customUsername,
+        });
+
+      expect(updateRes.status).toBe(200);
+      expect(updateRes.body.data.name).toBe(customName);
+      expect(updateRes.body.data.avatarUrl).toBe(customAvatar);
+      expect(updateRes.body.data.username).toBe(customUsername);
+
+      const getTokenSpy = vi
+        .spyOn(googleOAuthClient, "getToken")
+        .mockResolvedValueOnce({
+          tokens: { id_token: "mock-id-token" },
+          res: null,
+        } as never);
+
+      const verifySpy = vi
+        .spyOn(googleOAuthClient, "verifyIdToken")
+        .mockResolvedValueOnce({
+          getPayload: () => ({
+            sub: regressionGoogleId,
+            email: regressionEmail,
+            email_verified: true,
+            name: "Different Google Name",
+            picture: "https://example.com/google-changed.png",
+          }),
+        } as never);
+
+      const state = "valid-oauth-state-existing-user";
+      const callbackRes = await request(app)
+        .get(`/api/auth/google/callback?code=auth-code&state=${state}`)
+        .set("Cookie", `${config.cookie.oauthStateName}=${state}`);
+
+      expect(callbackRes.status).toBe(302);
+      expect(callbackRes.headers.location).toBe(config.frontendUrl);
+
+      getTokenSpy.mockRestore();
+      verifySpy.mockRestore();
+
+      const afterRes = await request(app)
+        .get("/api/users/me")
+        .set("Cookie", cookieHeader);
+
+      expect(afterRes.status).toBe(200);
+      expect(afterRes.body.data.name).toBe(customName);
+      expect(afterRes.body.data.avatarUrl).toBe(customAvatar);
+      expect(afterRes.body.data.username).toBe(customUsername);
+    });
+
+    it("creates a new Google user with Google profile fields and a generated username", async () => {
+      const googleId = `oauth_sub_${testRunId}_profile_creation`;
+      const email = `oauth_${testRunId}_profile_creation@example.com`;
+      const googleName = "New Google Profile User";
+      const googleAvatar = "https://example.com/new-google-avatar.png";
+
+      const getTokenSpy = vi
+        .spyOn(googleOAuthClient, "getToken")
+        .mockResolvedValueOnce({
+          tokens: { id_token: "mock-id-token" },
+          res: null,
+        } as never);
+
+      const verifySpy = vi
+        .spyOn(googleOAuthClient, "verifyIdToken")
+        .mockResolvedValueOnce({
+          getPayload: () => ({
+            sub: googleId,
+            email,
+            email_verified: true,
+            name: googleName,
+            picture: googleAvatar,
+          }),
+        } as never);
+
+      const state = "valid-oauth-state-new-user";
+      const callbackRes = await request(app)
+        .get(`/api/auth/google/callback?code=auth-code&state=${state}`)
+        .set("Cookie", `${config.cookie.oauthStateName}=${state}`);
+
+      expect(callbackRes.status).toBe(302);
+      expect(callbackRes.headers.location).toBe(config.frontendUrl);
+
+      const cookies = extractCookies(callbackRes.headers["set-cookie"]);
+      expect(cookies[config.cookie.authName]).toBeTruthy();
+
+      const meRes = await request(app)
+        .get("/api/auth/me")
+        .set("Cookie", `${config.cookie.authName}=${cookies[config.cookie.authName]}`);
+
+      expect(meRes.status).toBe(200);
+      expect(meRes.body.data.name).toBe(googleName);
+      expect(meRes.body.data.avatarUrl).toBe(googleAvatar);
+      expect(meRes.body.data.username).toMatch(/^[a-z0-9_]{3,30}$/);
+
+      const dbUser = await pool.query<{ id: string }>(
+        "SELECT id FROM users WHERE google_id = $1",
+        [googleId]
+      );
+      expect(dbUser.rowCount).toBe(1);
+      createdUserIds.push(dbUser.rows[0].id);
+
+      getTokenSpy.mockRestore();
+      verifySpy.mockRestore();
+    });
+
     it("GET /api/auth/google/callback redirects to /login with error when Google token exchange fails", async () => {
       const getTokenSpy = vi
         .spyOn(googleOAuthClient, "getToken")
