@@ -1,5 +1,6 @@
 import dotenv from "dotenv";
 import path from "path";
+import { createUrlConfig } from "./urls";
 
 dotenv.config({
   path: path.join(process.cwd(), ".env"),
@@ -47,13 +48,13 @@ const turnServerUrls = parseUrlList(
 
 const nodeEnv = process.env.NODE_ENV || "development";
 const isProduction = nodeEnv === "production";
-const backendUrl = (process.env.BACKEND_URL || "http://localhost:8000").replace(/\/+$/, "");
-const frontendUrl = (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, "");
-const googleCallbackPath = "/api/auth/google/callback";
-const googleCallbackUrl = (
-  process.env.GOOGLE_CALLBACK_URL ||
-  `${isProduction ? frontendUrl : backendUrl}${googleCallbackPath}`
-).replace(/\/+$/, "");
+const urls = createUrlConfig({
+  isProduction,
+  backendUrl: process.env.BACKEND_URL,
+  frontendUrl: process.env.FRONTEND_URL,
+  googleCallbackUrl: process.env.GOOGLE_CALLBACK_URL,
+  workerMediaUrl: process.env.WORKER_MEDIA_URL,
+});
 
 export const config = {
   nodeEnv,
@@ -63,11 +64,14 @@ export const config = {
   google: {
     clientId: getRequiredEnv("GOOGLE_CLIENT_ID"),
     clientSecret: getRequiredEnv("GOOGLE_CLIENT_SECRET"),
-    callbackPath: googleCallbackPath,
-    callbackUrl: googleCallbackUrl,
+    callbackPath: urls.googleCallbackPath,
+    callbackUrl: urls.googleCallbackUrl,
   },
-  backendUrl,
-  frontendUrl,
+  urls,
+  backendUrl: urls.backendUrl,
+  apiBaseUrl: urls.apiBaseUrl,
+  socketUrl: urls.socketUrl,
+  frontendUrl: urls.frontendUrl,
   jwt: {
     secret: getRequiredEnv("JWT_SECRET"),
     expiresIn: process.env.JWT_EXPIRES_IN || "7d",
@@ -106,10 +110,7 @@ export const config = {
     apiKey: (process.env.CLOUDINARY_API_KEY || "").trim(),
     apiSecret: (process.env.CLOUDINARY_API_SECRET || "").trim(),
   },
-  workerMediaUrl: (
-    process.env.WORKER_MEDIA_URL ||
-    "https://qmeet-media.tfshorifulislam.workers.dev/"
-  ).replace(/\/+$/, ""),
+  workerMediaUrl: urls.workerMediaUrl,
 } as const;
 
 export default config;
