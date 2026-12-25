@@ -60,9 +60,6 @@ export const createTextStatusSchema = z.object({
     .trim()
     .regex(/^#[0-9a-fA-F]{3,8}$/, "Invalid background color hex")
     .optional(),
-  musicTrackId: z.string().uuid("Invalid music track ID").optional(),
-  musicStartSeconds: z.coerce.number().int().min(0).optional(),
-  musicEndSeconds: z.coerce.number().int().min(1).optional(),
 });
 
 export const uploadImageStatusQuerySchema = z.object({
@@ -72,9 +69,6 @@ export const uploadImageStatusQuerySchema = z.object({
     .min(1, "Caption is required for image posts")
     .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters"),
   fileName: z.string().trim().min(1).max(255).optional().default("status"),
-  musicTrackId: z.string().uuid("Invalid music track ID").optional(),
-  musicStartSeconds: z.coerce.number().int().min(0).optional(),
-  musicEndSeconds: z.coerce.number().int().min(1).optional(),
 });
 
 export const listStatusesQuerySchema = z.object({
@@ -175,9 +169,6 @@ export const createVideoStatusSchema = z.object({
     .trim()
     .min(1, "Caption is required for video posts")
     .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters"),
-  musicTrackId: z.string().uuid("Invalid music track ID").optional(),
-  musicStartSeconds: z.coerce.number().int().min(0).optional(),
-  musicEndSeconds: z.coerce.number().int().min(1).optional(),
 });
 
 export const authorizeAudioStatusSchema = z.object({

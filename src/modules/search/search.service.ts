@@ -111,19 +111,6 @@ const STATUS_PROJECTION = `
   s.audio_public_id, s.audio_url, s.audio_mime_type, s.audio_byte_size,
   s.audio_duration_seconds, s.audio_waveform,
   s.visibility, s.expires_at, s.created_at,
-  s.music_track_id, s.music_start_seconds, s.music_end_seconds,
-  mt.title AS mt_title,
-  mt.artist AS mt_artist,
-  mt.language AS mt_language,
-  mt.genre AS mt_genre,
-  mt.mood AS mt_mood,
-  mt.duration_seconds AS mt_duration_seconds,
-  mt.audio_url AS mt_audio_url,
-  mt.cover_image_url AS mt_cover_image_url,
-  mt.license_type AS mt_license_type,
-  mt.source AS mt_source,
-  mt.is_trending AS mt_is_trending,
-  mt.play_count AS mt_play_count,
   u.name AS author_name,
   u.username AS author_username,
   u.avatar_url AS author_avatar_url,
@@ -238,7 +225,6 @@ async function searchPosts(
       `SELECT ${STATUS_PROJECTION}
        FROM user_statuses s
        JOIN users u ON u.id = s.user_id
-       LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
        WHERE ${whereClause}
        ORDER BY s.created_at DESC
        LIMIT $4 OFFSET $5`,
@@ -356,7 +342,6 @@ export async function getPostsByHashtag(
        JOIN status_hashtags sh ON sh.hashtag_id = h.id
        JOIN user_statuses s ON s.id = sh.status_id
        JOIN users u ON u.id = s.user_id
-       LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
        WHERE h.name = $2
          AND s.deleted_at IS NULL
          AND s.visibility = 'public'

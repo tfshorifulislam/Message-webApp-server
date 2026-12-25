@@ -1,5 +1,3 @@
-import { MusicTrack } from "../music/music.types";
-
 export type StatusType = "text" | "image" | "video" | "audio";
 
 export type StatusVisibility = "public";
@@ -12,13 +10,6 @@ export interface StatusAuthor {
   /** Effective Verified Profile status (paid subscription active). */
   isVerified?: boolean;
   verifiedUntil?: string | null;
-}
-
-export interface StatusMusicSelection {
-  trackId: string;
-  startSeconds: number;
-  endSeconds: number;
-  track: MusicTrack;
 }
 
 export interface StatusItem {
@@ -48,7 +39,6 @@ export interface StatusItem {
   commentCount: number;
   viewCount: number;
   reactedByMe: boolean;
-  music: StatusMusicSelection | null;
   author: StatusAuthor;
 }
 

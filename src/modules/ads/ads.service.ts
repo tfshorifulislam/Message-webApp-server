@@ -586,12 +586,6 @@ export async function listMyEligiblePosts(
          s.video_width, s.video_height, s.audio_public_id, s.audio_url,
          s.audio_mime_type, s.audio_byte_size, s.audio_duration_seconds,
          s.audio_waveform, s.visibility, s.view_count, s.created_at,
-         s.music_track_id, s.music_start_seconds, s.music_end_seconds,
-         NULL AS mt_title, NULL AS mt_artist, NULL AS mt_language,
-         NULL AS mt_genre, NULL AS mt_mood, NULL AS mt_duration_seconds,
-         NULL AS mt_audio_url, NULL AS mt_cover_image_url,
-         NULL AS mt_license_type, NULL AS mt_source,
-         FALSE AS mt_is_trending, NULL AS mt_play_count,
          u.name AS author_name, u.username AS author_username,
          u.avatar_url AS author_avatar_url,
          (SELECT COUNT(*)::int FROM status_reactions sr
@@ -662,21 +656,6 @@ const SPONSORED_SELECT_COLUMNS = `
   s.audio_waveform,
   s.visibility,
   s.created_at,
-  s.music_track_id,
-  s.music_start_seconds,
-  s.music_end_seconds,
-  mt.title AS mt_title,
-  mt.artist AS mt_artist,
-  mt.language AS mt_language,
-  mt.genre AS mt_genre,
-  mt.mood AS mt_mood,
-  mt.duration_seconds AS mt_duration_seconds,
-  mt.audio_url AS mt_audio_url,
-  mt.cover_image_url AS mt_cover_image_url,
-  mt.license_type AS mt_license_type,
-  mt.source AS mt_source,
-  mt.is_trending AS mt_is_trending,
-  mt.play_count AS mt_play_count,
   u.name AS author_name,
   u.username AS author_username,
   u.avatar_url AS author_avatar_url,
@@ -727,8 +706,6 @@ export async function fetchSponsoredCandidates(
      FROM ad_campaigns c
      JOIN user_statuses s ON s.id = c.post_id
      JOIN users u ON u.id = s.user_id
-     LEFT JOIN music_tracks mt
-       ON mt.id = s.music_track_id AND mt.is_active = TRUE
      WHERE c.status = 'active'
        AND c.start_at <= NOW() AND c.end_at > NOW()
        AND c.advertiser_id <> $1

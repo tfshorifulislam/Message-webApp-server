@@ -404,13 +404,10 @@ export function normalizeTopics(
 export interface StatusTopicSource {
   type: string;
   textContent: string | null;
-  musicGenre?: string | null;
-  musicMood?: string | null;
-  musicLanguage?: string | null;
 }
 
 export interface ExtractedTopics {
-  /** Whole phrases: post type, music genre/mood/language. */
+  /** Whole phrases: post type. */
   phrases: Set<string>;
   /** Individual tokens: hashtags and words from the text body. */
   tokens: Set<string>;
@@ -431,9 +428,6 @@ export function extractStatusTopics(source: StatusTopicSource): ExtractedTopics 
     if (normalized) phrases.add(normalized);
   };
   addPhrase(source.type);
-  addPhrase(source.musicGenre);
-  addPhrase(source.musicMood);
-  addPhrase(source.musicLanguage);
 
   const text = (source.textContent ?? "").toLowerCase().slice(0, MAX_TEXT_TOPIC_CHARS);
   const tokens = new Set<string>();

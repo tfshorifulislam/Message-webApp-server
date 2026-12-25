@@ -11,11 +11,6 @@ import {
   verifiedUntilToIso,
 } from "../subscription/verified-status";
 import { assertConversationParticipant } from "../conversations/conversations.service";
-import {
-  getMusicTrackById,
-  incrementMusicTrackPlayCount,
-} from "../music/music.service";
-import { MusicLanguage } from "../music/music.types";
 import { createStatusLikeNotification } from "../notifications/notifications.service";
 import {
   deleteFile as deleteB2File,
@@ -244,21 +239,6 @@ export interface StatusRow {
   comment_count?: number | string;
   view_count?: number | string;
   reacted_by_me?: boolean;
-  music_track_id?: string | null;
-  music_start_seconds?: number | null;
-  music_end_seconds?: number | null;
-  mt_title?: string | null;
-  mt_artist?: string | null;
-  mt_language?: MusicLanguage | null;
-  mt_genre?: string | null;
-  mt_mood?: string | null;
-  mt_duration_seconds?: number | null;
-  mt_audio_url?: string | null;
-  mt_cover_image_url?: string | null;
-  mt_license_type?: string | null;
-  mt_source?: string | null;
-  mt_is_trending?: boolean | null;
-  mt_play_count?: number | null;
 }
 
 async function buildMediaUrl(
@@ -318,37 +298,6 @@ export function mapStatusRow(row: StatusRow): StatusItem {
       ? row.image_url || `/statuses/${row.id}/image`
       : null;
 
-  const music =
-    row.music_track_id &&
-    row.mt_title &&
-    row.mt_artist &&
-    row.mt_audio_url &&
-    row.music_start_seconds !== null &&
-    row.music_start_seconds !== undefined &&
-    row.music_end_seconds !== null &&
-    row.music_end_seconds !== undefined
-      ? {
-          trackId: row.music_track_id,
-          startSeconds: Number(row.music_start_seconds),
-          endSeconds: Number(row.music_end_seconds),
-          track: {
-            id: row.music_track_id,
-            title: row.mt_title,
-            artist: row.mt_artist,
-            language: row.mt_language || "English",
-            genre: row.mt_genre || "Classic",
-            mood: row.mt_mood || "Calm",
-            durationSeconds: Number(row.mt_duration_seconds ?? 180),
-            audioUrl: row.mt_audio_url,
-            coverImageUrl: row.mt_cover_image_url ?? null,
-            licenseType: row.mt_license_type || "Public Domain",
-            source: row.mt_source || "Wikimedia Commons",
-            isTrending: Boolean(row.mt_is_trending),
-            playCount: Number(row.mt_play_count ?? 0),
-          },
-        }
-      : null;
-
   return {
     id: row.id,
     userId: row.user_id,
@@ -397,7 +346,6 @@ export function mapStatusRow(row: StatusRow): StatusItem {
     commentCount: Number(row.comment_count ?? 0),
     viewCount: Number(row.view_count ?? 0),
     reactedByMe: Boolean(row.reacted_by_me),
-    music,
     author: {
       id: row.user_id,
       name: row.author_name,
@@ -407,33 +355,6 @@ export function mapStatusRow(row: StatusRow): StatusItem {
       verifiedUntil: verifiedUntilToIso(row.author_verified_until),
     },
   };
-}
-
-async function resolveValidatedMusicSelection(
-  musicTrackId?: string,
-  startSeconds?: number,
-  endSeconds?: number
-): Promise<{ trackId: string; startSeconds: number; endSeconds: number } | null> {
-  if (!musicTrackId) return null;
-  const track = await getMusicTrackById(musicTrackId);
-  const start = Math.max(0, Math.floor(startSeconds ?? 0));
-  const defaultEnd = Math.min(track.durationSeconds, start + 30);
-  const end = Math.min(
-    track.durationSeconds,
-    Math.floor(endSeconds ?? defaultEnd)
-  );
-  const segLen = end - start;
-  const minRequired = Math.min(15, track.durationSeconds);
-
-  if (segLen < minRequired || segLen > 30 || end <= start) {
-    throw new AppError(
-      "Music segment must be between 15 and 30 seconds",
-      400,
-      "INVALID_MUSIC_SEGMENT"
-    );
-  }
-
-  return { trackId: track.id, startSeconds: start, endSeconds: end };
 }
 
 /**
@@ -483,9 +404,6 @@ export async function createTextStatus(
   input: {
     textContent: string;
     backgroundColor?: string;
-    musicTrackId?: string;
-    musicStartSeconds?: number;
-    musicEndSeconds?: number;
   }
 ): Promise<StatusItem> {
   const trimmed = input.textContent.trim();
@@ -500,37 +418,23 @@ export async function createTextStatus(
     );
   }
 
-  const music = await resolveValidatedMusicSelection(
-    input.musicTrackId,
-    input.musicStartSeconds,
-    input.musicEndSeconds
-  );
-
   const inserted = await withTransaction(async (client) => {
     await assertDailyPostLimitNotReached(client, userId);
     const res = await client.query<{ id: string }>(
       `INSERT INTO user_statuses (
-         user_id, type, text_content, background_color, visibility, expires_at,
-         music_track_id, music_start_seconds, music_end_seconds
+         user_id, type, text_content, background_color, visibility, expires_at
        )
-       VALUES ($1, 'text', $2, $3, 'public', NULL, $4, $5, $6)
+       VALUES ($1, 'text', $2, $3, 'public', NULL)
        RETURNING id`,
       [
         userId,
         trimmed,
         input.backgroundColor || DEFAULT_STATUS_BG,
-        music?.trackId ?? null,
-        music?.startSeconds ?? null,
-        music?.endSeconds ?? null,
       ]
     );
     await syncStatusHashtags(client, res.rows[0].id, trimmed);
     return res;
   });
-
-  if (music) {
-    void incrementMusicTrackPlayCount(music.trackId).catch(() => {});
-  }
 
   return getStatusById(inserted.rows[0].id, userId);
 }
@@ -542,9 +446,6 @@ export async function createImageStatus(
     fileName: string;
     mimeType: string;
     caption?: string;
-    musicTrackId?: string;
-    musicStartSeconds?: number;
-    musicEndSeconds?: number;
   }
 ): Promise<StatusItem> {
   if (!Buffer.isBuffer(input.fileBuffer) || input.fileBuffer.length === 0) {
@@ -615,12 +516,6 @@ export async function createImageStatus(
     fileName: safeFileName,
   });
 
-  const music = await resolveValidatedMusicSelection(
-    input.musicTrackId,
-    input.musicStartSeconds,
-    input.musicEndSeconds
-  );
-
   let inserted: { rows: Array<{ id: string }> };
   try {
     inserted = await withTransaction(async (client) => {
@@ -635,12 +530,9 @@ export async function createImageStatus(
            image_mime_type,
            image_byte_size,
            visibility,
-           expires_at,
-           music_track_id,
-           music_start_seconds,
-           music_end_seconds
+           expires_at
          )
-          VALUES ($1, 'image', $2, $3, $4, $5, $6, 'public', NULL, $7, $8, $9)
+          VALUES ($1, 'image', $2, $3, $4, $5, $6, 'public', NULL)
           RETURNING id`,
         [
           userId,
@@ -649,9 +541,6 @@ export async function createImageStatus(
           b2Upload.url,
           "image/webp",
           b2Upload.sizeBytes,
-          music?.trackId ?? null,
-          music?.startSeconds ?? null,
-          music?.endSeconds ?? null,
         ]
       );
       await syncStatusHashtags(client, res.rows[0].id, caption);
@@ -660,10 +549,6 @@ export async function createImageStatus(
   } catch (error) {
     await deleteB2File(b2Upload.key).catch(() => {});
     throw error;
-  }
-
-  if (music) {
-    void incrementMusicTrackPlayCount(music.trackId).catch(() => {});
   }
 
   return getStatusById(inserted.rows[0].id, userId);
@@ -742,21 +627,6 @@ export async function listPublicStatuses(options: {
        s.visibility,
        s.expires_at,
        s.created_at,
-       s.music_track_id,
-       s.music_start_seconds,
-       s.music_end_seconds,
-       mt.title AS mt_title,
-       mt.artist AS mt_artist,
-       mt.language AS mt_language,
-       mt.genre AS mt_genre,
-       mt.mood AS mt_mood,
-       mt.duration_seconds AS mt_duration_seconds,
-       mt.audio_url AS mt_audio_url,
-       mt.cover_image_url AS mt_cover_image_url,
-       mt.license_type AS mt_license_type,
-       mt.source AS mt_source,
-       mt.is_trending AS mt_is_trending,
-       mt.play_count AS mt_play_count,
        u.name AS author_name,
        u.username AS author_username,
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
@@ -766,7 +636,6 @@ export async function listPublicStatuses(options: {
        ${reactedExpr} AS reacted_by_me
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
-     LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
      WHERE ${whereClause}
      ORDER BY s.created_at DESC
      LIMIT ${limitParam} OFFSET ${offsetParam}`,
@@ -825,21 +694,6 @@ export async function listMyStatuses(
        s.visibility,
        s.expires_at,
        s.created_at,
-       s.music_track_id,
-       s.music_start_seconds,
-       s.music_end_seconds,
-       mt.title AS mt_title,
-       mt.artist AS mt_artist,
-       mt.language AS mt_language,
-       mt.genre AS mt_genre,
-       mt.mood AS mt_mood,
-       mt.duration_seconds AS mt_duration_seconds,
-       mt.audio_url AS mt_audio_url,
-       mt.cover_image_url AS mt_cover_image_url,
-       mt.license_type AS mt_license_type,
-       mt.source AS mt_source,
-       mt.is_trending AS mt_is_trending,
-       mt.play_count AS mt_play_count,
        u.name AS author_name,
        u.username AS author_username,
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
@@ -850,7 +704,6 @@ export async function listMyStatuses(
        COUNT(*) OVER()::int AS total_count
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
-     LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
        WHERE s.user_id = $1
          AND s.deleted_at IS NULL
        ORDER BY s.created_at DESC
@@ -909,21 +762,6 @@ export async function getStatusById(
        s.visibility,
        s.expires_at,
        s.created_at,
-       s.music_track_id,
-       s.music_start_seconds,
-       s.music_end_seconds,
-       mt.title AS mt_title,
-       mt.artist AS mt_artist,
-       mt.language AS mt_language,
-       mt.genre AS mt_genre,
-       mt.mood AS mt_mood,
-       mt.duration_seconds AS mt_duration_seconds,
-       mt.audio_url AS mt_audio_url,
-       mt.cover_image_url AS mt_cover_image_url,
-       mt.license_type AS mt_license_type,
-       mt.source AS mt_source,
-       mt.is_trending AS mt_is_trending,
-       mt.play_count AS mt_play_count,
        u.name AS author_name,
        u.username AS author_username,
        u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
@@ -933,7 +771,6 @@ export async function getStatusById(
        ${reactedExpr} AS reacted_by_me
       FROM user_statuses s
       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
-      LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
        WHERE s.id = $1
          AND s.deleted_at IS NULL
          AND s.visibility = 'public'`,
@@ -1270,9 +1107,6 @@ export async function createVideoStatus(
     height: number;
     mimeType: string;
     caption?: string;
-    musicTrackId?: string;
-    musicStartSeconds?: number;
-    musicEndSeconds?: number;
   }
 ): Promise<StatusItem> {
   const token = verifySignedVideoStatusToken(input.uploadToken, userId);
@@ -1314,11 +1148,6 @@ export async function createVideoStatus(
     );
   }
 
-  const music = await resolveValidatedMusicSelection(
-    input.musicTrackId,
-    input.musicStartSeconds,
-    input.musicEndSeconds
-  );
   const caption = input.caption?.trim() || null;
   if (!caption) {
     throw new AppError(
@@ -1364,12 +1193,9 @@ export async function createVideoStatus(
            video_width,
            video_height,
            visibility,
-           expires_at,
-           music_track_id,
-           music_start_seconds,
-           music_end_seconds
+           expires_at
          )
-          VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', NULL, $10, $11, $12)
+          VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', NULL)
           RETURNING id`,
         [
           userId,
@@ -1381,9 +1207,6 @@ export async function createVideoStatus(
           input.durationSeconds,
           input.width,
           input.height,
-          music?.trackId ?? null,
-          music?.startSeconds ?? null,
-          music?.endSeconds ?? null,
         ]
       );
 
@@ -1395,10 +1218,6 @@ export async function createVideoStatus(
       await deleteB2File(expectedB2PublicId).catch(() => {});
     }
     throw error;
-  }
-
-  if (music) {
-    void incrementMusicTrackPlayCount(music.trackId).catch(() => {});
   }
 
   const status = await getStatusById(insertedId, userId);

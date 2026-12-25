@@ -276,21 +276,6 @@ const STATUS_SELECT_COLUMNS = `
   s.audio_waveform,
   s.visibility,
   s.created_at,
-  s.music_track_id,
-  s.music_start_seconds,
-  s.music_end_seconds,
-  mt.title AS mt_title,
-  mt.artist AS mt_artist,
-  mt.language AS mt_language,
-  mt.genre AS mt_genre,
-  mt.mood AS mt_mood,
-  mt.duration_seconds AS mt_duration_seconds,
-  mt.audio_url AS mt_audio_url,
-  mt.cover_image_url AS mt_cover_image_url,
-  mt.license_type AS mt_license_type,
-  mt.source AS mt_source,
-  mt.is_trending AS mt_is_trending,
-  mt.play_count AS mt_play_count,
   u.name AS author_name,
   u.username AS author_username,
   u.avatar_url AS author_avatar_url,
@@ -361,7 +346,6 @@ async function fetchFeedCandidates(
         SELECT ${STATUS_SELECT_COLUMNS}, TRUE AS is_mutual
         FROM user_statuses s
         JOIN users u ON u.id = s.user_id
-        LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
         WHERE ${FEED_ELIGIBILITY}
           AND s.user_id <> $1
           AND s.user_id IN (SELECT author_id FROM mutual_authors)
@@ -377,7 +361,6 @@ async function fetchFeedCandidates(
         SELECT ${STATUS_SELECT_COLUMNS}, FALSE AS is_mutual
         FROM user_statuses s
         JOIN users u ON u.id = s.user_id
-        LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
         WHERE ${FEED_ELIGIBILITY}
           AND s.user_id <> $1
           AND s.user_id NOT IN (SELECT author_id FROM mutual_authors)
@@ -400,9 +383,6 @@ interface ViewerHistoryRow {
   interacted_at: Date;
   type: string;
   text_content: string | null;
-  music_genre: string | null;
-  music_mood: string | null;
-  music_language: string | null;
 }
 
 interface ViewerHistory {
@@ -430,37 +410,30 @@ async function fetchViewerHistory(userId: string): Promise<ViewerHistory> {
   const res = await query<ViewerHistoryRow>(
     `WITH interactions AS (
        (SELECT s.user_id AS author_id, 'like' AS kind, sr.created_at AS interacted_at,
-               s.type, s.text_content,
-               mt.genre AS music_genre, mt.mood AS music_mood, mt.language AS music_language
+               s.type, s.text_content
         FROM status_reactions sr
         JOIN user_statuses s ON s.id = sr.status_id
-        LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
         WHERE sr.user_id = $1
         ORDER BY sr.created_at DESC
         LIMIT $2)
        UNION ALL
        (SELECT s.user_id, 'comment', pc.created_at,
-               s.type, s.text_content,
-               mt.genre, mt.mood, mt.language
+               s.type, s.text_content
         FROM post_comments pc
         JOIN user_statuses s ON s.id = pc.post_id
-        LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
         WHERE pc.user_id = $1 AND pc.deleted_at IS NULL
         ORDER BY pc.created_at DESC
         LIMIT $3)
        UNION ALL
        (SELECT s.user_id, 'view', sv.viewed_at,
-               s.type, s.text_content,
-               mt.genre, mt.mood, mt.language
+               s.type, s.text_content
         FROM status_views sv
         JOIN user_statuses s ON s.id = sv.status_id
-        LEFT JOIN music_tracks mt ON mt.id = s.music_track_id AND mt.is_active = TRUE
         WHERE sv.user_id = $1
         ORDER BY sv.viewed_at DESC
         LIMIT $4)
      )
-     SELECT author_id, kind, interacted_at, type, text_content,
-            music_genre, music_mood, music_language
+     SELECT author_id, kind, interacted_at, type, text_content
      FROM interactions`,
     [userId, VIEWER_HISTORY_LIMIT, COMMENT_HISTORY_LIMIT, VIEW_HISTORY_LIMIT]
   );
@@ -493,9 +466,6 @@ async function fetchViewerHistory(userId: string): Promise<ViewerHistory> {
     const topics = extractStatusTopics({
       type: row.type,
       textContent: row.text_content,
-      musicGenre: row.music_genre,
-      musicMood: row.music_mood,
-      musicLanguage: row.music_language,
     });
     for (const [term, factor] of learnedWeightedTerms(topics)) {
       learnedTermWeights.set(
@@ -614,9 +584,6 @@ async function insertSponsoredItems(args: {
     const topics = extractStatusTopics({
       type: row.type,
       textContent: row.text_content,
-      musicGenre: row.mt_genre ?? null,
-      musicMood: row.mt_mood ?? null,
-      musicLanguage: row.mt_language ?? null,
     });
     const isExcluded = args.preferences.excludedTopics.some((topic) =>
       topicMatchesInterest(topics, topic)
@@ -701,9 +668,6 @@ export async function getPersonalizedFeed(
     const topics = extractStatusTopics({
       type: row.type,
       textContent: row.text_content,
-      musicGenre: row.mt_genre ?? null,
-      musicMood: row.mt_mood ?? null,
-      musicLanguage: row.mt_language ?? null,
     });
 
     const isExcluded = preferences.excludedTopics.some((topic) =>
