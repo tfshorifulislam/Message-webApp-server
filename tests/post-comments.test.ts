@@ -374,7 +374,7 @@ describe("PATCH and DELETE comments", () => {
       .set(auth(users.alice));
 
     const list = await request(app)
-      .get(`/api/posts/${otherPostId}/comments?limit=100`)
+      .get(`/api/posts/${otherPostId}/comments?limit=10`)
       .set(auth(users.bob));
     const placeholder = list.body.data.items.find(
       (c: { id: string }) => c.id === root.comment.id
@@ -409,7 +409,7 @@ describe("PATCH and DELETE comments", () => {
 describe("notifications API deep-link fields", () => {
   it("exposes postId and commentId on comment notifications", async () => {
     const res = await request(app)
-      .get(`/api/notifications?page=1&limit=50`)
+      .get(`/api/notifications?page=1&limit=10`)
       .set(auth(users.owner));
     expect(res.status).toBe(200);
     // notifications list returns data as the items array

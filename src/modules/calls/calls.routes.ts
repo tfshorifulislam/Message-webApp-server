@@ -4,7 +4,6 @@ import { validate } from "../../middleware/validate.middleware";
 import {
   getActiveCallHandler,
   getActiveGroupCallsHandler,
-  getIceServersHandler,
   listConversationCallsHandler,
   rejectCallHandler,
 } from "./calls.controller";
@@ -16,7 +15,6 @@ import {
 
 export const callsRouter = Router();
 callsRouter.use(authenticate);
-callsRouter.get("/ice-servers", getIceServersHandler);
 callsRouter.get("/active", getActiveCallHandler);
 callsRouter.get("/group/active", getActiveGroupCallsHandler);
 callsRouter.post(

@@ -61,7 +61,6 @@ vi.mock("../src/modules/calls/calls.service", () => ({
     mockGetCallRecordForParticipant(...args),
   getActiveCallForUser: vi.fn(),
   getConversationCalls: vi.fn(),
-  getIceServers: vi.fn(),
 }));
 
 vi.mock("../src/sockets/io", () => ({

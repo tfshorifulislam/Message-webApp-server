@@ -1,5 +1,3 @@
-import { createHmac } from "crypto";
-import config from "../../config";
 import { query } from "../../config/database";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
@@ -18,7 +16,6 @@ import {
   CallRecord,
   CallStatus,
   CallType,
-  IceServerConfig,
   PaginatedCalls,
 } from "./calls.types";
 
@@ -83,93 +80,6 @@ function mapCallRow(row: CallRow): CallRecord {
           }
         : undefined,
   };
-}
-
-function expandTurnUrls(url: string): string[] {
-  const trimmed = url.trim();
-  if (!trimmed) return [];
-
-  const hasTransport = /[?&]transport=/i.test(trimmed);
-
-  if (/^turns:/i.test(trimmed)) {
-    if (hasTransport) return [trimmed];
-    const separator = trimmed.includes("?") ? "&" : "?";
-    return [`${trimmed}${separator}transport=tcp`];
-  }
-
-  if (!/^turn:/i.test(trimmed)) {
-    return [trimmed];
-  }
-
-  if (hasTransport) return [trimmed];
-
-  const base = trimmed.replace(/\?+$/, "");
-  const separator = base.includes("?") ? "&" : "?";
-  const tlsBase = base.replace(/^turn:/i, "turns:");
-  const tlsVariants = [`${tlsBase}${separator}transport=tcp`];
-
-  // Standard TURN TLS port is 5349. Include it alongside the configured port
-  // so deployments that follow the convention still get a TLS fallback.
-  if (/:3478(?=$|[?&])/.test(tlsBase)) {
-    tlsVariants.push(
-      `${tlsBase.replace(/:3478(?=$|[?&])/, ":5349")}${separator}transport=tcp`
-    );
-  }
-
-  return [
-    `${base}${separator}transport=udp`,
-    `${base}${separator}transport=tcp`,
-    ...tlsVariants,
-  ];
-}
-
-function getTurnCredentials(): {
-  username?: string;
-  credential?: string;
-} {
-  const { turnSecret, turnCredentialTtlSeconds, turnUsername, turnCredential } =
-    config.webrtc;
-
-  // coturn / Metered support time-limited credentials derived from a shared
-  // secret (the TURN REST API). Prefer this over static credentials when set.
-  if (turnSecret) {
-    const ttl = Math.min(
-      Math.max(Number(turnCredentialTtlSeconds) || 3600, 60),
-      86400
-    );
-    const username = `${Math.floor(Date.now() / 1000) + ttl}:callink`;
-    const credential = createHmac("sha1", turnSecret)
-      .update(username)
-      .digest("base64");
-    return { username, credential };
-  }
-
-  return {
-    ...(turnUsername ? { username: turnUsername } : {}),
-    ...(turnCredential ? { credential: turnCredential } : {}),
-  };
-}
-
-export function getIceServers(): IceServerConfig[] {
-  const servers: IceServerConfig[] = [];
-
-  const stunUrls = Array.from(new Set(config.webrtc.stunServerUrls));
-  if (stunUrls.length > 0) {
-    servers.push({ urls: stunUrls });
-  }
-
-  const turnUrls = Array.from(
-    new Set(config.webrtc.turnServerUrls.flatMap(expandTurnUrls))
-  );
-
-  if (turnUrls.length > 0) {
-    servers.push({
-      urls: turnUrls,
-      ...getTurnCredentials(),
-    });
-  }
-
-  return servers;
 }
 
 export function getActiveCallById(callId: string): ActiveCallSession | undefined {

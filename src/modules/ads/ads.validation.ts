@@ -52,8 +52,3 @@ export const myAdPostsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: clampedAdLimitSchema,
 });
-
-export const sponsoredFeedQuerySchema = z.object({
-  limit: clampedAdLimitSchema,
-  type: z.enum(["text", "image", "video", "audio"]).optional(),
-});

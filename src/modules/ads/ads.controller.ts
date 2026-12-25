@@ -2,11 +2,9 @@ import { Request, Response } from "express";
 import { isAdminUser } from "../../middleware/admin.middleware";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
-import { mapAndSignStatusRow } from "../statuses/statuses.service";
 import {
   cancelAdCampaign,
   createAdCampaign,
-  fetchSponsoredCandidates,
   getAdCampaign,
   listMyAdCampaigns,
   listMyEligiblePosts,
@@ -84,37 +82,6 @@ export const listMyAdPostsHandler = asyncHandler(
       Math.min(10, Math.max(1, Number(req.query.limit ?? 10)))
     );
     res.status(200).json({ success: true, data: result });
-  }
-);
-
-/**
- * Standalone sponsored candidates for a viewer. The personalized feed
- * endpoint integrates this same service inline; this route exists for
- * direct/internal reuse and testing.
- */
-export const getSponsoredFeedHandler = asyncHandler(
-  async (req: Request, res: Response) => {
-    const authUser = getAuthenticatedUser(req);
-    const limit = Math.min(10, Math.max(1, Number(req.query.limit ?? 10)));
-    const type = req.query.type;
-    const candidates = await fetchSponsoredCandidates(authUser.id, {
-      limit,
-      type:
-        type === "text" ||
-        type === "image" ||
-        type === "video" ||
-        type === "audio"
-          ? type
-          : undefined,
-    });
-    const items = await Promise.all(
-      candidates.map(async (candidate) => ({
-        ...(await mapAndSignStatusRow(candidate.row)),
-        feedSource: "sponsored" as const,
-        sponsoredCampaignId: candidate.campaignId,
-      }))
-    );
-    res.status(200).json({ success: true, data: { items } });
   }
 );
 

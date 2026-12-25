@@ -1,5 +1,9 @@
 import { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
+import {
+  subscriptionPurchaseRateLimiter,
+  verificationPaymentRateLimiter,
+} from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   getSubscriptionPlanHandler,
@@ -32,6 +36,7 @@ router.get(
 router.get("/me", getSubscriptionStatusHandler);
 router.post(
   "/purchase",
+  subscriptionPurchaseRateLimiter,
   validate({ body: subscriptionPurchaseSchema }),
   purchaseSubscriptionHandler
 );
@@ -42,6 +47,7 @@ router.get(
 );
 router.post(
   "/verification-payments/requests",
+  verificationPaymentRateLimiter,
   validate({ body: createVerificationPaymentRequestSchema }),
   createVerificationPaymentRequestHandler
 );

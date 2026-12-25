@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
   listAdCampaignsQuerySchema,
   myAdPostsQuerySchema,
-  sponsoredFeedQuerySchema,
 } from "../src/modules/ads/ads.validation";
 
 describe("Ads & Run Ad Pagination Limit Clamping (unit)", () => {
@@ -18,9 +17,6 @@ describe("Ads & Run Ad Pagination Limit Clamping (unit)", () => {
     });
     expect(listAdCampaignsQuerySchema.parse({ page: 1, limit: 30 })).toEqual({
       page: 1,
-      limit: 10,
-    });
-    expect(sponsoredFeedQuerySchema.parse({ limit: 25 })).toEqual({
       limit: 10,
     });
   });

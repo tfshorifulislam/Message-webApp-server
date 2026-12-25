@@ -16,7 +16,6 @@ import {
   markMessageAsRead,
   normalizeVoiceWaveform,
   removeMessageReaction,
-  sendAttachmentMessage,
   sendMessage,
   sendVoiceMessage,
   setMessagePinned,
@@ -258,37 +257,6 @@ export const finalizeDirectAttachmentHandler = asyncHandler(
     res.status(201).json({
       success: true,
       data: result,
-    });
-  }
-);
-
-export const sendAttachmentMessageHandler = asyncHandler(
-  async (req: Request, res: Response) => {
-    const authUser = getAuthenticatedUser(req);
-    const conversationId = String(req.params.conversationId);
-    const fileBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-    const fileName = String(req.query.fileName || "attachment");
-      const replyToId =
-        typeof req.query.replyToId === "string" && req.query.replyToId.length > 0
-          ? req.query.replyToId
-          : undefined;
-      const clientMessageId =
-        typeof req.query.clientMessageId === "string" &&
-        req.query.clientMessageId.length > 0
-          ? req.query.clientMessageId
-          : undefined;
-  
-      const message = await sendAttachmentMessage(conversationId, authUser.id, {
-        fileBuffer,
-        fileName,
-        mimeType: String(req.headers["content-type"] || "application/octet-stream"),
-        replyToId,
-        clientMessageId,
-      });
-
-    res.status(201).json({
-      success: true,
-      data: message,
     });
   }
 );

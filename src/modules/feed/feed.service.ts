@@ -42,7 +42,7 @@ import {
  * Candidate generation is bounded: the newest MUTUAL_CANDIDATE_LIMIT posts
  * from mutual friends plus the newest PUBLIC_CANDIDATE_LIMIT public posts
  * are fetched with two indexed, eligibility-filtered queries, enriched with
- * bounded slices of the viewer's reaction/comment/Day-view history (with
+ * bounded slices of the viewer's reaction/comment/view history (with
  * recency decay), mutual-friend engagement on the candidates, and authors
  * the viewer reported, then scored, diversity-adjusted and ranked in
  * process. The store stays stateless (Postgres only), so this maps
@@ -307,7 +307,6 @@ const STATUS_SELECT_COLUMNS = `
 const FEED_ELIGIBILITY = `
   s.deleted_at IS NULL
   AND s.visibility = 'public'
-  AND (s.expires_at IS NULL OR s.expires_at > NOW())
   AND u.is_active = TRUE
   AND NOT EXISTS (
     SELECT 1 FROM user_relationships ur
@@ -419,9 +418,8 @@ interface ViewerHistory {
 
 /**
  * Bounded slices of the viewer's existing interaction history: recent
- * reactions, comments (deleted comments excluded) and Day views from
- * `status_views` (opened in the Day viewer — an explicit view, never
- * feed impressions). Each interaction decays with a 30-day half-life so
+ * reactions, comments (deleted comments excluded) and Status views from
+ * `status_views` (recorded via batch view tracking). Each interaction decays with a 30-day half-life so
  * recent behavior gradually outweighs old behavior, and contributes
  * kind-weighted terms (hashtags, music phrases, content words) to the
  * learned interest profile. Interactions the viewer merely did not have
@@ -804,7 +802,7 @@ export async function getPersonalizedFeed(
 
 /**
  * Accessible-post predicate for hide writes: the post must
- * exist, be public, unexpired, undeleted, authored by an active user,
+ * exist, be public, undeleted, authored by an active user,
  * not be the viewer's own post and not be blocked in either direction.
  * `$1` is the viewer id, `$2` the candidate id list.
  */
@@ -815,7 +813,6 @@ const ACCESSIBLE_POSTS_CTE = `
   WHERE s.id = ANY($2::uuid[])
     AND s.deleted_at IS NULL
     AND s.visibility = 'public'
-    AND (s.expires_at IS NULL OR s.expires_at > NOW())
     AND u.is_active = TRUE
     AND s.user_id <> $1
     AND NOT EXISTS (

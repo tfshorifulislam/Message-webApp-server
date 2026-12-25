@@ -496,12 +496,12 @@ describe("Feed cursor pagination", () => {
 
     while (pages < 30) {
       const query = cursor
-        ? `?limit=20&cursor=${encodeURIComponent(cursor)}`
-        : "?limit=20";
+        ? `?limit=3&cursor=${encodeURIComponent(cursor)}`
+        : "?limit=3";
       const res = await getFeed(users.viewerD, query);
       expect(res.status).toBe(200);
       const { items, nextCursor, hasMore } = res.body.data;
-      expect(items.length).toBeLessThanOrEqual(20);
+      expect(items.length).toBeLessThanOrEqual(3);
       for (const item of items) {
         expect(seen.has(item.id), `duplicate ${item.id}`).toBe(false);
         seen.add(item.id);
@@ -635,8 +635,8 @@ describe("Feed personalization from comments, mutual engagement and reports", ()
       let cursor: string | null = null;
       for (let page = 0; page < 20; page += 1) {
         const query = cursor
-          ? `?limit=50&cursor=${encodeURIComponent(cursor)}`
-          : "?limit=50";
+          ? `?limit=50&seed=report-check&cursor=${encodeURIComponent(cursor)}`
+          : "?limit=50&seed=report-check";
         const res = await getFeed(user, query);
         expect(res.status).toBe(200);
         ids.push(...res.body.data.items.map((i: { id: string }) => i.id));
@@ -822,7 +822,7 @@ describe("Feed refresh variation, session stability, and author diversity", () =
         durationSeconds: 32.5,
       });
     expect(authRes.status).toBe(200);
-    const { uploadToken, folder, publicId } = authRes.body.data;
+    const { uploadToken, folder, publicId, publicUrl } = authRes.body.data;
 
     const created = await request(app)
       .post("/api/statuses/audio")
@@ -830,7 +830,7 @@ describe("Feed refresh variation, session stability, and author diversity", () =
       .send({
         uploadToken,
         publicId: `qmeet/statuses/${audioPoster.id}/${publicId}`,
-        secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${audioPoster.id}/${publicId}.m4a`,
+        secureUrl: publicUrl,
         bytes: 409600,
         durationSeconds: 32.5,
         mimeType: "audio/mp4",

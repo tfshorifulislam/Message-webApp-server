@@ -50,8 +50,6 @@ export interface HashtagPostsResult {
   pagination: SearchPagination;
 }
 
-const ACTIVE_STATUS_WHERE = "(s.expires_at IS NULL OR s.expires_at > NOW())";
-
 const NOT_BLOCKED_USER_PREDICATE = (viewerParam: string, targetExpr: string) => `
   NOT EXISTS (
     SELECT 1 FROM user_relationships ur
@@ -222,7 +220,6 @@ async function searchPosts(
   const whereClause = `
     s.deleted_at IS NULL
     AND s.visibility = 'public'
-    AND ${ACTIVE_STATUS_WHERE}
     AND u.is_active = TRUE
     AND ${blockedFilter}
     AND (
@@ -288,7 +285,6 @@ async function searchHashtags(
        JOIN user_statuses s ON s.id = sh.status_id
          AND s.deleted_at IS NULL
          AND s.visibility = 'public'
-         AND ${ACTIVE_STATUS_WHERE}
        JOIN users u ON u.id = s.user_id
          AND u.is_active = TRUE
          AND ${blockedFilter}
@@ -314,7 +310,6 @@ async function searchHashtags(
          JOIN user_statuses s ON s.id = sh.status_id
            AND s.deleted_at IS NULL
            AND s.visibility = 'public'
-           AND ${ACTIVE_STATUS_WHERE}
          JOIN users u ON u.id = s.user_id
            AND u.is_active = TRUE
            AND ${blockedFilter}
@@ -365,7 +360,6 @@ export async function getPostsByHashtag(
        WHERE h.name = $2
          AND s.deleted_at IS NULL
          AND s.visibility = 'public'
-         AND ${ACTIVE_STATUS_WHERE}
          AND u.is_active = TRUE
          AND ${blockedFilter}
        ORDER BY s.created_at DESC
@@ -381,7 +375,6 @@ export async function getPostsByHashtag(
        WHERE h.name = $2
          AND s.deleted_at IS NULL
          AND s.visibility = 'public'
-         AND ${ACTIVE_STATUS_WHERE}
          AND u.is_active = TRUE
          AND ${blockedFilter}`,
       [viewerUserId, tag]

@@ -1,11 +1,14 @@
 import { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
+import {
+  adCampaignMutationRateLimiter,
+  adEventRateLimiter,
+} from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   cancelAdCampaignHandler,
   createAdCampaignHandler,
   getAdCampaignHandler,
-  getSponsoredFeedHandler,
   listMyAdCampaignsHandler,
   listMyAdPostsHandler,
   recordAdClickHandler,
@@ -18,7 +21,6 @@ import {
   createAdCampaignSchema,
   listAdCampaignsQuerySchema,
   myAdPostsQuerySchema,
-  sponsoredFeedQuerySchema,
   updateAdCampaignSchema,
 } from "./ads.validation";
 
@@ -34,6 +36,7 @@ router.get(
 
 router.post(
   "/campaigns",
+  adCampaignMutationRateLimiter,
   validate({ body: createAdCampaignSchema }),
   createAdCampaignHandler
 );
@@ -52,6 +55,7 @@ router.get(
 
 router.patch(
   "/campaigns/:campaignId",
+  adCampaignMutationRateLimiter,
   validate({
     params: adCampaignIdParamSchema,
     body: updateAdCampaignSchema,
@@ -61,22 +65,23 @@ router.patch(
 
 router.delete(
   "/campaigns/:campaignId",
+  adCampaignMutationRateLimiter,
   validate({ params: adCampaignIdParamSchema }),
   cancelAdCampaignHandler
 );
 
-router.get(
-  "/feed",
-  validate({ query: sponsoredFeedQuerySchema }),
-  getSponsoredFeedHandler
-);
-
 router.post(
   "/impressions",
+  adEventRateLimiter,
   validate({ body: adEventSchema }),
   recordAdImpressionHandler
 );
 
-router.post("/clicks", validate({ body: adEventSchema }), recordAdClickHandler);
+router.post(
+  "/clicks",
+  adEventRateLimiter,
+  validate({ body: adEventSchema }),
+  recordAdClickHandler
+);
 
 export default router;

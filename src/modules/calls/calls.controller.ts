@@ -8,19 +8,8 @@ import {
   getActiveCallForUser,
   getCallRecordForParticipant,
   getConversationCalls,
-  getIceServers,
 } from "./calls.service";
 import { getActiveGroupCallsForUser } from "./group-calls.service";
-
-export const getIceServersHandler = asyncHandler(async (_req: Request, res: Response) => {
-    const iceServers = getIceServers();
-
-    res.status(200).json({
-      success: true,
-      data: { iceServers, },
-    });
-  }
-);
 
 export const getActiveCallHandler = asyncHandler( async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);

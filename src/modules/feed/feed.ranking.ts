@@ -23,7 +23,7 @@ export const FEED_RANKING_WEIGHTS = {
   /** Points per past comment on the author's posts (capped). */
   authorCommentInteraction: 9,
   authorCommentInteractionCap: 4,
-  /** Points per past Day view of the author's posts (capped). */
+  /** Points per past view of the author's posts (capped). */
   authorViewInteraction: 2,
   authorViewInteractionCap: 5,
   /** Points per distinct mutual friend who reacted to / commented on the post (capped). */
@@ -75,7 +75,7 @@ export interface FeedCandidateSignals {
   authorInteractionCount: number;
   /** How many statuses by this author the viewer commented on (decayed). */
   authorCommentCount?: number;
-  /** How many statuses by this author the viewer opened in the Day viewer (decayed). */
+  /** How many statuses by this author the viewer viewed (decayed). */
   authorViewCount?: number;
   /** Distinct mutual friends who reacted to or commented on this post. */
   mutualEngagementCount?: number;

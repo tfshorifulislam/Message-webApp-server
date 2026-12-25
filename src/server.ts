@@ -12,6 +12,10 @@ import {
   stopDisappearingCleanupJob,
 } from "./modules/messages/disappearing-cleanup";
 import {
+  startRateLimitCleanupJob,
+  stopRateLimitCleanupJob,
+} from "./middleware/postgres-rate-limit.store";
+import {
   startPushDeliveryWorker,
   stopPushDeliveryWorker,
 } from "./modules/notifications/push.service";
@@ -39,6 +43,7 @@ async function startServer(): Promise<void> {
   const httpServer = http.createServer(app);
   const io = initializeSocketServer(httpServer);
   startDisappearingCleanupJob();
+  startRateLimitCleanupJob();
   startPushDeliveryWorker();
 
   httpServer.listen(config.port, () => {
@@ -62,6 +67,7 @@ async function startServer(): Promise<void> {
       let exitCode = 0;
       try {
         stopDisappearingCleanupJob();
+        stopRateLimitCleanupJob();
         stopPushDeliveryWorker();
         clearAllActiveCallSessions();
         clearAllOnlineUsers();

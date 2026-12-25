@@ -74,9 +74,9 @@ describe("friendship validation schemas", () => {
     expect(
       sendFriendshipRequestSchema.safeParse({ recipientId: users.A.id }).success
     ).toBe(true);
-    expect(listFriendshipsQuerySchema.parse({}).limit).toBe(20);
+    expect(listFriendshipsQuerySchema.parse({}).limit).toBe(10);
     expect(
-      listFriendshipsQuerySchema.safeParse({ limit: 101 }).success
+      listFriendshipsQuerySchema.safeParse({ limit: 11 }).success
     ).toBe(false);
   });
 });
@@ -264,7 +264,7 @@ describe("Mutual friendship API", () => {
     });
 
     const aFriends = await request(app)
-      .get("/api/friendships?page=1&limit=20")
+      .get("/api/friendships?page=1&limit=10")
       .set(auth(users.A));
     expect(aFriends.body.data).toHaveLength(1);
     expect(aFriends.body.data[0].user).toMatchObject({
@@ -464,7 +464,7 @@ describe("Mutual friendship API", () => {
     expect(accept.status).toBe(200);
 
     const allMutual = await request(app)
-      .get("/api/friendships?limit=50")
+      .get("/api/friendships?limit=10")
       .set(auth(owner));
     expect(allMutual.status).toBe(200);
     expect(allMutual.body.pagination.total).toBe(1);

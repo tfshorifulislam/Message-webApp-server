@@ -207,11 +207,15 @@ describe("verification payment requests", () => {
 
   it("rejects a transaction ID already used for a wallet deposit", async () => {
     const trx = nextTrxId();
-    await pool.query(
-      `INSERT INTO wallet_deposit_requests (user_id, amount_poisha, payment_method, transaction_id)
-       VALUES ($1, 15000, 'bkash', $2)`,
-      [users.buyer.id, trx]
-    );
+    await request(app)
+      .post("/api/wallet/deposit/requests")
+      .set(auth(users.buyer))
+      .send({
+        amount: 150,
+        paymentMethod: "bkash",
+        transactionId: trx,
+      })
+      .expect(201);
     const res = await createPayment(users.buyer, { transactionId: trx }).expect(409);
     expect(res.body.error.code).toBe("DUPLICATE_TRANSACTION_ID");
   });
@@ -230,7 +234,7 @@ describe("verification payment requests", () => {
 
   it("lists only own requests with pagination shape", async () => {
     const res = await request(app)
-      .get("/api/subscription/verification-payments/requests?page=1&limit=20")
+      .get("/api/subscription/verification-payments/requests?page=1&limit=10")
       .set(auth(users.buyer))
       .expect(200);
     expect(Array.isArray(res.body.data.items)).toBe(true);

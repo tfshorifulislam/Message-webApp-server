@@ -55,80 +55,179 @@ export class PostgresRateLimitStore implements Store {
     return `${this.keyPrefix}${key}`;
   }
 
+  private logStoreError(operation: string, error: unknown): void {
+    console.error("[RateLimit] Store operation failed", {
+      operation,
+      keyPrefix: this.keyPrefix,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+
   async increment(
     key: string
   ): Promise<{ totalHits: number; resetTime: Date | undefined }> {
-    await this.ensureTable();
+    try {
+      await this.ensureTable();
 
-    const resetTime = new Date(Date.now() + this.windowMs);
-    const result = await query<{ total_hits: number; reset_time: Date }>(
-      `INSERT INTO rate_limit_counters (key, total_hits, reset_time)
-       VALUES ($1, 1, $2)
-       ON CONFLICT (key) DO UPDATE SET
-         total_hits = CASE
-           WHEN rate_limit_counters.reset_time <= NOW()
-             THEN 1
-           ELSE rate_limit_counters.total_hits + 1
-         END,
-         reset_time = CASE
-           WHEN rate_limit_counters.reset_time <= NOW()
-             THEN EXCLUDED.reset_time
-           ELSE rate_limit_counters.reset_time
-         END,
-         updated_at = NOW()
-       RETURNING total_hits, reset_time`,
-      [this.fullKey(key), resetTime]
-    );
+      const resetTime = new Date(Date.now() + this.windowMs);
+      const result = await query<{ total_hits: number; reset_time: Date }>(
+        `INSERT INTO rate_limit_counters (key, total_hits, reset_time)
+         VALUES ($1, 1, $2)
+         ON CONFLICT (key) DO UPDATE SET
+           total_hits = CASE
+             WHEN rate_limit_counters.reset_time <= NOW()
+               THEN 1
+             ELSE rate_limit_counters.total_hits + 1
+           END,
+           reset_time = CASE
+             WHEN rate_limit_counters.reset_time <= NOW()
+               THEN EXCLUDED.reset_time
+             ELSE rate_limit_counters.reset_time
+           END,
+           updated_at = NOW()
+         RETURNING total_hits, reset_time`,
+        [this.fullKey(key), resetTime]
+      );
 
-    const row = result.rows[0];
-    return {
-      totalHits: Number(row.total_hits),
-      resetTime: new Date(row.reset_time),
-    };
+      const row = result.rows[0];
+      return {
+        totalHits: Number(row.total_hits),
+        resetTime: new Date(row.reset_time),
+      };
+    } catch (error) {
+      this.logStoreError("increment", error);
+      throw error;
+    }
   }
 
   async get(
     key: string
   ): Promise<{ totalHits: number; resetTime: Date | undefined } | undefined> {
-    await this.ensureTable();
+    try {
+      await this.ensureTable();
 
-    const result = await query<{ total_hits: number; reset_time: Date }>(
-      `SELECT total_hits, reset_time
-       FROM rate_limit_counters
-       WHERE key = $1 AND reset_time > NOW()`,
-      [this.fullKey(key)]
-    );
-    const row = result.rows[0];
-    if (!row) {
-      return undefined;
+      const result = await query<{ total_hits: number; reset_time: Date }>(
+        `SELECT total_hits, reset_time
+         FROM rate_limit_counters
+         WHERE key = $1 AND reset_time > NOW()`,
+        [this.fullKey(key)]
+      );
+      const row = result.rows[0];
+      if (!row) {
+        return undefined;
+      }
+      return {
+        totalHits: Number(row.total_hits),
+        resetTime: new Date(row.reset_time),
+      };
+    } catch (error) {
+      this.logStoreError("get", error);
+      throw error;
     }
-    return {
-      totalHits: Number(row.total_hits),
-      resetTime: new Date(row.reset_time),
-    };
   }
 
   async decrement(key: string): Promise<void> {
-    await this.ensureTable();
-    await query(
-      `UPDATE rate_limit_counters
-       SET total_hits = GREATEST(total_hits - 1, 0), updated_at = NOW()
-       WHERE key = $1 AND reset_time > NOW()`,
-      [this.fullKey(key)]
-    );
+    try {
+      await this.ensureTable();
+      await query(
+        `UPDATE rate_limit_counters
+         SET total_hits = GREATEST(total_hits - 1, 0), updated_at = NOW()
+         WHERE key = $1 AND reset_time > NOW()`,
+        [this.fullKey(key)]
+      );
+    } catch (error) {
+      this.logStoreError("decrement", error);
+      throw error;
+    }
   }
 
   async resetKey(key: string): Promise<void> {
-    await this.ensureTable();
-    await query(`DELETE FROM rate_limit_counters WHERE key = $1`, [
-      this.fullKey(key),
-    ]);
+    try {
+      await this.ensureTable();
+      await query(`DELETE FROM rate_limit_counters WHERE key = $1`, [
+        this.fullKey(key),
+      ]);
+    } catch (error) {
+      this.logStoreError("resetKey", error);
+      throw error;
+    }
   }
 
   async resetAll(): Promise<void> {
-    await this.ensureTable();
-    await query(`DELETE FROM rate_limit_counters WHERE key LIKE $1`, [
-      `${this.keyPrefix}%`,
-    ]);
+    try {
+      await this.ensureTable();
+      await query(`DELETE FROM rate_limit_counters WHERE key LIKE $1`, [
+        `${this.keyPrefix}%`,
+      ]);
+    } catch (error) {
+      this.logStoreError("resetAll", error);
+      throw error;
+    }
+  }
+}
+
+const DEFAULT_RATE_LIMIT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
+
+function rateLimitCleanupIntervalMs(): number {
+  const raw = Number.parseInt(
+    process.env.RATE_LIMIT_CLEANUP_INTERVAL_MS ?? "",
+    10
+  );
+  if (!Number.isFinite(raw)) return DEFAULT_RATE_LIMIT_CLEANUP_INTERVAL_MS;
+  return Math.max(60_000, raw);
+}
+
+let cleanupTimer: NodeJS.Timeout | null = null;
+let cleanupRunning = false;
+
+/**
+ * Deletes rate-limit counter rows whose window expired more than 24 hours ago.
+ * Prevents overlapping executions and logs errors without crashing the server.
+ */
+export async function cleanupExpiredRateLimitCountersOnce(): Promise<number> {
+  if (cleanupRunning) {
+    return 0;
+  }
+  cleanupRunning = true;
+  try {
+    const result = await query(
+      `DELETE FROM rate_limit_counters
+       WHERE reset_time < NOW() - INTERVAL '24 hours'`
+    );
+    const deletedCount = result.rowCount ?? 0;
+    if (deletedCount > 0) {
+      console.info("[RateLimit] Pruned expired rate-limit counters", {
+        deletedCount,
+      });
+    }
+    return deletedCount;
+  } catch (error) {
+    console.error("[RateLimit] Expired counter cleanup failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return 0;
+  } finally {
+    cleanupRunning = false;
+  }
+}
+
+export function startRateLimitCleanupJob(): void {
+  if (cleanupTimer) return;
+  const intervalMs = rateLimitCleanupIntervalMs();
+  cleanupTimer = setInterval(() => {
+    void cleanupExpiredRateLimitCountersOnce();
+  }, intervalMs);
+  cleanupTimer.unref?.();
+
+  void cleanupExpiredRateLimitCountersOnce();
+  console.log(
+    `Rate-limit counter cleanup scheduled every ${intervalMs}ms`
+  );
+}
+
+export function stopRateLimitCleanupJob(): void {
+  if (cleanupTimer) {
+    clearInterval(cleanupTimer);
+    cleanupTimer = null;
   }
 }

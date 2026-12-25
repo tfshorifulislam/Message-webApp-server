@@ -179,7 +179,7 @@ describe("Notifications API", () => {
     const list = await listFor(users.owner);
     expect(list.body.pagination).toEqual({
       page: 1,
-      limit: 20,
+      limit: 10,
       total: 1,
       totalPages: 1,
     });
@@ -333,7 +333,7 @@ describe("Notifications API", () => {
       [users.owner.id, users.liker.id, deletedStatusId]
     );
 
-    const list = await listFor(users.owner, "?limit=100");
+    const list = await listFor(users.owner, "?limit=10");
     const deletedNotif = list.body.data.find(
       (n: { status: { id: string } | null; actor: { id: string } | null }) =>
         n.actor?.id === users.liker.id && n.status === null
@@ -344,7 +344,7 @@ describe("Notifications API", () => {
     await pool.query("UPDATE users SET is_active = FALSE WHERE id = $1", [
       users.liker.id,
     ]);
-    const afterDeactivate = await listFor(users.owner, "?limit=100");
+    const afterDeactivate = await listFor(users.owner, "?limit=10");
     const deactivated = afterDeactivate.body.data.find(
       (n: { id: string }) => n.id === notifLiker1Main
     );

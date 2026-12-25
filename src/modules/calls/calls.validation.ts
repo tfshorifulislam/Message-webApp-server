@@ -18,24 +18,6 @@ export const callIdPayloadSchema = z.object({
   callId: z.string().uuid("Invalid call ID"),
 });
 
-export const callSdpPayloadSchema = z.object({
-  callId: z.string().uuid("Invalid call ID"),
-  sdp: z.object({
-    type: z.enum(["offer", "answer", "pranswer", "rollback"]),
-    sdp: z.string().min(1).optional(),
-  }),
-});
-
-export const callIceCandidatePayloadSchema = z.object({
-  callId: z.string().uuid("Invalid call ID"),
-  candidate: z.object({
-    candidate: z.string(),
-    sdpMid: z.string().nullable().optional(),
-    sdpMLineIndex: z.number().int().nullable().optional(),
-    usernameFragment: z.string().nullable().optional(),
-  }),
-});
-
 export const groupCallStartSchema = z.object({
   conversationId: z.string().uuid("Invalid conversation ID"),
   callType: z.enum(["audio", "video"]),
@@ -49,26 +31,6 @@ export const groupCallJoinSchema = z
   .refine((data) => Boolean(data.callId || data.conversationId), {
     message: "Either callId or conversationId is required",
   });
-
-export const groupCallRelaySdpSchema = z.object({
-  callId: z.string().uuid("Invalid call ID"),
-  targetUserId: z.string().uuid("Invalid target user ID"),
-  sdp: z.object({
-    type: z.enum(["offer", "answer", "pranswer", "rollback"]),
-    sdp: z.string().min(1).optional(),
-  }),
-});
-
-export const groupCallRelayIceSchema = z.object({
-  callId: z.string().uuid("Invalid call ID"),
-  targetUserId: z.string().uuid("Invalid target user ID"),
-  candidate: z.object({
-    candidate: z.string(),
-    sdpMid: z.string().nullable().optional(),
-    sdpMLineIndex: z.number().int().nullable().optional(),
-    usernameFragment: z.string().nullable().optional(),
-  }),
-});
 
 export const groupCallMuteSchema = z.object({
   callId: z.string().uuid("Invalid call ID"),

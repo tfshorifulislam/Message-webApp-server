@@ -435,29 +435,6 @@ export function assertGroupCallParticipant(
   return session;
 }
 
-export function assertGroupCallRelayTargets(
-  callId: string,
-  senderId: string,
-  targetUserId: string
-): {
-  session: ActiveGroupCallSession;
-  targetParticipant: GroupCallParticipantState;
-} {
-  const session = assertGroupCallParticipant(callId, senderId);
-  if (senderId === targetUserId) {
-    throw new AppError("Cannot relay signaling to self", 400, "INVALID_TARGET");
-  }
-  const targetParticipant = session.participants.get(targetUserId);
-  if (!targetParticipant) {
-    throw new AppError(
-      "Target user is not an active participant of this group call",
-      404,
-      "PARTICIPANT_NOT_IN_CALL"
-    );
-  }
-  return { session, targetParticipant };
-}
-
 export function updateGroupCallMute(
   callId: string,
   userId: string,

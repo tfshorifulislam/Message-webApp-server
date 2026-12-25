@@ -526,7 +526,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         image_byte_size INTEGER,
         image_data BYTEA,
         visibility VARCHAR(20) NOT NULL DEFAULT 'public' CHECK (visibility = 'public'),
-        expires_at TIMESTAMPTZ DEFAULT (NOW() + INTERVAL '24 hours'),
+        expires_at TIMESTAMPTZ DEFAULT NULL,
         comment_count INTEGER NOT NULL DEFAULT 0 CHECK (comment_count >= 0),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         deleted_at TIMESTAMPTZ
@@ -553,7 +553,8 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
           ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_type_check CHECK (type IN ('text', 'image', 'video', 'audio'));
         END IF;
       END $$;
-      ALTER TABLE user_statuses ALTER COLUMN expires_at SET DEFAULT (NOW() + INTERVAL '24 hours');
+      ALTER TABLE user_statuses ALTER COLUMN expires_at DROP DEFAULT;
+      ALTER TABLE user_statuses ALTER COLUMN expires_at DROP NOT NULL;
       ALTER TABLE user_statuses
         ADD COLUMN IF NOT EXISTS video_public_id TEXT,
         ADD COLUMN IF NOT EXISTS video_url TEXT,
@@ -592,10 +593,9 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
     `,
   },
   {
-    // Per-user viewed state for the Home Day story strip (text/image
-    // statuses inside their 24h lifetime). One row per (status, viewer);
-    // written by POST /statuses/:statusId/view and read by the Day
-    // summary endpoint so ring state persists across devices.
+    // Per-user viewed state for Status posts (`POST /statuses/views/batch`).
+    // One row per (status, viewer); tracks unique views for view_count and
+    // feed affinity across devices.
     table: "status_views",
     sql: `
       CREATE TABLE IF NOT EXISTS status_views (

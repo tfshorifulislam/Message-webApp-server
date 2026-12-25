@@ -267,13 +267,20 @@ describe("ad campaigns", () => {
     expect(res.body.error.code).toBe("MIN_AD_BUDGET");
   });
 
-  it("does not deliver pending campaigns in /ads/feed", async () => {
-    const res = await request(app)
+  it("returns 404 for removed /ads/feed endpoint and excludes pending campaigns from /api/feed", async () => {
+    await request(app)
       .get("/api/ads/feed")
+      .set(auth(users.viewer))
+      .expect(404);
+    const res = await request(app)
+      .get("/api/feed?limit=50")
       .set(auth(users.viewer))
       .expect(200);
     expect(
-      res.body.data.items.some((item: { id: string }) => item.id === adPostId)
+      res.body.data.items.some(
+        (item: { id: string; feedSource: string }) =>
+          item.id === adPostId && item.feedSource === "sponsored"
+      )
     ).toBe(false);
   });
 
@@ -300,17 +307,11 @@ describe("ad campaigns", () => {
     expect(debit.rows[0]?.status).toBe("completed");
   });
 
-  it("delivers the sponsored post via /ads/feed after approval", async () => {
-    const res = await request(app)
+  it("returns 404 for removed /ads/feed even after approval", async () => {
+    await request(app)
       .get("/api/ads/feed")
       .set(auth(users.viewer))
-      .expect(200);
-    const item = res.body.data.items.find(
-      (entry: { id: string }) => entry.id === adPostId
-    );
-    expect(item).toBeDefined();
-    expect(item.feedSource).toBe("sponsored");
-    expect(item.sponsoredCampaignId).toBe(campaignId);
+      .expect(404);
   });
 
   it("inserts sponsored posts into the personalized feed without replacing organic items", async () => {

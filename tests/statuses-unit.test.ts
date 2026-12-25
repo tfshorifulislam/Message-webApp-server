@@ -39,7 +39,7 @@ type MockStatus = {
   audio_duration_seconds?: number | null;
   audio_waveform?: number[] | null;
   visibility: "public";
-  expires_at: Date;
+  expires_at: Date | null;
   created_at: Date;
   deleted_at: Date | null;
 };
@@ -120,7 +120,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: u ? [u] : [] };
     }
 
-    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, background_color, visibility, music_track_id, music_start_seconds, music_end_seconds )")) {
+    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, background_color, visibility, expires_at, music_track_id, music_start_seconds, music_end_seconds )")) {
       seq += 1;
       const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
       const now = new Date();
@@ -136,7 +136,7 @@ vi.mock("../src/config/database", () => ({
         image_byte_size: null,
         image_data: null,
         visibility: "public",
-        expires_at: new Date(now.getTime() + 86_400_000),
+        expires_at: null,
         created_at: now,
         deleted_at: null,
         music_track_id: params[3] ? String(params[3]) : null,
@@ -146,7 +146,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: [{ id }] };
     }
 
-    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, image_public_id, image_url, image_mime_type, image_byte_size, visibility, music_track_id, music_start_seconds, music_end_seconds )")) {
+    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, image_public_id, image_url, image_mime_type, image_byte_size, visibility, expires_at, music_track_id, music_start_seconds, music_end_seconds )")) {
       seq += 1;
       const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
       const now = new Date();
@@ -162,7 +162,7 @@ vi.mock("../src/config/database", () => ({
         image_byte_size: Number(params[5]),
         image_data: null,
         visibility: "public",
-        expires_at: new Date(now.getTime() + 86_400_000),
+        expires_at: null,
         created_at: now,
         deleted_at: null,
         music_track_id: params[6] ? String(params[6]) : null,
@@ -195,7 +195,7 @@ vi.mock("../src/config/database", () => ({
 
     if (normalized.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id") && normalized.includes("WHERE s.id = $1")) {
       const s = statuses.get(String(params[0]));
-      if (!s || s.deleted_at || s.expires_at.getTime() <= Date.now()) {
+      if (!s || s.deleted_at) {
         return { rows: [] };
       }
       const u = users.get(s.user_id);
@@ -227,7 +227,6 @@ vi.mock("../src/config/database", () => ({
       const active = Array.from(statuses.values()).filter(
         (s) =>
           !s.deleted_at &&
-          s.expires_at.getTime() > Date.now() &&
           (!filterUserId || s.user_id === filterUserId) &&
           (!excludeUserId || s.user_id !== excludeUserId) &&
           (!filterType || s.type === filterType)
@@ -251,7 +250,6 @@ vi.mock("../src/config/database", () => ({
         .filter(
           (s) =>
             !s.deleted_at &&
-            s.expires_at.getTime() > Date.now() &&
             (!filterUserId || s.user_id === filterUserId) &&
             (!excludeUserId || s.user_id !== excludeUserId) &&
             (!filterType || s.type === filterType)
@@ -277,8 +275,7 @@ vi.mock("../src/config/database", () => ({
         .filter(
           (s) =>
             s.user_id === uid &&
-            !s.deleted_at &&
-            s.expires_at.getTime() > Date.now()
+            !s.deleted_at
         )
         .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
         .map((s) => {
@@ -296,7 +293,7 @@ vi.mock("../src/config/database", () => ({
 
     if (normalized.startsWith("SELECT s.type, s.image_url, s.image_mime_type FROM user_statuses s")) {
       const s = statuses.get(String(params[0]));
-      if (!s || s.deleted_at || s.expires_at.getTime() <= Date.now()) {
+      if (!s || s.deleted_at) {
         return { rows: [] };
       }
       return { rows: [s] };
@@ -389,7 +386,7 @@ vi.mock("../src/config/database", () => ({
         video_width: Number(params[7]),
         video_height: Number(params[8]),
         visibility: "public",
-        expires_at: new Date(now.getTime() + 86_400_000),
+        expires_at: null,
         created_at: now,
         deleted_at: null,
         music_track_id: params[9] ? String(params[9]) : null,
@@ -421,7 +418,7 @@ vi.mock("../src/config/database", () => ({
         audio_duration_seconds: Number(params[6]),
         audio_waveform: params[7] ? JSON.parse(String(params[7])) : null,
         visibility: "public",
-        expires_at: new Date(now.getTime() + 86_400_000),
+        expires_at: null,
         created_at: now,
         deleted_at: null,
       });
@@ -533,6 +530,7 @@ describe("Callink Status API (unit)", () => {
     expect(createRes.body.data.type).toBe("text");
     expect(createRes.body.data.visibility).toBe("public");
     expect(createRes.body.data.textContent).toBe("Hello Callink!");
+    expect(createRes.body.data.expiresAt).toBeNull();
 
     const statusId = createRes.body.data.id as string;
 
@@ -569,6 +567,48 @@ describe("Callink Status API (unit)", () => {
     expect(afterDel.status).toBe(404);
   });
 
+  it("removes Day/Story endpoints and keeps statuses with past expires_at accessible", async () => {
+    const daySummaryRes = await request(app)
+      .get("/api/statuses/days/summary")
+      .set("Authorization", `Bearer ${aliceToken}`);
+    expect(daySummaryRes.status).toBe(404);
+
+    const legacyId = "00000000-0000-4000-8000-999999999999";
+    statuses.set(legacyId, {
+      id: legacyId,
+      user_id: ALICE_ID,
+      type: "text",
+      text_content: "Legacy status with past expires_at",
+      background_color: "#1f2c34",
+      image_public_id: null,
+      image_url: null,
+      image_mime_type: null,
+      image_byte_size: null,
+      image_data: null,
+      visibility: "public",
+      expires_at: new Date(Date.now() - 86_400_000),
+      created_at: new Date(Date.now() - 2 * 86_400_000),
+      deleted_at: null,
+    });
+
+    const dayViewRes = await request(app)
+      .post(`/api/statuses/${legacyId}/view`)
+      .set("Authorization", `Bearer ${bobToken}`);
+    expect(dayViewRes.status).toBe(404);
+
+    const feedRes = await request(app)
+      .get("/api/statuses")
+      .set("Authorization", `Bearer ${bobToken}`);
+    expect(feedRes.status).toBe(200);
+    expect(feedRes.body.data.some((s: { id: string }) => s.id === legacyId)).toBe(true);
+
+    const byIdRes = await request(app)
+      .get(`/api/statuses/${legacyId}`)
+      .set("Authorization", `Bearer ${bobToken}`);
+    expect(byIdRes.status).toBe(200);
+    expect(byIdRes.body.data.id).toBe(legacyId);
+  });
+
   it("creates and serves image status and rejects unsupported image MIME types", async () => {
     const badMime = await request(app)
       .post("/api/statuses/image?fileName=bad.svg")
@@ -597,22 +637,22 @@ describe("Callink Status API (unit)", () => {
     expect(imgRes.headers.location).toBeDefined();
   });
 
-  it("enforces the 350-character limit on text status posts", async () => {
-    const exact350 = "a".repeat(350);
+  it("enforces the 300-character limit on text status posts", async () => {
+    const exact300 = "a".repeat(300);
     const okRes = await request(app)
       .post("/api/statuses")
       .set("Authorization", `Bearer ${aliceToken}`)
-      .send({ textContent: exact350 });
+      .send({ textContent: exact300 });
     expect(okRes.status).toBe(201);
 
-    const over350 = "a".repeat(351);
+    const over300 = "a".repeat(301);
     const errRes = await request(app)
       .post("/api/statuses")
       .set("Authorization", `Bearer ${aliceToken}`)
-      .send({ textContent: over350 });
+      .send({ textContent: over300 });
     expect(errRes.status).toBe(400);
     expect(JSON.stringify(errRes.body)).toContain(
-      "Text Status cannot exceed 350 characters"
+      "Text Status cannot exceed 300 characters"
     );
   });
 
@@ -753,13 +793,11 @@ describe("Callink Status API (unit)", () => {
     expect(aliceMine.body.data[0].userId).toBe(ALICE_ID);
   });
 
-  it("lists verified music tracks and attaches validated 15-30s music segments to statuses", async () => {
+  it("attaches validated 15-30s music segments to statuses after /api/music removal", async () => {
     const musicRes = await request(app)
       .get("/api/music?language=Bangla&trending=true")
       .set("Authorization", `Bearer ${aliceToken}`);
-    expect(musicRes.status).toBe(200);
-    expect(musicRes.body.data).toHaveLength(1);
-    expect(musicRes.body.data[0].title).toBe("Akash Prodeep Jole");
+    expect(musicRes.status).toBe(404);
 
     // Reject segment shorter than 15s
     const badSeg = await request(app)
@@ -825,7 +863,7 @@ describe("Callink Status API (unit)", () => {
           durationSeconds: 25,
         });
       expect(authRes.status).toBe(200);
-      const { uploadToken, folder, publicId } = authRes.body.data;
+      const { uploadToken, folder, publicId, publicUrl } = authRes.body.data;
 
       const createRes = await request(app)
         .post("/api/statuses/video")
@@ -833,7 +871,7 @@ describe("Callink Status API (unit)", () => {
         .send({
           uploadToken,
           publicId: `qmeet/statuses/${ALICE_ID}/${publicId}`,
-          secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${ALICE_ID}/${publicId}.mp4`,
+          secureUrl: publicUrl,
           bytes: 4_000_000,
           durationSeconds: 25,
           width: 1080,
@@ -858,14 +896,14 @@ describe("Callink Status API (unit)", () => {
         durationSeconds: 25,
       });
     expect(fourthAuth.status).toBe(200);
-    const { uploadToken, publicId } = fourthAuth.body.data;
+    const { uploadToken, publicId, publicUrl } = fourthAuth.body.data;
     const fourthCreate = await request(app)
       .post("/api/statuses/video")
       .set("Authorization", `Bearer ${aliceToken}`)
       .send({
         uploadToken,
         publicId: `qmeet/statuses/${ALICE_ID}/${publicId}`,
-        secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${ALICE_ID}/${publicId}.mp4`,
+        secureUrl: publicUrl,
         bytes: 4_000_000,
         durationSeconds: 25,
         width: 1080,
@@ -934,7 +972,7 @@ describe("Callink Status API (unit)", () => {
         durationSeconds: 24.5,
       });
     expect(authRes.status).toBe(200);
-    const { uploadToken, folder, publicId } = authRes.body.data;
+    const { uploadToken, folder, publicId, publicUrl } = authRes.body.data;
 
     // Bob cannot use Alice's uploadToken
     const crossUser = await request(app)
@@ -943,7 +981,7 @@ describe("Callink Status API (unit)", () => {
       .send({
         uploadToken,
         publicId: `qmeet/statuses/${ALICE_ID}/${publicId}`,
-        secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${ALICE_ID}/${publicId}.m4a`,
+        secureUrl: publicUrl,
         bytes: 524_288,
         durationSeconds: 24.5,
         mimeType: "audio/mp4",
@@ -958,7 +996,7 @@ describe("Callink Status API (unit)", () => {
       .send({
         uploadToken,
         publicId: `qmeet/statuses/${ALICE_ID}/${publicId}`,
-        secureUrl: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/qmeet/statuses/${ALICE_ID}/${publicId}.m4a`,
+        secureUrl: publicUrl,
         bytes: 524_288,
         durationSeconds: 24.5,
         mimeType: "audio/mp4",

@@ -1,6 +1,10 @@
 import { Router } from "express";
 import { requireAdmin } from "../../middleware/admin.middleware";
 import { authenticate } from "../../middleware/auth.middleware";
+import {
+  walletDepositRateLimiter,
+  walletWithdrawalRateLimiter,
+} from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   creditWalletHandler,
@@ -43,6 +47,7 @@ router.get(
 
 router.post(
   "/withdrawals",
+  walletWithdrawalRateLimiter,
   validate({ body: submitWithdrawalSchema }),
   submitWithdrawalHandler
 );
@@ -72,6 +77,7 @@ router.get(
 
 router.post(
   "/deposit/requests",
+  walletDepositRateLimiter,
   validate({ body: createDepositRequestSchema }),
   createDepositRequestHandler
 );

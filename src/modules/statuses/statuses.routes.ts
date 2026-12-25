@@ -1,5 +1,6 @@
 import express, { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
+import { statusViewsBatchRateLimiter } from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   authorizeAudioStatusHandler,
@@ -14,10 +15,8 @@ import {
   getStatusByIdHandler,
   getStatusImageHandler,
   getStatusReactionsHandler,
-  listDaySummaryHandler,
   listMyStatusesHandler,
   listPublicStatusesHandler,
-  markStatusViewedHandler,
   shareStatusHandler,
   toggleStatusReactionHandler,
 } from "./statuses.controller";
@@ -53,12 +52,9 @@ router.get(
   listMyStatusesHandler
 );
 
-// Active-Day summary for the Home story strip. Registered before
-// "/:statusId" so "days" is never parsed as a status id.
-router.get("/days/summary", listDaySummaryHandler);
-
 router.post(
   "/views/batch",
+  statusViewsBatchRateLimiter,
   validate({ body: batchRecordStatusViewsSchema }),
   batchRecordStatusViewsHandler
 );
@@ -137,13 +133,6 @@ router.post(
   "/:statusId/reaction",
   validate({ params: statusIdParamSchema, body: toggleStatusReactionSchema }),
   toggleStatusReactionHandler
-);
-
-// Record a Day view (per-user viewed state for the story strip rings).
-router.post(
-  "/:statusId/view",
-  validate({ params: statusIdParamSchema }),
-  markStatusViewedHandler
 );
 
 // Owner-only paginated list of users who liked ("love"-reacted to) a status

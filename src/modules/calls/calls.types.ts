@@ -43,12 +43,6 @@ export interface PaginatedCalls {
   };
 }
 
-export interface IceServerConfig {
-  urls: string | string[];
-  username?: string;
-  credential?: string;
-}
-
 export interface ActiveCallSession {
   id: string;
   conversationId: string;

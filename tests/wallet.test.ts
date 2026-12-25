@@ -168,7 +168,7 @@ describe("withdrawals", () => {
     expect(await getBalance(users.owner)).toBe(1000);
 
     const txns = await request(app)
-      .get("/api/wallet/transactions?limit=50")
+      .get("/api/wallet/transactions?limit=10")
       .set(auth(users.owner))
       .expect(200);
     const refund = txns.body.data.items.find(
@@ -200,7 +200,7 @@ describe("withdrawals", () => {
     expect(await getBalance(users.owner)).toBe(500);
 
     const txns = await request(app)
-      .get("/api/wallet/transactions?limit=50")
+      .get("/api/wallet/transactions?limit=10")
       .set(auth(users.owner))
       .expect(200);
     const debit = txns.body.data.items.find(

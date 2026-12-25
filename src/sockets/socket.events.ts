@@ -13,7 +13,6 @@ import {
   markCallDeliveredToRecipient,
 } from "../modules/calls/calls.service";
 import {
-  assertGroupCallRelayTargets,
   finalizeGroupCall,
   getActiveGroupCallForUser,
   joinGroupCall,
@@ -25,16 +24,12 @@ import {
   updateGroupCallParticipantStatus,
 } from "../modules/calls/group-calls.service";
 import {
-  callIceCandidatePayloadSchema,
   callIdPayloadSchema,
   callInitiateSchema,
-  callSdpPayloadSchema,
   groupCallCameraSchema,
   groupCallJoinSchema,
   groupCallMuteSchema,
   groupCallParticipantUpdateSchema,
-  groupCallRelayIceSchema,
-  groupCallRelaySdpSchema,
   groupCallStartSchema,
 } from "../modules/calls/calls.validation";
 import {
@@ -95,11 +90,7 @@ export const SOCKET_EVENTS = {
   CALL_BUSY: "call:busy",
   CALL_END: "call:end",
   CALL_ENDED: "call:ended",
-  CALL_OFFER: "call:offer",
-  CALL_ANSWER: "call:answer",
   CALL_CONNECTED: "call:connected",
-  CALL_ICE_CANDIDATE: "call:ice-candidate",
-  CALL_ICE_RESTART: "call:ice-restart",
   CALL_PARTICIPANT_DISCONNECTED: "call:participant-disconnected",
   GROUP_CALL_START: "group-call:start",
   GROUP_CALL_INCOMING: "group-call:incoming",
@@ -107,9 +98,6 @@ export const SOCKET_EVENTS = {
   GROUP_CALL_LEAVE: "group-call:leave",
   GROUP_CALL_PARTICIPANT_JOINED: "group-call:participant-joined",
   GROUP_CALL_PARTICIPANT_LEFT: "group-call:participant-left",
-  GROUP_CALL_OFFER: "group-call:offer",
-  GROUP_CALL_ANSWER: "group-call:answer",
-  GROUP_CALL_ICE_CANDIDATE: "group-call:ice-candidate",
   GROUP_CALL_MUTE: "group-call:mute",
   GROUP_CALL_CAMERA: "group-call:camera",
   GROUP_CALL_END: "group-call:end",
@@ -779,54 +767,6 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
   );
 
   socket.on(
-    SOCKET_EVENTS.CALL_OFFER,
-    (payload: { callId?: string; sdp?: unknown }, ack) => {
-      try {
-        const validated = callSdpPayloadSchema.parse(payload);
-        const session = assertCallParticipant(validated.callId, user.id);
-        const peerId =
-          session.callerId === user.id ? session.receiverId : session.callerId;
-
-        io.to(`user:${peerId}`).emit(SOCKET_EVENTS.CALL_OFFER, {
-          callId: validated.callId,
-          sdp: validated.sdp,
-          fromUserId: user.id,
-        });
-        replyAck(ack, { ok: true });
-      } catch (error) {
-        replyAck(ack, {
-          ok: false,
-          error: error instanceof Error ? error.message : "Failed to relay offer",
-        });
-      }
-    }
-  );
-
-  socket.on(
-    SOCKET_EVENTS.CALL_ANSWER,
-    (payload: { callId?: string; sdp?: unknown }, ack) => {
-      try {
-        const validated = callSdpPayloadSchema.parse(payload);
-        const session = assertCallParticipant(validated.callId, user.id);
-        const peerId =
-          session.callerId === user.id ? session.receiverId : session.callerId;
-
-        io.to(`user:${peerId}`).emit(SOCKET_EVENTS.CALL_ANSWER, {
-          callId: validated.callId,
-          sdp: validated.sdp,
-          fromUserId: user.id,
-        });
-        replyAck(ack, { ok: true });
-      } catch (error) {
-        replyAck(ack, {
-          ok: false,
-          error: error instanceof Error ? error.message : "Failed to relay answer",
-        });
-      }
-    }
-  );
-
-  socket.on(
     SOCKET_EVENTS.CALL_CONNECTED,
     async (payload: { callId?: string }, ack) => {
       try {
@@ -840,59 +780,6 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
             error instanceof Error
               ? error.message
               : "Failed to record call connection",
-        });
-      }
-    }
-  );
-
-  socket.on(
-    SOCKET_EVENTS.CALL_ICE_CANDIDATE,
-    (payload: { callId?: string; candidate?: unknown }, ack) => {
-      try {
-        const validated = callIceCandidatePayloadSchema.parse(payload);
-        const session = assertCallParticipant(validated.callId, user.id);
-        const peerId =
-          session.callerId === user.id ? session.receiverId : session.callerId;
-
-        io.to(`user:${peerId}`).emit(SOCKET_EVENTS.CALL_ICE_CANDIDATE, {
-          callId: validated.callId,
-          candidate: validated.candidate,
-          fromUserId: user.id,
-        });
-        replyAck(ack, { ok: true });
-      } catch (error) {
-        replyAck(ack, {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : "Failed to relay ICE candidate",
-        });
-      }
-    }
-  );
-
-  socket.on(
-    SOCKET_EVENTS.CALL_ICE_RESTART,
-    (payload: { callId?: string }, ack) => {
-      try {
-        const { callId } = callIdPayloadSchema.parse(payload);
-        const session = assertCallParticipant(callId, user.id);
-        const peerId =
-          session.callerId === user.id ? session.receiverId : session.callerId;
-
-        io.to(`user:${peerId}`).emit(SOCKET_EVENTS.CALL_ICE_RESTART, {
-          callId,
-          fromUserId: user.id,
-        });
-        replyAck(ack, { ok: true });
-      } catch (error) {
-        replyAck(ack, {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : "Failed to request ICE restart",
         });
       }
     }
@@ -1070,103 +957,6 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
             error instanceof Error
               ? error.message
               : "Failed to leave group call",
-        });
-      }
-    }
-  );
-
-  socket.on(
-    SOCKET_EVENTS.GROUP_CALL_OFFER,
-    (payload: { callId?: string; targetUserId?: string; sdp?: unknown }, ack) => {
-      try {
-        const validated = groupCallRelaySdpSchema.parse(payload);
-        const { targetParticipant } = assertGroupCallRelayTargets(
-          validated.callId,
-          user.id,
-          validated.targetUserId
-        );
-
-        io.to(targetParticipant.socketId).emit(SOCKET_EVENTS.GROUP_CALL_OFFER, {
-          callId: validated.callId,
-          fromUserId: user.id,
-          sdp: validated.sdp,
-        });
-        replyAck(ack, { ok: true });
-      } catch (error) {
-        replyAck(ack, {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : "Failed to relay group call offer",
-        });
-      }
-    }
-  );
-
-  socket.on(
-    SOCKET_EVENTS.GROUP_CALL_ANSWER,
-    (payload: { callId?: string; targetUserId?: string; sdp?: unknown }, ack) => {
-      try {
-        const validated = groupCallRelaySdpSchema.parse(payload);
-        const { targetParticipant } = assertGroupCallRelayTargets(
-          validated.callId,
-          user.id,
-          validated.targetUserId
-        );
-
-        io.to(targetParticipant.socketId).emit(SOCKET_EVENTS.GROUP_CALL_ANSWER, {
-          callId: validated.callId,
-          fromUserId: user.id,
-          sdp: validated.sdp,
-        });
-        replyAck(ack, { ok: true });
-      } catch (error) {
-        replyAck(ack, {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : "Failed to relay group call answer",
-        });
-      }
-    }
-  );
-
-  socket.on(
-    SOCKET_EVENTS.GROUP_CALL_ICE_CANDIDATE,
-    (
-      payload: {
-        callId?: string;
-        targetUserId?: string;
-        candidate?: unknown;
-      },
-      ack
-    ) => {
-      try {
-        const validated = groupCallRelayIceSchema.parse(payload);
-        const { targetParticipant } = assertGroupCallRelayTargets(
-          validated.callId,
-          user.id,
-          validated.targetUserId
-        );
-
-        io.to(targetParticipant.socketId).emit(
-          SOCKET_EVENTS.GROUP_CALL_ICE_CANDIDATE,
-          {
-            callId: validated.callId,
-            fromUserId: user.id,
-            candidate: validated.candidate,
-          }
-        );
-        replyAck(ack, { ok: true });
-      } catch (error) {
-        replyAck(ack, {
-          ok: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : "Failed to relay group call ICE candidate",
         });
       }
     }

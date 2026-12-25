@@ -120,19 +120,17 @@ describe("Callink 1-to-1 Calling Integration Tests", () => {
     await closeDatabasePool();
   });
 
-  it("returns ICE servers only to authenticated users", async () => {
+  it("returns 404 for removed ICE servers endpoint", async () => {
     const unauth = await request(app).get("/api/calls/ice-servers");
     expect(unauth.status).toBe(401);
 
     const auth = await request(app)
       .get("/api/calls/ice-servers")
       .set("Cookie", userA.cookieHeader);
-    expect(auth.status).toBe(200);
-    expect(Array.isArray(auth.body.data.iceServers)).toBe(true);
-    expect(auth.body.data.iceServers.length).toBeGreaterThan(0);
+    expect(auth.status).toBe(404);
   });
 
-  it("handles audio call initiation, accept, WebRTC SDP/ICE relay, and end", async () => {
+  it("handles audio call initiation, accept, busy check, and end", async () => {
     const socketA = await connectClient(signAuthToken({ sub: userA.id, email: userA.email }));
     const socketB = await connectClient(signAuthToken({ sub: userB.id, email: userB.email }));
     const socketC = await connectClient(signAuthToken({ sub: userC.id, email: userC.email }));
@@ -184,42 +182,6 @@ describe("Callink 1-to-1 Calling Integration Tests", () => {
         .set("Cookie", userA.cookieHeader);
       expect(activeAfterAccept.status).toBe(200);
       expect(activeAfterAccept.body.data.startedAt).toBeNull();
-
-      // Unauthorized userC cannot relay SDP offer
-      const unauthOffer = await new Promise<{ ok: boolean }>((resolve) => {
-        socketC.emit(
-          "call:offer",
-          { callId, sdp: { type: "offer", sdp: "fake-sdp" } },
-          (ack: { ok: boolean }) => resolve(ack)
-        );
-      });
-      expect(unauthOffer.ok).toBe(false);
-
-      // Relay offer, answer, and ICE candidate between A and B
-      const offerPromise = new Promise<{ callId: string; sdp: { type: string } }>((resolve) => {
-        socketB.once("call:offer", resolve);
-      });
-      socketA.emit("call:offer", { callId, sdp: { type: "offer", sdp: "v=0\r\n" } });
-      const relayedOffer = await offerPromise;
-      expect(relayedOffer.callId).toBe(callId);
-      expect(relayedOffer.sdp.type).toBe("offer");
-
-      const answerPromise = new Promise<{ callId: string; sdp: { type: string } }>((resolve) => {
-        socketA.once("call:answer", resolve);
-      });
-      socketB.emit("call:answer", { callId, sdp: { type: "answer", sdp: "v=0\r\n" } });
-      const relayedAnswer = await answerPromise;
-      expect(relayedAnswer.sdp.type).toBe("answer");
-
-      const icePromise = new Promise<{ callId: string; candidate: { candidate: string } }>((resolve) => {
-        socketB.once("call:ice-candidate", resolve);
-      });
-      socketA.emit("call:ice-candidate", {
-        callId,
-        candidate: { candidate: "candidate:1 1 UDP 2122252543 192.0.2.1 5000 typ host" },
-      });
-      const relayedIce = await icePromise;
-      expect(relayedIce.callId).toBe(callId);
 
       // Busy check: userC calling userB while B is in call with A
       const bcConv = await request(app)

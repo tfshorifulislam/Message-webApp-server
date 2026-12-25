@@ -14,7 +14,6 @@ import {
   markMessageReadHandler,
   pinMessageHandler,
   removeReactionHandler,
-  sendAttachmentMessageHandler,
   sendMessageHandler,
   sendVoiceMessageHandler,
   starMessageHandler,
@@ -94,19 +93,6 @@ conversationMessagesRouter.post(
     query: uploadAttachmentQuerySchema,
   }),
   uploadAttachmentHandler
-);
-
-conversationMessagesRouter.post(
-  "/:conversationId/attachments",
-  express.raw({
-    type: ["image/*", "application/*", "text/*", "video/*", "audio/*"],
-    limit: "26mb",
-  }),
-  validate({
-    params: conversationMessagesParamSchema,
-    query: uploadAttachmentQuerySchema,
-  }),
-  sendAttachmentMessageHandler
 );
 
 conversationMessagesRouter.patch(
