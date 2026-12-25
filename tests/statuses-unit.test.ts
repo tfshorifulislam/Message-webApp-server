@@ -828,17 +828,18 @@ describe("Callink Status API (unit)", () => {
     expect(okRes.body.data.music.track.artist).toBe("Hemanta Mukherjee");
   });
 
-  it("authorizes direct video uploads, rejects >30s videos, and enforces 3-post daily limit", async () => {
+  it("authorizes direct video uploads, rejects >15MB or >60s videos, and enforces 3-post daily limit", async () => {
     const tooBig = await request(app)
       .post("/api/statuses/video/authorize")
       .set("Authorization", `Bearer ${aliceToken}`)
       .send({
         fileName: "huge.mp4",
         mimeType: "video/mp4",
-        byteSize: 20 * 1024 * 1024,
-        durationSeconds: 25,
+        byteSize: 15 * 1024 * 1024 + 1,
+        durationSeconds: 45,
       });
     expect(tooBig.status).toBe(400);
+    expect(tooBig.body.error.message).toContain("15 MB");
 
     const tooLong = await request(app)
       .post("/api/statuses/video/authorize")
@@ -847,11 +848,55 @@ describe("Callink Status API (unit)", () => {
         fileName: "long.mp4",
         mimeType: "video/mp4",
         byteSize: 5_000_000,
-        durationSeconds: 31,
+        durationSeconds: 61,
       });
     expect(tooLong.status).toBe(400);
+    expect(tooLong.body.error.message).toContain("60 seconds");
 
-    // Daily limit of 3 posts - only 3 videos can be created
+    const sampleAuth = await request(app)
+      .post("/api/statuses/video/authorize")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        fileName: "sample.mp4",
+        mimeType: "video/mp4",
+        byteSize: 4_000_000,
+        durationSeconds: 60,
+      });
+    expect(sampleAuth.status).toBe(200);
+
+    const directTooLong = await request(app)
+      .post("/api/statuses/video")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        uploadToken: sampleAuth.body.data.uploadToken,
+        publicId: `qmeet/statuses/${ALICE_ID}/${sampleAuth.body.data.publicId}`,
+        secureUrl: sampleAuth.body.data.publicUrl,
+        bytes: 5_000_000,
+        durationSeconds: 61,
+        width: 1080,
+        height: 1920,
+        mimeType: "video/mp4",
+      });
+    expect(directTooLong.status).toBe(400);
+    expect(directTooLong.body.error.message).toContain("60 seconds");
+
+    const directTooBig = await request(app)
+      .post("/api/statuses/video")
+      .set("Authorization", `Bearer ${aliceToken}`)
+      .send({
+        uploadToken: sampleAuth.body.data.uploadToken,
+        publicId: `qmeet/statuses/${ALICE_ID}/${sampleAuth.body.data.publicId}`,
+        secureUrl: sampleAuth.body.data.publicUrl,
+        bytes: 15 * 1024 * 1024 + 1,
+        durationSeconds: 60,
+        width: 1080,
+        height: 1920,
+        mimeType: "video/mp4",
+      });
+    expect(directTooBig.status).toBe(400);
+    expect(directTooBig.body.error.message).toContain("15 MB");
+
+    // Daily limit of 3 posts - only 3 videos can be created (up to 60s)
     for (let i = 1; i <= 3; i += 1) {
       const authRes = await request(app)
         .post("/api/statuses/video/authorize")
@@ -860,7 +905,7 @@ describe("Callink Status API (unit)", () => {
           fileName: `clip-${i}.mp4`,
           mimeType: "video/mp4",
           byteSize: 4_000_000,
-          durationSeconds: 25,
+          durationSeconds: 60,
         });
       expect(authRes.status).toBe(200);
       const { uploadToken, folder, publicId, publicUrl } = authRes.body.data;
@@ -873,7 +918,7 @@ describe("Callink Status API (unit)", () => {
           publicId: `qmeet/statuses/${ALICE_ID}/${publicId}`,
           secureUrl: publicUrl,
           bytes: 4_000_000,
-          durationSeconds: 25,
+          durationSeconds: 60,
           width: 1080,
           height: 1920,
           mimeType: "video/mp4",

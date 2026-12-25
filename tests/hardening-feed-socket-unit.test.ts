@@ -308,7 +308,7 @@ describe("Hardening: Centralized Media Limits & listMyStatuses Pagination", () =
   it("keeps video/audio limits identical across validation and service", () => {
     expect(SERVICE_VIDEO_BYTES).toBe(15 * 1024 * 1024);
     expect(VALIDATION_VIDEO_BYTES).toBe(SERVICE_VIDEO_BYTES);
-    expect(SERVICE_VIDEO_SEC).toBe(30);
+    expect(SERVICE_VIDEO_SEC).toBe(60);
     expect(VALIDATION_VIDEO_SEC).toBe(SERVICE_VIDEO_SEC);
 
     expect(SERVICE_AUDIO_BYTES).toBe(3 * 1024 * 1024);
