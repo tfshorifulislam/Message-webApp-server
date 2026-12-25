@@ -114,7 +114,8 @@ beforeEach(() => {
     value: {
       default: {
         match: vi.fn(async (request: Request) => {
-          return cacheStore.get(request.url) || null;
+          const hit = cacheStore.get(request.url);
+          return hit ? hit.clone() : null;
         }),
         put: vi.fn(async (request: Request, response: Response) => {
           cacheStore.set(request.url, response.clone());
@@ -374,6 +375,130 @@ describe("qmeet-media Worker", () => {
       const res = await handleFetch(req, env);
       expect(res.status).toBe(405);
       expect(res.headers.get("X-QMeet-Cache")).toBe("BYPASS");
+    });
+  });
+
+  describe("JWT hardening & UTF-8 / malformed edge cases", () => {
+    it("returns 500 when JWT_SECRET is missing from Worker env", async () => {
+      const req = makeRequest(TEST_KEY, validToken());
+      const res = await handleFetch(req, { B2_KEY_ID, B2_APPLICATION_KEY });
+      expect(res.status).toBe(500);
+      expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("returns 401 for wrong secret, alg=none, missing exp, future nbf, and bad base64url", async () => {
+      const now = Math.floor(Date.now() / 1000);
+      const wrongSecretTok = signTestJwt(
+        { sub: "user-1", key: TEST_KEY, purpose: "media", exp: now + 300 },
+        "different-secret"
+      );
+      const algNoneHeader = base64UrlEncode(JSON.stringify({ alg: "none", typ: "JWT" }));
+      const validPayload = base64UrlEncode(
+        JSON.stringify({ sub: "user-1", key: TEST_KEY, purpose: "media", exp: now + 300 })
+      );
+      const algNoneTok = `${algNoneHeader}.${validPayload}.sig`;
+      const missingExpTok = signTestJwt(
+        { sub: "user-1", key: TEST_KEY, purpose: "media" },
+        JWT_SECRET
+      );
+      const futureNbfTok = signTestJwt(
+        { sub: "user-1", key: TEST_KEY, purpose: "media", nbf: now + 120, exp: now + 600 },
+        JWT_SECRET
+      );
+      const badB64Tok = "not+valid.base64url!.sig";
+
+      for (const tok of [wrongSecretTok, algNoneTok, missingExpTok, futureNbfTok, badB64Tok]) {
+        const res = await handleFetch(makeRequest(TEST_KEY, tok), env);
+        expect(res.status).toBe(401);
+        expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+        expect(res.headers.get("X-QMeet-Cache")).toBe("BYPASS");
+      }
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("verifies UTF-8 object keys encoded segment-by-segment in URL", async () => {
+      const utf8Key = "qmeet/statuses/user-1/café-vidéo.mp4";
+      const encodedPath = utf8Key
+        .split("/")
+        .map((seg) => encodeURIComponent(seg))
+        .join("/");
+      mockB2Success(200, Buffer.from("utf8-video-bytes"));
+
+      const res = await handleFetch(makeRequest(encodedPath, validToken(utf8Key)), env);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("utf8-video-bytes");
+    });
+
+    it("rejects traversal and dot segments in token key", async () => {
+      const traversalKey = "qmeet/statuses/../secret.png";
+      const encodedPath = "qmeet/statuses/%2e%2e/secret.png";
+      const res = await handleFetch(
+        makeRequest(encodedPath, validToken(traversalKey)),
+        env
+      );
+      expect(res.status).toBe(400);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("Range requests served from Cloudflare cache on HIT", () => {
+    it("serves byte ranges from cached 200 object without fetching B2", async () => {
+      const fullPayload = Buffer.from("0123456789ABCDEF");
+      mockB2Success(200, fullPayload);
+
+      // First full GET populates cache (MISS -> 1 B2 fetch)
+      const missRes = await handleFetch(makeRequest(TEST_KEY, validToken()), env);
+      expect(missRes.status).toBe(200);
+      expect(missRes.headers.get("X-QMeet-Cache")).toBe("MISS");
+      expect(await missRes.text()).toBe("0123456789ABCDEF");
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      // Second request with Range + different valid token: HIT from cache, 0 extra B2 fetches
+      const token2 = signTestJwt(
+        { sub: "user-2", key: TEST_KEY, purpose: "media", exp: Math.floor(Date.now() / 1000) + 600 },
+        JWT_SECRET
+      );
+      const rangeRes1 = await handleFetch(
+        makeRequest(TEST_KEY, token2, "GET", { Range: "bytes=2-5" }),
+        env
+      );
+      expect(rangeRes1.status).toBe(206);
+      expect(rangeRes1.headers.get("X-QMeet-Cache")).toBe("HIT");
+      expect(rangeRes1.headers.get("Content-Range")).toBe("bytes 2-5/16");
+      expect(rangeRes1.headers.get("Content-Length")).toBe("4");
+      expect(await rangeRes1.text()).toBe("2345");
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      // Open-ended range
+      const rangeRes2 = await handleFetch(
+        makeRequest(TEST_KEY, validToken(), "GET", { Range: "bytes=10-" }),
+        env
+      );
+      expect(rangeRes2.status).toBe(206);
+      expect(rangeRes2.headers.get("X-QMeet-Cache")).toBe("HIT");
+      expect(rangeRes2.headers.get("Content-Range")).toBe("bytes 10-15/16");
+      expect(await rangeRes2.text()).toBe("ABCDEF");
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      // Suffix range
+      const rangeRes3 = await handleFetch(
+        makeRequest(TEST_KEY, validToken(), "GET", { Range: "bytes=-4" }),
+        env
+      );
+      expect(rangeRes3.status).toBe(206);
+      expect(rangeRes3.headers.get("Content-Range")).toBe("bytes 12-15/16");
+      expect(await rangeRes3.text()).toBe("CDEF");
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      // Unsatisfiable range returns 416 without touching B2
+      const rangeRes416 = await handleFetch(
+        makeRequest(TEST_KEY, validToken(), "GET", { Range: "bytes=50-60" }),
+        env
+      );
+      expect(rangeRes416.status).toBe(416);
+      expect(rangeRes416.headers.get("Content-Range")).toBe("bytes */16");
+      expect(mockFetch).toHaveBeenCalledTimes(1);
     });
   });
 });

@@ -1,6 +1,12 @@
 import type { PoolClient } from "pg";
 import { query } from "../../config/database";
+import {
+  getSignedDownloadUrl as getB2SignedDownloadUrl,
+  getWorkerFileUrl,
+  isB2Configured,
+} from "../../services/b2";
 import { AppError } from "../../utils/app-error";
+import { signMediaToken } from "../../utils/jwt";
 import type {
   ListNotificationsParams,
   NotificationItem,
@@ -19,10 +25,14 @@ interface NotificationRow {
   actor_avatar_url: string | null;
   actor_is_active: boolean | null;
   status_pk: string | null;
+  status_user_id: string | null;
   status_type: string | null;
   status_text: string | null;
+  status_image_public_id: string | null;
   status_image_url: string | null;
+  status_video_public_id: string | null;
   status_video_url: string | null;
+  status_audio_public_id: string | null;
   status_audio_url: string | null;
   status_deleted_at: Date | null;
   comment_id: string | null;
@@ -40,10 +50,14 @@ const NOTIFICATION_SELECT = `
     a.avatar_url AS actor_avatar_url,
     a.is_active AS actor_is_active,
     s.id AS status_pk,
+    s.user_id AS status_user_id,
     s.type AS status_type,
     s.text_content AS status_text,
+    s.image_public_id AS status_image_public_id,
     s.image_url AS status_image_url,
+    s.video_public_id AS status_video_public_id,
     s.video_url AS status_video_url,
+    s.audio_public_id AS status_audio_public_id,
     s.audio_url AS status_audio_url,
     s.deleted_at AS status_deleted_at,
     n.comment_id
@@ -52,7 +66,27 @@ const NOTIFICATION_SELECT = `
   LEFT JOIN user_statuses s ON s.id = n.status_id
 `;
 
-function mapNotificationRow(row: NotificationRow): NotificationItem {
+async function resolveNotificationMediaUrl(
+  rawUrl: string | null,
+  publicId: string | null,
+  ownerUserId: string | null
+): Promise<string | null> {
+  if (!rawUrl) return null;
+  if (!publicId || !ownerUserId || rawUrl.includes("res.cloudinary.com") || !isB2Configured()) {
+    return rawUrl;
+  }
+  const cleanKey = publicId.trim().replace(/^\/+/, "");
+  if (!cleanKey) return rawUrl;
+  try {
+    const base = getWorkerFileUrl(cleanKey);
+    const token = signMediaToken({ sub: ownerUserId, key: cleanKey });
+    return `${base}?token=${encodeURIComponent(token)}`;
+  } catch {
+    return getB2SignedDownloadUrl(cleanKey, { expiresInSeconds: 604800 });
+  }
+}
+
+async function mapNotificationRow(row: NotificationRow): Promise<NotificationItem> {
   const actor =
     row.actor_id && row.actor_is_active
       ? {
@@ -69,20 +103,36 @@ function mapNotificationRow(row: NotificationRow): NotificationItem {
 
   let status: NotificationStatusSummary | null = null;
   if (statusAvailable) {
+    const signedImageUrl =
+      row.status_type === "image"
+        ? await resolveNotificationMediaUrl(
+            row.status_image_url,
+            row.status_image_public_id,
+            row.status_user_id
+          )
+        : null;
     const mediaUrl =
       row.status_type === "image"
-        ? row.status_image_url
+        ? signedImageUrl
         : row.status_type === "video"
-          ? row.status_video_url
+          ? await resolveNotificationMediaUrl(
+              row.status_video_url,
+              row.status_video_public_id,
+              row.status_user_id
+            )
           : row.status_type === "audio"
-            ? row.status_audio_url
+            ? await resolveNotificationMediaUrl(
+                row.status_audio_url,
+                row.status_audio_public_id,
+                row.status_user_id
+              )
             : null;
     status = {
       id: row.status_pk as string,
       type: row.status_type ?? "text",
       text: row.status_text,
       mediaUrl,
-      thumbnailUrl: row.status_type === "image" ? row.status_image_url : null,
+      thumbnailUrl: signedImageUrl,
     };
   }
 
@@ -184,7 +234,7 @@ export async function listNotifications(
   );
 
   return {
-    items: result.rows.map(mapNotificationRow),
+    items: await Promise.all(result.rows.map(mapNotificationRow)),
     pagination: {
       page,
       limit,

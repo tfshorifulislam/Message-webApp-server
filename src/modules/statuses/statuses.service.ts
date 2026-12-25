@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg";
 import sharp from "sharp";
 import { config } from "../../config";
-import { signMediaToken } from "../../utils/jwt";
+import { MEDIA_TOKEN_TTL_SECONDS, signMediaToken } from "../../utils/jwt";
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
 import { syncStatusHashtags } from "./hashtags.helper";
@@ -59,9 +59,10 @@ export {
   MAX_STATUS_VIDEO_DURATION_SECONDS,
 };
 const DEFAULT_STATUS_BG = "#1f2c34";
-// Media access tokens issued to the Cloudflare Worker are short-lived so an
-// outstanding token cannot be reused long after a status is deleted or expires.
-const STATUS_MEDIA_TOKEN_TTL_SECONDS = 300;
+// Media access tokens issued to the Cloudflare Worker align with the edge cache
+// TTL (1 hour) so client caches and playback sessions stay valid without
+// breaking private access.
+const STATUS_MEDIA_TOKEN_TTL_SECONDS = MEDIA_TOKEN_TTL_SECONDS;
 // B2 signed URLs (fallback path) may live up to 7 days, the B2 maximum.
 const STATUS_MEDIA_EXPIRY_SECONDS = 604800;
 
@@ -245,12 +246,16 @@ async function buildMediaUrl(
   userId: string,
   options: { expiresInSeconds: number }
 ): Promise<string> {
+  const cleanKey = key.trim().replace(/^\/+/, "");
   try {
-    const base = getWorkerFileUrl(key);
-    const token = signMediaToken({ sub: userId, key });
+    const base = getWorkerFileUrl(cleanKey);
+    const token = signMediaToken(
+      { sub: userId, key: cleanKey },
+      { expiresInSeconds: STATUS_MEDIA_TOKEN_TTL_SECONDS }
+    );
     return `${base}?token=${encodeURIComponent(token)}`;
   } catch {
-    return getB2SignedDownloadUrl(key, options);
+    return getB2SignedDownloadUrl(cleanKey, options);
   }
 }
 

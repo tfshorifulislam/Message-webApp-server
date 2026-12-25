@@ -40,15 +40,10 @@ const EMPTY_BODY_SHA256 =
 /* Encoding helpers                                                   */
 /* ------------------------------------------------------------------ */
 
-function base64UrlDecode(input) {
-  let base64 = input.replace(/-/g, "+").replace(/_/g, "/");
-  while (base64.length % 4) {
-    base64 += "=";
-  }
-  return atob(base64);
-}
-
 function base64UrlToBytes(input) {
+  if (typeof input !== "string" || input.length === 0 || !/^[A-Za-z0-9_-]+$/.test(input)) {
+    throw new Error("Invalid base64url segment");
+  }
   let base64 = input.replace(/-/g, "+").replace(/_/g, "/");
   while (base64.length % 4) {
     base64 += "=";
@@ -59,6 +54,10 @@ function base64UrlToBytes(input) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+function base64UrlDecode(input) {
+  return new TextDecoder().decode(base64UrlToBytes(input));
 }
 
 function hexEncode(bytes) {
@@ -107,6 +106,13 @@ async function hmacSha256(key, data) {
 /* JWT verification (HS256)                                           */
 /* ------------------------------------------------------------------ */
 
+class JwtValidationError extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
 /**
  * Verifies a media JWT and returns its payload.
  *
@@ -116,12 +122,19 @@ async function hmacSha256(key, data) {
  *   - key: string matching the requested object path
  * Signature: HS256 over header.payload using JWT_SECRET.
  *
- * Throws on any invalidity.
+ * Throws JwtValidationError on any invalidity.
  */
 async function verifyMediaJwt(token, secret) {
+  if (typeof secret !== "string" || secret.length === 0) {
+    throw new JwtValidationError("missing-secret", "JWT secret not configured");
+  }
+  if (typeof token !== "string" || token.length === 0) {
+    throw new JwtValidationError("malformed", "Invalid token format");
+  }
+
   const parts = token.split(".");
-  if (parts.length !== 3) {
-    throw new Error("Invalid token format");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new JwtValidationError("malformed", "Invalid token format");
   }
 
   const [headerB64, payloadB64, signatureB64] = parts;
@@ -131,37 +144,61 @@ async function verifyMediaJwt(token, secret) {
     header = JSON.parse(base64UrlDecode(headerB64));
     payload = JSON.parse(base64UrlDecode(payloadB64));
   } catch {
-    throw new Error("Invalid token encoding");
+    throw new JwtValidationError("malformed", "Invalid token encoding");
+  }
+
+  if (
+    !header ||
+    typeof header !== "object" ||
+    !payload ||
+    typeof payload !== "object"
+  ) {
+    throw new JwtValidationError("malformed", "Invalid token structure");
   }
 
   if (header.alg !== "HS256") {
-    throw new Error("Unsupported token algorithm");
+    throw new JwtValidationError("unsupported-alg", "Unsupported token algorithm");
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  if (payload.nbf !== undefined) {
+    if (
+      typeof payload.nbf !== "number" ||
+      !Number.isFinite(payload.nbf) ||
+      payload.nbf > now
+    ) {
+      throw new JwtValidationError("not-yet-valid", "Token not yet valid");
+    }
   }
 
   // exp must be a number and must not be expired.
   if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
-    throw new Error("Missing or invalid exp claim");
+    throw new JwtValidationError("missing-exp", "Missing or invalid exp claim");
   }
-  const now = Math.floor(Date.now() / 1000);
   if (payload.exp <= now) {
-    throw new Error("Token expired");
+    throw new JwtValidationError("expired", "Token expired");
   }
 
   // purpose must be exactly "media".
   if (payload.purpose !== "media") {
-    throw new Error("Invalid token purpose");
+    throw new JwtValidationError("invalid-purpose", "Invalid token purpose");
   }
 
-  // key must be a string.
+  // key must be a non-empty string.
   if (typeof payload.key !== "string" || payload.key.length === 0) {
-    throw new Error("Missing or invalid key claim");
+    throw new JwtValidationError("missing-key", "Missing or invalid key claim");
   }
 
   // Verify HS256 signature.
+  let signature;
+  try {
+    signature = base64UrlToBytes(signatureB64);
+  } catch {
+    throw new JwtValidationError("malformed", "Invalid token signature encoding");
+  }
   const signingInput = new TextEncoder().encode(
     `${headerB64}.${payloadB64}`
   );
-  const signature = base64UrlToBytes(signatureB64);
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),
@@ -171,10 +208,117 @@ async function verifyMediaJwt(token, secret) {
   );
   const valid = await crypto.subtle.verify("HMAC", key, signature, signingInput);
   if (!valid) {
-    throw new Error("Invalid token signature");
+    throw new JwtValidationError("bad-signature", "Invalid token signature");
   }
 
   return payload;
+}
+
+/**
+ * Parses a single HTTP `Range: bytes=...` header against a known total byte length.
+ * Returns null if the header is missing, malformed, or multi-range (caller falls
+ * back to B2). Returns `{ unsatisifiable: true }` when the range falls outside
+ * `[0, totalLength - 1]`.
+ */
+function parseByteRange(rangeHeader, totalLength) {
+  if (
+    typeof rangeHeader !== "string" ||
+    !Number.isFinite(totalLength) ||
+    totalLength <= 0
+  ) {
+    return null;
+  }
+  const trimmed = rangeHeader.trim();
+  if (!trimmed.toLowerCase().startsWith("bytes=") || trimmed.includes(",")) {
+    return null;
+  }
+  const spec = trimmed.slice(6).trim();
+  const dashIdx = spec.indexOf("-");
+  if (dashIdx === -1) return null;
+
+  const startStr = spec.slice(0, dashIdx).trim();
+  const endStr = spec.slice(dashIdx + 1).trim();
+
+  if (startStr === "" && endStr === "") return null;
+
+  if (startStr === "") {
+    if (!/^\d+$/.test(endStr)) return null;
+    const suffixLength = Number(endStr);
+    if (!Number.isFinite(suffixLength) || suffixLength <= 0) {
+      return { unsatisfiable: true };
+    }
+    const start = Math.max(0, totalLength - suffixLength);
+    return { start, end: totalLength - 1, unsatisfiable: false };
+  }
+
+  if (!/^\d+$/.test(startStr)) return null;
+  const start = Number(startStr);
+  if (!Number.isFinite(start) || start < 0 || start >= totalLength) {
+    return { unsatisfiable: true };
+  }
+
+  if (endStr === "") {
+    return { start, end: totalLength - 1, unsatisfiable: false };
+  }
+
+  if (!/^\d+$/.test(endStr)) return null;
+  const rawEnd = Number(endStr);
+  if (!Number.isFinite(rawEnd) || rawEnd < start) {
+    return { unsatisfiable: true };
+  }
+  const end = Math.min(rawEnd, totalLength - 1);
+  return { start, end, unsatisfiable: false };
+}
+
+/**
+ * Slices a ReadableStream to emit only bytes in `[start, end]` (inclusive)
+ * without buffering the entire object into memory.
+ */
+function sliceReadableStream(stream, start, end) {
+  const reader = stream.getReader();
+  let offset = 0;
+
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          const chunkStart = offset;
+          const chunkEnd = offset + value.byteLength - 1;
+          offset += value.byteLength;
+
+          if (chunkEnd < start) {
+            continue;
+          }
+          if (chunkStart > end) {
+            await reader.cancel().catch(() => {});
+            controller.close();
+            return;
+          }
+
+          const sliceFrom = Math.max(0, start - chunkStart);
+          const sliceTo = Math.min(value.byteLength, end - chunkStart + 1);
+          controller.enqueue(value.subarray(sliceFrom, sliceTo));
+
+          if (chunkEnd >= end) {
+            controller.close();
+            void reader.cancel().catch(() => {});
+            return;
+          }
+          return;
+        }
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
 }
 
 
@@ -303,6 +447,9 @@ async function signV4Get(
 async function handleRequest(request, env) {
   const url = new URL(request.url);
   let b2Fetched = false;
+  const b2Endpoint = (env?.B2_ENDPOINT || B2_ENDPOINT).replace(/\/+$/, "");
+  const b2Region = env?.B2_REGION || B2_REGION;
+  const b2BucketName = env?.B2_BUCKET_NAME || B2_BUCKET_NAME;
 
   // Only GET and HEAD are supported.
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -319,6 +466,16 @@ async function handleRequest(request, env) {
     });
   }
 
+  if (!env || typeof env.JWT_SECRET !== "string" || env.JWT_SECRET.length === 0) {
+    console.log(
+      `[media-diag] cache BYPASS missing-jwt-secret b2Fetched=${b2Fetched}`
+    );
+    return new Response("Server configuration error", {
+      status: 500,
+      headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
+    });
+  }
+
   // The object key lives in the path, segment-by-segment URL-encoded.
   const pathKey = url.pathname.slice(1); // strip leading "/"
   if (!pathKey) {
@@ -330,9 +487,6 @@ async function handleRequest(request, env) {
       headers: { "Cache-Control": "private, no-store", "X-QMeet-Cache": "BYPASS" },
     });
   }
-
-
-
 
   // Decode each segment safely inside a try/catch so malformed percent
   // encoding always returns HTTP 400 instead of an unhandled Worker error.
@@ -374,9 +528,11 @@ async function handleRequest(request, env) {
   let payload;
   try {
     payload = await verifyMediaJwt(token, env.JWT_SECRET);
-  } catch {
+  } catch (err) {
+    const reason =
+      err instanceof JwtValidationError ? err.reason : "invalid";
     console.log(
-      `[media-diag] cache BYPASS invalid-jwt b2Fetched=${b2Fetched}`
+      `[media-diag] cache BYPASS invalid-jwt reason=${reason} b2Fetched=${b2Fetched}`
     );
     return new Response("Invalid or expired token", {
       status: 401,
@@ -396,10 +552,11 @@ async function handleRequest(request, env) {
     });
   }
 
-  // Reject path traversal, empty segments, and null bytes in the token key.
+  // Reject path traversal, dot segments, empty segments, and null bytes in the token key.
   const keySegments = payload.key.split("/");
   if (
     keySegments.includes("..") ||
+    keySegments.includes(".") ||
     keySegments.includes("") ||
     payload.key.includes("\0")
   ) {
@@ -425,12 +582,12 @@ async function handleRequest(request, env) {
 
   // HEAD requests bypass cache — fetch headers only from B2.
   if (request.method === "HEAD") {
-    const b2Url = `${B2_ENDPOINT}/${B2_BUCKET_NAME}/${pathKey}`;
+    const b2Url = `${b2Endpoint}/${b2BucketName}/${pathKey}`;
     const signHeaders = await signV4Get(
       b2Url,
       env.B2_KEY_ID,
       env.B2_APPLICATION_KEY,
-      B2_REGION,
+      b2Region,
       SIGV4_SERVICE
     );
     let headResponse;
@@ -475,41 +632,81 @@ async function handleRequest(request, env) {
     });
   }
 
-  // GET requests: check Range header — Range bypasses cache.
+  // GET requests: check Range header.
   const rangeHeader = request.headers.get("Range");
   const isRangeRequest = rangeHeader !== null;
 
-  // Cache lookup: GET without Range, after JWT validation, key-based only.
-  // The JWT token is never part of the cache key.
-  let cacheHit = false;
+  // Cache lookup: after JWT validation, key-based only (token stripped).
+  // If the full 200 object is already cached, we can serve both full GETs and
+  // byte-range GETs directly from Cloudflare Cache without touching B2.
   let cachedResponse = null;
-  if (!isRangeRequest) {
-    const cacheUrl = `${url.origin}${url.pathname}`;
-    const cacheRequest = new Request(cacheUrl, { method: "GET" });
-    try {
-      cachedResponse = await caches.default.match(cacheRequest);
-    } catch {
-      // Cache lookup failure is non-fatal; proceed to B2.
-    }
-    if (cachedResponse) {
-      cacheHit = true;
-    }
+  const cacheUrl = `${url.origin}${url.pathname}`;
+  const cacheRequest = new Request(cacheUrl, { method: "GET" });
+  try {
+    cachedResponse = await caches.default.match(cacheRequest);
+  } catch {
+    // Cache lookup failure is non-fatal; proceed to B2.
   }
 
-  if (cacheHit && cachedResponse) {
-    const headers = new Headers(cachedResponse.headers);
-    headers.set("X-QMeet-Cache", "HIT");
-    headers.set("Cache-Control", "public, max-age=3600");
-    console.log(
-      `[media-diag] cache HIT key=${key} b2Fetched=${b2Fetched}`
-    );
-    return new Response(cachedResponse.body, {
-      status: cachedResponse.status,
-      headers: headers,
-    });
+  if (cachedResponse) {
+    if (!isRangeRequest) {
+      const headers = new Headers(cachedResponse.headers);
+      headers.set("X-QMeet-Cache", "HIT");
+      headers.set("Cache-Control", "public, max-age=3600");
+      if (!headers.has("Accept-Ranges")) {
+        headers.set("Accept-Ranges", "bytes");
+      }
+      console.log(
+        `[media-diag] cache HIT key=${key} b2Fetched=${b2Fetched}`
+      );
+      return new Response(cachedResponse.body, {
+        status: cachedResponse.status,
+        headers: headers,
+      });
+    }
+
+    const totalLengthRaw = cachedResponse.headers.get("Content-Length");
+    const totalLength = totalLengthRaw ? Number(totalLengthRaw) : NaN;
+    const parsedRange = parseByteRange(rangeHeader, totalLength);
+
+    if (parsedRange && parsedRange.unsatisfiable) {
+      void cachedResponse.body?.cancel?.().catch(() => {});
+      console.log(
+        `[media-diag] cache HIT key=${key} range=416 b2Fetched=${b2Fetched}`
+      );
+      return new Response("Requested range not satisfiable", {
+        status: 416,
+        headers: {
+          "Content-Range": `bytes */${totalLength}`,
+          "Cache-Control": "private, no-store",
+          "X-QMeet-Cache": "HIT",
+        },
+      });
+    }
+
+    if (parsedRange && cachedResponse.body) {
+      const { start, end } = parsedRange;
+      const slicedBody = sliceReadableStream(cachedResponse.body, start, end);
+      const headers = new Headers(cachedResponse.headers);
+      headers.set("Content-Range", `bytes ${start}-${end}/${totalLength}`);
+      headers.set("Content-Length", String(end - start + 1));
+      headers.set("Accept-Ranges", "bytes");
+      headers.set("Cache-Control", "public, max-age=3600");
+      headers.set("X-QMeet-Cache", "HIT");
+      console.log(
+        `[media-diag] cache HIT key=${key} range=true b2Fetched=${b2Fetched}`
+      );
+      return new Response(slicedBody, {
+        status: 206,
+        headers,
+      });
+    }
+
+    // Multi-range or missing Content-Length in cached entry: close stream and fall back to B2.
+    void cachedResponse.body?.cancel?.().catch(() => {});
   }
 
-  // Cache MISS or Range: fetch from B2.
+  // Cache MISS or unservable Range: fetch from B2.
   if (!isRangeRequest) {
     console.log(
       `[media-diag] cache MISS key=${key} b2Fetched=${b2Fetched}`
@@ -520,7 +717,7 @@ async function handleRequest(request, env) {
     );
   }
 
-  const b2Url = `${B2_ENDPOINT}/${B2_BUCKET_NAME}/${pathKey}`;
+  const b2Url = `${b2Endpoint}/${b2BucketName}/${pathKey}`;
   const extraSignedHeaders = isRangeRequest
     ? [["range", rangeHeader]]
     : [];
@@ -530,7 +727,7 @@ async function handleRequest(request, env) {
     b2Url,
     env.B2_KEY_ID,
     env.B2_APPLICATION_KEY,
-    B2_REGION,
+    b2Region,
     SIGV4_SERVICE,
     extraSignedHeaders
   );
@@ -593,6 +790,9 @@ async function handleRequest(request, env) {
 
   if (isCacheable) {
     forwardHeaders["Cache-Control"] = "public, max-age=3600";
+    if (!forwardHeaders["Accept-Ranges"]) {
+      forwardHeaders["Accept-Ranges"] = "bytes";
+    }
     forwardHeaders["X-QMeet-Cache"] = "MISS";
 
     // Clone for cache storage before consuming the body for the client.
@@ -601,12 +801,12 @@ async function handleRequest(request, env) {
     const cacheResponse = b2Response.clone();
     const cacheHeaders = new Headers(cacheResponse.headers);
     cacheHeaders.set("Cache-Control", "public, max-age=3600");
+    if (!cacheHeaders.has("Accept-Ranges")) {
+      cacheHeaders.set("Accept-Ranges", "bytes");
+    }
     cacheHeaders.delete("X-QMeet-Cache");
 
     try {
-      const cacheRequest = new Request(`${url.origin}${url.pathname}`, {
-        method: "GET",
-      });
       await caches.default.put(
         cacheRequest,
         new Response(cacheResponse.body, {
@@ -624,7 +824,7 @@ async function handleRequest(request, env) {
     });
   }
 
-  // Range request: BYPASS, never cache partial content.
+  // Range request on cache MISS: BYPASS, never cache partial content.
   forwardHeaders["Cache-Control"] = "private, no-store";
   forwardHeaders["X-QMeet-Cache"] = "BYPASS";
   console.log(

@@ -22,10 +22,59 @@ export function signSocketToken(payload: Omit<JwtPayload, "purpose">): string {
   });
 }
 
-export function signMediaToken(payload: { sub: string; key: string }): string {
-  return jwt.sign({ ...payload, purpose: "media" }, config.jwt.secret, {
-    expiresIn: "5m",
-  });
+export const MEDIA_TOKEN_TTL_SECONDS = 3600;
+export const MEDIA_TOKEN_BUCKET_SECONDS = 1800;
+
+export interface SignMediaTokenOptions {
+  expiresInSeconds?: number;
+  nowSeconds?: number;
+  bucketSeconds?: number;
+}
+
+export function signMediaToken(
+  payload: { sub: string; key: string },
+  options: SignMediaTokenOptions = {}
+): string {
+  const cleanKey = payload.key.trim().replace(/^\/+/, "");
+  const nowSeconds =
+    typeof options.nowSeconds === "number" && Number.isFinite(options.nowSeconds)
+      ? Math.floor(options.nowSeconds)
+      : Math.floor(Date.now() / 1000);
+  const ttlSeconds =
+    typeof options.expiresInSeconds === "number" &&
+    Number.isFinite(options.expiresInSeconds) &&
+    options.expiresInSeconds > 0
+      ? Math.floor(options.expiresInSeconds)
+      : MEDIA_TOKEN_TTL_SECONDS;
+  const bucketSeconds =
+    typeof options.bucketSeconds === "number" &&
+    Number.isFinite(options.bucketSeconds) &&
+    options.bucketSeconds > 0
+      ? Math.floor(options.bucketSeconds)
+      : options.expiresInSeconds !== undefined
+        ? 1
+        : MEDIA_TOKEN_BUCKET_SECONDS;
+
+  const exp =
+    bucketSeconds > 1
+      ? Math.floor(nowSeconds / bucketSeconds) * bucketSeconds +
+        bucketSeconds +
+        ttlSeconds
+      : nowSeconds + ttlSeconds;
+
+  return jwt.sign(
+    {
+      sub: payload.sub,
+      key: cleanKey,
+      purpose: "media",
+      exp,
+    },
+    config.jwt.secret,
+    {
+      algorithm: "HS256",
+      noTimestamp: true,
+    }
+  );
 }
 
 function verifyTokenInternal(
