@@ -867,7 +867,6 @@ export async function deleteOwnStatus(
     audio_public_id: string | null;
     deleted_at: Date | null;
   }>(
-    `SELECT id, user_id, image_public_id, video_public_id, audio_public_id, deleted_at
     `SELECT id, user_id, image_public_id, video_public_id, video_preview_public_id, audio_public_id, deleted_at
      FROM user_statuses
      WHERE id = $1`,
