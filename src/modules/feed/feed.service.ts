@@ -262,6 +262,7 @@ const STATUS_SELECT_COLUMNS = `
   s.image_mime_type,
   s.image_byte_size,
   s.video_public_id,
+  s.video_preview_public_id,
   s.video_url,
   s.video_mime_type,
   s.video_byte_size,

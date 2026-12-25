@@ -581,7 +581,7 @@ export async function listMyEligiblePosts(
       `SELECT
          s.id, s.user_id, s.type, s.text_content, s.background_color,
          s.image_public_id, s.image_url, s.image_mime_type,
-         s.image_byte_size, s.video_public_id, s.video_url,
+         s.image_byte_size, s.video_public_id, s.video_preview_public_id, s.video_url,
          s.video_mime_type, s.video_byte_size, s.video_duration_seconds,
          s.video_width, s.video_height, s.audio_public_id, s.audio_url,
          s.audio_mime_type, s.audio_byte_size, s.audio_duration_seconds,
@@ -642,6 +642,7 @@ const SPONSORED_SELECT_COLUMNS = `
   s.image_mime_type,
   s.image_byte_size,
   s.video_public_id,
+  s.video_preview_public_id,
   s.video_url,
   s.video_mime_type,
   s.video_byte_size,

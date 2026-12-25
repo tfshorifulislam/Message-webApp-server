@@ -556,6 +556,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       ALTER TABLE user_statuses ALTER COLUMN expires_at DROP NOT NULL;
       ALTER TABLE user_statuses
         ADD COLUMN IF NOT EXISTS video_public_id TEXT,
+        ADD COLUMN IF NOT EXISTS video_preview_public_id TEXT,
         ADD COLUMN IF NOT EXISTS video_url TEXT,
         ADD COLUMN IF NOT EXISTS video_mime_type VARCHAR(120),
         ADD COLUMN IF NOT EXISTS video_byte_size INTEGER,

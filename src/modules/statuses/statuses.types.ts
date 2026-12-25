@@ -22,6 +22,7 @@ export interface StatusItem {
   imageMimeType: string | null;
   imageByteSize: number | null;
   videoUrl: string | null;
+  videoPreviewUrl?: string | null;
   videoMimeType: string | null;
   videoByteSize: number | null;
   videoDurationSeconds: number | null;
@@ -84,5 +85,16 @@ export interface B2StatusUploadAuth {
   publicUrl: string;
 }
 
-export type B2VideoStatusUploadAuth = B2StatusUploadAuth;
+export interface B2VideoPreviewUploadAuth {
+  uploadUrl: string;
+  publicId: string;
+  objectKey: string;
+  uploadToken: string;
+  contentType: "image/webp";
+  maxBytes: number;
+}
+
+export type B2VideoStatusUploadAuth = B2StatusUploadAuth & {
+  preview?: B2VideoPreviewUploadAuth;
+};
 export type B2AudioStatusUploadAuth = B2StatusUploadAuth;

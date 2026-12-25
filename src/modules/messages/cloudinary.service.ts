@@ -517,7 +517,7 @@ interface SignedStatusMediaTokenPayload {
   folder: string;
   mimeType: string;
   maxBytes: number;
-  mediaKind?: "video" | "audio";
+  mediaKind?: "video" | "audio" | "video_preview";
   exp: number;
 }
 
@@ -586,12 +586,14 @@ function createSignedStatusMediaUploadAuth(input: {
 function verifySignedStatusMediaToken(
   token: string,
   expectedUserId: string,
-  expectedKind: "video" | "audio"
+  expectedKind: "video" | "audio" | "video_preview"
 ): SignedStatusMediaTokenPayload {
   const errorCode =
     expectedKind === "audio"
       ? "INVALID_AUDIO_UPLOAD_TOKEN"
-      : "INVALID_VIDEO_UPLOAD_TOKEN";
+      : expectedKind === "video_preview"
+        ? "INVALID_VIDEO_PREVIEW_TOKEN"
+        : "INVALID_VIDEO_UPLOAD_TOKEN";
   const parts = token.split(".");
   if (parts.length !== 2) {
     throw new AppError(
@@ -641,13 +643,66 @@ function verifySignedStatusMediaToken(
     parsed.exp < Math.floor(Date.now() / 1000)
   ) {
     throw new AppError(
-      `${expectedKind === "audio" ? "Audio" : "Video"} upload authorization expired or invalid`,
+      `${
+        expectedKind === "audio"
+          ? "Audio"
+          : expectedKind === "video_preview"
+            ? "Video preview"
+            : "Video"
+      } upload authorization expired or invalid`,
       400,
       errorCode
     );
   }
 
   return parsed;
+}
+
+/**
+ * Mints a user-bound HMAC upload token for a B2 video preview WebP object
+ * without requiring Cloudinary configuration.
+ */
+export function createSignedVideoPreviewUploadAuth(input: {
+  userId: string;
+  maxBytes: number;
+}): {
+  folder: string;
+  publicId: string;
+  uploadToken: string;
+} {
+  const timestamp = Math.floor(Date.now() / 1000);
+  const folder = `qmeet/statuses/${input.userId}`;
+  const publicId = `${crypto.randomUUID()}-preview.webp`;
+
+  const tokenPayload: SignedStatusMediaTokenPayload = {
+    userId: input.userId,
+    publicId,
+    folder,
+    mimeType: "image/webp",
+    maxBytes: input.maxBytes,
+    mediaKind: "video_preview",
+    exp: timestamp + 15 * 60,
+  };
+  const encoded = Buffer.from(JSON.stringify(tokenPayload), "utf8").toString(
+    "base64url"
+  );
+  const tokenSig = crypto
+    .createHmac("sha256", config.jwt.secret)
+    .update(encoded)
+    .digest("base64url");
+
+  return {
+    folder,
+    publicId,
+    uploadToken: `${encoded}.${tokenSig}`,
+  };
+}
+
+export function verifySignedVideoPreviewToken(
+  token: string,
+  expectedUserId: string
+): SignedStatusMediaTokenPayload {
+  return verifySignedStatusMediaToken(token, expectedUserId, "video_preview");
 }
 
 export function createSignedVideoStatusUploadAuth(input: {

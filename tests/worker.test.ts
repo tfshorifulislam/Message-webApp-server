@@ -501,4 +501,61 @@ describe("qmeet-media Worker", () => {
       expect(mockFetch).toHaveBeenCalledTimes(1);
     });
   });
+
+  describe("Video preview thumbnails (-preview.webp)", () => {
+    const PREVIEW_KEY = "qmeet/statuses/user-1/abc123-preview.webp";
+
+    it("serves immutable WebP preview with long-lived CDN cache without affecting video TTL", async () => {
+      mockB2Success(200, Buffer.from("fake-webp-bytes"), {
+        "Content-Type": "application/octet-stream",
+      });
+
+      const missRes = await handleFetch(
+        makeRequest(PREVIEW_KEY, validToken(PREVIEW_KEY)),
+        env
+      );
+      expect(missRes.status).toBe(200);
+      expect(missRes.headers.get("X-QMeet-Cache")).toBe("MISS");
+      expect(missRes.headers.get("Content-Type")).toBe("image/webp");
+      expect(missRes.headers.get("Cache-Control")).toBe(
+        "public, max-age=31536000, immutable"
+      );
+      expect(await missRes.text()).toBe("fake-webp-bytes");
+
+      const hitRes = await handleFetch(
+        makeRequest(PREVIEW_KEY, validToken(PREVIEW_KEY)),
+        env
+      );
+      expect(hitRes.status).toBe(200);
+      expect(hitRes.headers.get("X-QMeet-Cache")).toBe("HIT");
+      expect(hitRes.headers.get("Content-Type")).toBe("image/webp");
+      expect(hitRes.headers.get("Cache-Control")).toBe(
+        "public, max-age=31536000, immutable"
+      );
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      // Video objects keep their existing 3600s TTL and separate cache key
+      const VIDEO_KEY = "qmeet/statuses/user-1/abc123.mp4";
+      mockB2Success(200, Buffer.from("fake-mp4-bytes"), {
+        "Content-Type": "video/mp4",
+      });
+      const videoRes = await handleFetch(
+        makeRequest(VIDEO_KEY, validToken(VIDEO_KEY)),
+        env
+      );
+      expect(videoRes.status).toBe(200);
+      expect(videoRes.headers.get("Content-Type")).toBe("video/mp4");
+      expect(videoRes.headers.get("Cache-Control")).toBe("public, max-age=3600");
+    });
+
+    it("enforces JWT validation for preview objects", async () => {
+      const res = await handleFetch(
+        makeRequest(PREVIEW_KEY, expiredToken(PREVIEW_KEY)),
+        env
+      );
+      expect(res.status).toBe(401);
+      expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+  });
 });

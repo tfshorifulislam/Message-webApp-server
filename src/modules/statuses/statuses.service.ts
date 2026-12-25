@@ -1,62 +1,63 @@
 import type { PoolClient } from "pg";
 import sharp from "sharp";
-import { config } from "../../config";
-import { MEDIA_TOKEN_TTL_SECONDS, signMediaToken } from "../../utils/jwt";
 import { query, withTransaction } from "../../config/database";
-import { getSocketIO } from "../../sockets/io";
-import { syncStatusHashtags } from "./hashtags.helper";
-import { AppError } from "../../utils/app-error";
 import {
-  isVerifiedUntilActive,
-  verifiedUntilToIso,
-} from "../subscription/verified-status";
+    deleteFile as deleteB2File,
+    getSignedDownloadUrl as getB2SignedDownloadUrl,
+    getSignedUploadUrl as getB2SignedUploadUrl,
+    getPublicFileUrl,
+    getWorkerFileUrl,
+    isB2Configured,
+    isValidB2MediaUrl,
+    uploadImage as uploadImageToB2
+} from "../../services/b2";
+import { getSocketIO } from "../../sockets/io";
+import { AppError } from "../../utils/app-error";
+import { MEDIA_TOKEN_TTL_SECONDS, signMediaToken } from "../../utils/jwt";
 import { assertConversationParticipant } from "../conversations/conversations.service";
+import {
+    createSignedAudioStatusUploadAuth,
+    createSignedVideoPreviewUploadAuth,
+    createSignedVideoStatusUploadAuth,
+    deleteCloudinaryAsset,
+    verifySignedAudioStatusToken,
+    verifySignedVideoPreviewToken,
+    verifySignedVideoStatusToken,
+} from "../messages/cloudinary.service";
 import { createStatusLikeNotification } from "../notifications/notifications.service";
 import {
-  deleteFile as deleteB2File,
-  getPublicFileUrl,
-  getSignedDownloadUrl as getB2SignedDownloadUrl,
-  getSignedUploadUrl as getB2SignedUploadUrl,
-  getWorkerFileUrl,
-  isB2Configured,
-  isValidB2MediaUrl,
-  uploadAudio as uploadAudioToB2,
-  uploadImage as uploadImageToB2,
-  uploadVideo as uploadVideoToB2,
-} from "../../services/b2";
+    isVerifiedUntilActive,
+    verifiedUntilToIso,
+} from "../subscription/verified-status";
+import { syncStatusHashtags } from "./hashtags.helper";
 import {
-  createSignedAudioStatusUploadAuth,
-  createSignedVideoStatusUploadAuth,
-  deleteCloudinaryAsset,
-  verifySignedAudioStatusToken,
-  verifySignedVideoStatusToken,
-} from "../messages/cloudinary.service";
-import {
-  computePostEditQuota,
-  MAX_DAILY_POST_EDITS,
-  PaginatedStatuses,
-  PostEditQuota,
-  StatusItem,
-  StatusType,
-  StatusVisibility,
-  B2VideoStatusUploadAuth,
-  B2AudioStatusUploadAuth,
-} from "./statuses.types";
-import {
-  MAX_STATUS_AUDIO_BYTES,
-  MAX_STATUS_AUDIO_DURATION_SECONDS,
-  MAX_STATUS_CAPTION_LENGTH,
-  MAX_STATUS_IMAGE_BYTES,
-  MAX_STATUS_VIDEO_BYTES,
-  MAX_STATUS_VIDEO_DURATION_SECONDS,
-  MAX_TEXT_STATUS_LENGTH,
+    MAX_STATUS_AUDIO_BYTES,
+    MAX_STATUS_AUDIO_DURATION_SECONDS,
+    MAX_STATUS_CAPTION_LENGTH,
+    MAX_STATUS_IMAGE_BYTES,
+    MAX_STATUS_VIDEO_BYTES,
+    MAX_STATUS_VIDEO_DURATION_SECONDS,
+    MAX_STATUS_VIDEO_PREVIEW_BYTES,
+    MAX_TEXT_STATUS_LENGTH,
 } from "./statuses.limits";
+import {
+    B2AudioStatusUploadAuth,
+    B2VideoStatusUploadAuth,
+    computePostEditQuota,
+    MAX_DAILY_POST_EDITS,
+    PaginatedStatuses,
+    PostEditQuota,
+    StatusItem,
+    StatusType,
+    StatusVisibility,
+} from "./statuses.types";
 export {
-  MAX_STATUS_AUDIO_BYTES,
-  MAX_STATUS_AUDIO_DURATION_SECONDS,
-  MAX_STATUS_IMAGE_BYTES,
-  MAX_STATUS_VIDEO_BYTES,
-  MAX_STATUS_VIDEO_DURATION_SECONDS,
+    MAX_STATUS_AUDIO_BYTES,
+    MAX_STATUS_AUDIO_DURATION_SECONDS,
+    MAX_STATUS_IMAGE_BYTES,
+    MAX_STATUS_VIDEO_BYTES,
+    MAX_STATUS_VIDEO_DURATION_SECONDS,
+    MAX_STATUS_VIDEO_PREVIEW_BYTES
 };
 const DEFAULT_STATUS_BG = "#1f2c34";
 // Media access tokens issued to the Cloudflare Worker align with the edge cache
@@ -216,6 +217,7 @@ export interface StatusRow {
   image_mime_type: string | null;
   image_byte_size: number | null;
   video_public_id?: string | null;
+  video_preview_public_id?: string | null;
   video_url?: string | null;
   video_mime_type?: string | null;
   video_byte_size?: number | null;
@@ -285,6 +287,20 @@ export async function mapAndSignStatusRow(row: StatusRow): Promise<StatusItem> {
   }
 
   if (
+    row.type === "video" &&
+    row.video_preview_public_id &&
+    row.video_preview_public_id.startsWith("qmeet/statuses/")
+  ) {
+    item.videoPreviewUrl = await buildMediaUrl(
+      row.video_preview_public_id,
+      row.user_id,
+      {
+        expiresInSeconds: STATUS_MEDIA_EXPIRY_SECONDS,
+      }
+    );
+  }
+
+  if (
     item.audioUrl &&
     row.audio_public_id &&
     !item.audioUrl.includes("res.cloudinary.com")
@@ -313,6 +329,7 @@ export function mapStatusRow(row: StatusRow): StatusItem {
     imageByteSize:
       row.image_byte_size !== null ? Number(row.image_byte_size) : null,
     videoUrl: row.video_url ?? null,
+    videoPreviewUrl: null,
     videoMimeType: row.video_mime_type ?? null,
     videoByteSize:
       row.video_byte_size !== null && row.video_byte_size !== undefined
@@ -616,6 +633,7 @@ export async function listPublicStatuses(options: {
        s.image_mime_type,
        s.image_byte_size,
        s.video_public_id,
+       s.video_preview_public_id,
        s.video_url,
        s.video_mime_type,
        s.video_byte_size,
@@ -683,6 +701,7 @@ export async function listMyStatuses(
        s.image_mime_type,
        s.image_byte_size,
        s.video_public_id,
+       s.video_preview_public_id,
        s.video_url,
        s.video_mime_type,
        s.video_byte_size,
@@ -751,6 +770,7 @@ export async function getStatusById(
        s.image_mime_type,
        s.image_byte_size,
        s.video_public_id,
+       s.video_preview_public_id,
        s.video_url,
        s.video_mime_type,
        s.video_byte_size,
@@ -843,10 +863,12 @@ export async function deleteOwnStatus(
     user_id: string;
     image_public_id: string | null;
     video_public_id: string | null;
+    video_preview_public_id?: string | null;
     audio_public_id: string | null;
     deleted_at: Date | null;
   }>(
     `SELECT id, user_id, image_public_id, video_public_id, audio_public_id, deleted_at
+    `SELECT id, user_id, image_public_id, video_public_id, video_preview_public_id, audio_public_id, deleted_at
      FROM user_statuses
      WHERE id = $1`,
     [statusId]
@@ -890,6 +912,12 @@ export async function deleteOwnStatus(
     } else {
       void deleteCloudinaryAsset(row.video_public_id, "video", "upload");
     }
+  }
+  if (
+    row.video_preview_public_id &&
+    row.video_preview_public_id.startsWith("qmeet/statuses/")
+  ) {
+    void deleteB2File(row.video_preview_public_id).catch(() => {});
   }
   if (row.audio_public_id) {
     if (row.audio_public_id.startsWith("qmeet/statuses/")) {
@@ -1049,6 +1077,7 @@ export async function authorizeVideoStatusUpload(
     mimeType: string;
     byteSize: number;
     durationSeconds: number;
+    previewByteSize?: number;
   }
 ): Promise<B2VideoStatusUploadAuth> {
   const normalizedMime = normalizeStatusVideoMimeType(input.mimeType);
@@ -1090,12 +1119,49 @@ export async function authorizeVideoStatusUpload(
     expiresInSeconds: 900,
   });
   const publicUrl = getPublicFileUrl(objectKey);
+
+  let preview: B2VideoStatusUploadAuth["preview"];
+  if (
+    typeof input.previewByteSize === "number" &&
+    Number.isFinite(input.previewByteSize)
+  ) {
+    if (
+      input.previewByteSize <= 0 ||
+      input.previewByteSize > MAX_STATUS_VIDEO_PREVIEW_BYTES
+    ) {
+      throw new AppError(
+        `Video preview exceeds maximum size of ${Math.round(MAX_STATUS_VIDEO_PREVIEW_BYTES / 1024)} KB`,
+        413,
+        "STATUS_VIDEO_PREVIEW_TOO_LARGE"
+      );
+    }
+    const previewAuth = createSignedVideoPreviewUploadAuth({
+      userId,
+      maxBytes: Math.round(input.previewByteSize),
+    });
+    const previewObjectKey = `${previewAuth.folder}/${previewAuth.publicId}`;
+    const previewUploadUrl = await getB2SignedUploadUrl(
+      previewObjectKey,
+      "image/webp",
+      { expiresInSeconds: 900 }
+    );
+    preview = {
+      uploadUrl: previewUploadUrl,
+      publicId: previewAuth.publicId,
+      objectKey: previewObjectKey,
+      uploadToken: previewAuth.uploadToken,
+      contentType: "image/webp",
+      maxBytes: Math.round(input.previewByteSize),
+    };
+  }
+
   return {
     uploadUrl: b2UploadUrl,
     folder: b2Folder,
     publicId: auth.publicId,
     uploadToken: auth.uploadToken,
     publicUrl,
+    ...(preview ? { preview } : {}),
   };
 }
 
@@ -1111,6 +1177,8 @@ export async function createVideoStatus(
     height: number;
     mimeType: string;
     caption?: string;
+    previewPublicId?: string;
+    previewUploadToken?: string;
   }
 ): Promise<StatusItem> {
   const token = verifySignedVideoStatusToken(input.uploadToken, userId);
@@ -1180,6 +1248,33 @@ export async function createVideoStatus(
     ? getPublicFileUrl(expectedB2PublicId)
     : input.secureUrl;
 
+  let expectedPreviewPublicId: string | null = null;
+  if (input.previewPublicId || input.previewUploadToken) {
+    if (!input.previewPublicId || !input.previewUploadToken) {
+      throw new AppError(
+        "Both previewPublicId and previewUploadToken are required",
+        400,
+        "INVALID_VIDEO_PREVIEW_TOKEN"
+      );
+    }
+    const previewToken = verifySignedVideoPreviewToken(
+      input.previewUploadToken,
+      userId
+    );
+    const derivedPreviewKey = `qmeet/statuses/${userId}/${previewToken.publicId}`;
+    if (
+      input.previewPublicId !== derivedPreviewKey ||
+      !derivedPreviewKey.endsWith("-preview.webp")
+    ) {
+      throw new AppError(
+        "Video preview object key does not match authorization",
+        400,
+        "INVALID_VIDEO_PREVIEW_TOKEN"
+      );
+    }
+    expectedPreviewPublicId = derivedPreviewKey;
+  }
+
   let insertedId: string;
   try {
     insertedId = await withTransaction(async (client) => {
@@ -1198,8 +1293,11 @@ export async function createVideoStatus(
            video_height,
            visibility,
            expires_at
+           expires_at,
+           video_preview_public_id
          )
           VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', NULL)
+          VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', NULL, $10)
           RETURNING id`,
         [
           userId,
@@ -1211,6 +1309,7 @@ export async function createVideoStatus(
           input.durationSeconds,
           input.width,
           input.height,
+          expectedPreviewPublicId,
         ]
       );
 
@@ -1220,6 +1319,9 @@ export async function createVideoStatus(
   } catch (error) {
     if (isB2Configured()) {
       await deleteB2File(expectedB2PublicId).catch(() => {});
+      if (expectedPreviewPublicId) {
+        await deleteB2File(expectedPreviewPublicId).catch(() => {});
+      }
     }
     throw error;
   }

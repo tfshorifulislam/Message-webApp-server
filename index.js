@@ -32,6 +32,17 @@ const B2_ENDPOINT = "https://s3.eu-central-003.backblazeb2.com";
 const B2_REGION = "eu-central-003";
 const B2_BUCKET_NAME = "qmeet-media";
 const SIGV4_SERVICE = "s3";
+const VIDEO_PREVIEW_SUFFIX = "-preview.webp";
+const MEDIA_CACHE_CONTROL = "public, max-age=3600";
+const PREVIEW_CACHE_CONTROL = "public, max-age=31536000, immutable";
+
+function isVideoPreviewKey(key) {
+  return (
+    typeof key === "string" &&
+    key.startsWith("qmeet/statuses/") &&
+    key.endsWith(VIDEO_PREVIEW_SUFFIX)
+  );
+}
 
 const EMPTY_BODY_SHA256 =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -633,6 +644,10 @@ async function handleRequest(request, env) {
   }
 
   // GET requests: check Range header.
+  const isPreview = isVideoPreviewKey(key);
+  const cacheControlValue = isPreview
+    ? PREVIEW_CACHE_CONTROL
+    : MEDIA_CACHE_CONTROL;
   const rangeHeader = request.headers.get("Range");
   const isRangeRequest = rangeHeader !== null;
 
@@ -652,12 +667,15 @@ async function handleRequest(request, env) {
     if (!isRangeRequest) {
       const headers = new Headers(cachedResponse.headers);
       headers.set("X-QMeet-Cache", "HIT");
-      headers.set("Cache-Control", "public, max-age=3600");
+      headers.set("Cache-Control", cacheControlValue);
+      if (isPreview) {
+        headers.set("Content-Type", "image/webp");
+      }
       if (!headers.has("Accept-Ranges")) {
         headers.set("Accept-Ranges", "bytes");
       }
       console.log(
-        `[media-diag] cache HIT key=${key} b2Fetched=${b2Fetched}`
+        `[media-diag] cache HIT key=${key} preview=${isPreview} b2Fetched=${b2Fetched}`
       );
       return new Response(cachedResponse.body, {
         status: cachedResponse.status,
@@ -691,7 +709,7 @@ async function handleRequest(request, env) {
       headers.set("Content-Range", `bytes ${start}-${end}/${totalLength}`);
       headers.set("Content-Length", String(end - start + 1));
       headers.set("Accept-Ranges", "bytes");
-      headers.set("Cache-Control", "public, max-age=3600");
+      headers.set("Cache-Control", cacheControlValue);
       headers.set("X-QMeet-Cache", "HIT");
       console.log(
         `[media-diag] cache HIT key=${key} range=true b2Fetched=${b2Fetched}`
@@ -789,7 +807,10 @@ async function handleRequest(request, env) {
   const isCacheable = b2Response.status === 200 && !isRangeRequest;
 
   if (isCacheable) {
-    forwardHeaders["Cache-Control"] = "public, max-age=3600";
+    forwardHeaders["Cache-Control"] = cacheControlValue;
+    if (isPreview) {
+      forwardHeaders["Content-Type"] = "image/webp";
+    }
     if (!forwardHeaders["Accept-Ranges"]) {
       forwardHeaders["Accept-Ranges"] = "bytes";
     }
@@ -800,7 +821,10 @@ async function handleRequest(request, env) {
     // concurrent misses do not share or corrupt streams.
     const cacheResponse = b2Response.clone();
     const cacheHeaders = new Headers(cacheResponse.headers);
-    cacheHeaders.set("Cache-Control", "public, max-age=3600");
+    cacheHeaders.set("Cache-Control", cacheControlValue);
+    if (isPreview) {
+      cacheHeaders.set("Content-Type", "image/webp");
+    }
     if (!cacheHeaders.has("Accept-Ranges")) {
       cacheHeaders.set("Accept-Ranges", "bytes");
     }

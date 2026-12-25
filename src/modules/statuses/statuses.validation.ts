@@ -9,6 +9,7 @@ import {
   MAX_STATUS_VIDEO_BYTES,
   MAX_STATUS_VIDEO_DURATION_SECONDS,
   MAX_STATUS_VIDEO_MB,
+  MAX_STATUS_VIDEO_PREVIEW_BYTES,
   MAX_TEXT_STATUS_LENGTH,
 } from "./statuses.limits";
 
@@ -18,6 +19,7 @@ export {
   MAX_STATUS_CAPTION_LENGTH,
   MAX_STATUS_VIDEO_BYTES,
   MAX_STATUS_VIDEO_DURATION_SECONDS,
+  MAX_STATUS_VIDEO_PREVIEW_BYTES,
   MAX_TEXT_STATUS_LENGTH,
 };
 
@@ -129,6 +131,15 @@ export const authorizeVideoStatusSchema = z.object({
       MAX_STATUS_VIDEO_DURATION_SECONDS,
       `Video duration cannot exceed ${MAX_STATUS_VIDEO_DURATION_SECONDS} seconds`
     ),
+  previewByteSize: z.coerce
+    .number()
+    .int()
+    .min(1, "Preview image cannot be empty")
+    .max(
+      MAX_STATUS_VIDEO_PREVIEW_BYTES,
+      `Video preview exceeds maximum size of ${Math.round(MAX_STATUS_VIDEO_PREVIEW_BYTES / 1024)} KB`
+    )
+    .optional(),
 });
 
 export const createVideoStatusSchema = z.object({
@@ -164,6 +175,8 @@ export const createVideoStatusSchema = z.object({
     .trim()
     .min(1, "Caption is required for video posts")
     .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters"),
+  previewPublicId: z.string().trim().min(1).max(300).optional(),
+  previewUploadToken: z.string().min(10).optional(),
 });
 
 export const authorizeAudioStatusSchema = z.object({
