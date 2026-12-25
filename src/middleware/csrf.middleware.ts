@@ -26,10 +26,9 @@ export function verifyCsrf(
     return;
   }
 
-  const hasBearerAuth = req.headers.authorization?.startsWith("Bearer ");
   const hasAuthCookie = Boolean(req.cookies?.[config.cookie.authName]);
 
-  if (!hasAuthCookie || hasBearerAuth) {
+  if (!hasAuthCookie) {
     next();
     return;
   }

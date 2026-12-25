@@ -34,7 +34,6 @@ import {
 import {
   computePostEditQuota,
   MAX_DAILY_POST_EDITS,
-  PaginatedStatusLikers,
   PaginatedStatuses,
   PostEditQuota,
   StatusItem,
@@ -1571,86 +1570,6 @@ export async function toggleStatusLoveReaction(
     statusId,
     reactionCount,
     reactedByMe,
-  };
-}
-
-/**
- * Lists users who liked ("love"-reacted to) a status, newest first.
- * Owner-only: resolves the status through getStatusById first (preserving
- * its 404 behavior for missing/deleted/inaccessible statuses),
- * then rejects non-owners. Inactive likers are excluded.
- */
-export async function listStatusReactions(
-  statusId: string,
-  requesterId: string,
-  options: { page: number; limit: number }
-): Promise<PaginatedStatusLikers> {
-  const status = await getStatusById(statusId, requesterId);
-
-  if (status.userId !== requesterId) {
-    throw new AppError(
-      "Only the status owner can view its likers",
-      403,
-      "STATUS_REACTION_FORBIDDEN"
-    );
-  }
-
-  const { page, limit } = options;
-  const offset = (page - 1) * limit;
-
-  const countRes = await query<{ total: string }>(
-    `SELECT COUNT(*)::text AS total
-     FROM status_reactions sr
-     JOIN users u ON u.id = sr.user_id AND u.is_active = TRUE
-     WHERE sr.status_id = $1`,
-    [statusId]
-  );
-  const total = Number(countRes.rows[0]?.total ?? 0);
-
-  const likersRes = await query<{
-    user_id: string;
-    name: string;
-    username: string;
-    avatar_url: string | null;
-    verified_until: Date | null;
-    reaction: string;
-    reacted_at: Date;
-  }>(
-    `SELECT
-       u.id AS user_id,
-       u.name,
-       u.username,
-       u.avatar_url,
-       u.verified_until,
-       sr.reaction,
-       sr.created_at AS reacted_at
-     FROM status_reactions sr
-     JOIN users u ON u.id = sr.user_id AND u.is_active = TRUE
-     WHERE sr.status_id = $1
-     ORDER BY sr.created_at DESC
-     LIMIT $2 OFFSET $3`,
-    [statusId, limit, offset]
-  );
-
-  return {
-    items: likersRes.rows.map((row) => ({
-      user: {
-        id: row.user_id,
-        name: row.name,
-        username: row.username,
-        avatarUrl: row.avatar_url,
-        isVerified: isVerifiedUntilActive(row.verified_until),
-        verifiedUntil: verifiedUntilToIso(row.verified_until),
-      },
-      reaction: row.reaction,
-      reactedAt: new Date(row.reacted_at).toISOString(),
-    })),
-    pagination: {
-      page,
-      limit,
-      total,
-      totalPages: Math.max(1, Math.ceil(total / limit)),
-    },
   };
 }
 

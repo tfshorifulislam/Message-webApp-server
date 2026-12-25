@@ -14,7 +14,6 @@ import {
   getStatusImageData,
   listMyStatuses,
   listPublicStatuses,
-  listStatusReactions,
   recordStatusViewsBatch,
   sharePublicStatus,
   toggleStatusLoveReaction,
@@ -175,26 +174,6 @@ export const shareStatusHandler = asyncHandler(
     res.status(200).json({
       success: true,
       data: result,
-    });
-  }
-);
-
-export const getStatusReactionsHandler = asyncHandler(
-  async (req: Request, res: Response) => {
-    const authUser = getAuthenticatedUser(req);
-    const statusId = String(req.params.statusId);
-    const page = Number(req.query.page || 1);
-    const limit = Number(req.query.limit || 30);
-
-    const result = await listStatusReactions(statusId, authUser.id, {
-      page,
-      limit,
-    });
-
-    res.status(200).json({
-      success: true,
-      data: result.items,
-      pagination: result.pagination,
     });
   }
 );

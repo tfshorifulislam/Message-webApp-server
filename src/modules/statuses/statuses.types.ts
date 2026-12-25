@@ -86,26 +86,3 @@ export interface B2StatusUploadAuth {
 
 export type B2VideoStatusUploadAuth = B2StatusUploadAuth;
 export type B2AudioStatusUploadAuth = B2StatusUploadAuth;
-
-export interface StatusLiker {
-  user: {
-    id: string;
-    name: string;
-    username: string;
-    avatarUrl: string | null;
-    isVerified?: boolean;
-    verifiedUntil?: string | null;
-  };
-  reaction: string;
-  reactedAt: string;
-}
-
-export interface PaginatedStatusLikers {
-  items: StatusLiker[];
-  pagination: {
-    page: number;
-    limit: number;
-    total: number;
-    totalPages: number;
-  };
-}

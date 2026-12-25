@@ -111,11 +111,6 @@ export const toggleStatusReactionSchema = z.object({
   reacted: z.boolean().optional(),
 });
 
-export const listStatusReactionsQuerySchema = z.object({
-  page: z.coerce.number().int().min(1).optional().default(1),
-  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
-});
-
 export const authorizeVideoStatusSchema = z.object({
   fileName: z.string().trim().min(1).max(255),
   mimeType: z.string().trim().min(1).max(120),
