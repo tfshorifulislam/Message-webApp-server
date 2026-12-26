@@ -1112,9 +1112,46 @@ async function emitMessageEventScoped(
   const io = getSocketIO();
   if (!io) return;
 
-  if (message.isEncrypted && Array.isArray(message.encryptedEnvelopes)) {
-    const sockets = await io.in(`conversation:${conversationId}`).fetchSockets();
-    for (const sock of sockets) {
+  // Collect sockets from both the conversation room and every active
+  // participant's user:<id> room so newly connected sockets (or sockets
+  // that have not yet completed async room joins) never miss message:new.
+  const participantsRes = await query<{ user_id: string }>(
+    `SELECT user_id
+     FROM conversation_participants
+     WHERE conversation_id = $1 AND is_hidden = FALSE`,
+    [conversationId]
+  );
+  const rooms = [
+    `conversation:${conversationId}`,
+    ...participantsRes.rows.map((r) => `user:${r.user_id}`),
+  ];
+  const roomOperator = io.in(rooms) as {
+    fetchSockets?: () => Promise<
+      Array<{
+        id: string;
+        rooms: Set<string>;
+        data?: Record<string, unknown>;
+        join: (room: string) => unknown;
+        emit: (event: string, payload: unknown) => unknown;
+      }>
+    >;
+  };
+  if (typeof roomOperator.fetchSockets !== "function") {
+    io.to(`conversation:${conversationId}`).emit(eventName, message);
+    return;
+  }
+
+  const sockets = await roomOperator.fetchSockets();
+  const seenSocketIds = new Set<string>();
+
+  for (const sock of sockets) {
+    if (seenSocketIds.has(sock.id)) continue;
+    seenSocketIds.add(sock.id);
+    if (!sock.rooms.has(`conversation:${conversationId}`)) {
+      void sock.join(`conversation:${conversationId}`);
+    }
+
+    if (message.isEncrypted && Array.isArray(message.encryptedEnvelopes)) {
       const sockUserId = (sock.data?.user as { id?: string } | undefined)?.id;
       if (!sockUserId) continue;
       const sockDeviceId =
@@ -1128,11 +1165,10 @@ async function emitMessageEventScoped(
         ...message,
         encryptedEnvelopes: scopedEnvelopes,
       });
+    } else {
+      sock.emit(eventName, message);
     }
-    return;
   }
-
-  io.to(`conversation:${conversationId}`).emit(eventName, message);
 }
 
 export async function sendMessage(
@@ -1914,7 +1950,7 @@ export async function sendVoiceMessage(
     for (const uid of unhiddenRecipientIds) {
       io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
     }
-    io.to(`conversation:${conversationId}`).emit("message:new", hydratedVoice);
+    await emitMessageEventScoped(conversationId, "message:new", hydratedVoice);
   }
 
   void sendMessagePushNotification({
