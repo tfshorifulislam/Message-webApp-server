@@ -70,8 +70,8 @@ export const listMessagesQuerySchema = z.object({
     .int()
     .min(1)
     .optional()
-    .default(10)
-    .transform((val) => Math.min(val, 10)),
+    .default(15)
+    .transform((val) => Math.min(val, 100)),
   /** Opaque keyset cursor (from a previous response's nextCursor) for older messages. */
   before: z.string().trim().min(1).max(500).optional(),
 });

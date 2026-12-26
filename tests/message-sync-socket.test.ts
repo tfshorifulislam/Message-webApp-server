@@ -223,4 +223,58 @@ describe("Message synchronization: real-time socket delivery and cursor paginati
 
     expect(receivedVoiceIds).toEqual([voiceRes.body.data.id]);
   });
+
+  it("defaults to 15 messages per page and paginates older 15-message pages via nextCursor", async () => {
+    const userA = await createUser("p15a");
+    const userB = await createUser("p15b");
+
+    const convRes = await request(app)
+      .post("/api/conversations")
+      .set(auth(userA))
+      .send({ participantId: userB.id });
+    expect(convRes.status).toBe(201);
+    const convId = convRes.body.data.id;
+    createdConversationIds.push(convId);
+
+    await request(app)
+      .post(`/api/conversations/${convId}/request/accept`)
+      .set(auth(userB));
+
+    const sentIds: string[] = [];
+    for (let i = 1; i <= 20; i++) {
+      const res = await request(app)
+        .post(`/api/conversations/${convId}/messages`)
+        .set(auth(userA))
+        .send({ content: `Msg ${i}`, messageType: "text" });
+      expect(res.status).toBe(201);
+      sentIds.push(res.body.data.id);
+    }
+
+    // Default initial load without explicit limit -> 15 latest messages
+    const page1 = await request(app)
+      .get(`/api/conversations/${convId}/messages`)
+      .set(auth(userB));
+    expect(page1.status).toBe(200);
+    expect(page1.body.data).toHaveLength(15);
+    expect(page1.body.pagination.limit).toBe(15);
+    expect(page1.body.pagination.hasMore).toBe(true);
+    expect(page1.body.data.map((m: { id: string }) => m.id)).toEqual(
+      sentIds.slice(5, 20)
+    );
+
+    // Load older page via nextCursor -> remaining 5 messages, hasMore=false
+    const page2 = await request(app)
+      .get(
+        `/api/conversations/${convId}/messages?limit=15&before=${encodeURIComponent(
+          page1.body.pagination.nextCursor
+        )}`
+      )
+      .set(auth(userB));
+    expect(page2.status).toBe(200);
+    expect(page2.body.data).toHaveLength(5);
+    expect(page2.body.pagination.hasMore).toBe(false);
+    expect(page2.body.data.map((m: { id: string }) => m.id)).toEqual(
+      sentIds.slice(0, 5)
+    );
+  });
 });
