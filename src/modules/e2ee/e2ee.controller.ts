@@ -7,7 +7,6 @@ import {
   registerDevice,
   replenishDevicePreKeys,
   revokeDevice,
-  setPrimaryDevice,
 } from "./e2ee.service";
 
 export const registerDeviceHandler = asyncHandler(
@@ -40,16 +39,6 @@ export const revokeDeviceHandler = asyncHandler(
     const authUser = getAuthenticatedUser(req);
     const deviceId = Number(req.params.deviceId);
     const data = await revokeDevice(authUser.id, deviceId);
-    res.status(200).json({ success: true, data });
-  }
-);
-
-export const setPrimaryDeviceHandler = asyncHandler(
-  async (req: Request, res: Response) => {
-    const authUser = getAuthenticatedUser(req);
-    const deviceId = Number(req.params.deviceId);
-    const confirmTransfer = Boolean(req.body?.confirmTransfer);
-    const data = await setPrimaryDevice(authUser.id, deviceId, confirmTransfer);
     res.status(200).json({ success: true, data });
   }
 );

@@ -27,7 +27,6 @@ export interface DeviceSummary {
   identityKey: string;
   signedPreKeyId: number;
   availablePreKeys: number;
-  isPrimary: boolean;
   isRevoked: boolean;
   revokedAt: string | null;
   createdAt: string;
@@ -37,7 +36,6 @@ export interface DeviceSummary {
 export interface DevicePreKeyBundle {
   userId: string;
   deviceId: number;
-  isPrimary: boolean;
   registrationId: number;
   identityKey: string;
   signedPreKey: {

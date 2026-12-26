@@ -130,29 +130,12 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         signed_prekey_public TEXT NOT NULL,
         signed_prekey_signature TEXT NOT NULL,
         is_revoked BOOLEAN NOT NULL DEFAULT FALSE,
-        is_primary BOOLEAN NOT NULL DEFAULT FALSE,
         revoked_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (user_id, device_id)
       );
       CREATE INDEX IF NOT EXISTS idx_user_devices_user_active ON user_devices (user_id, is_revoked);
-      ALTER TABLE user_devices ADD COLUMN IF NOT EXISTS is_primary BOOLEAN NOT NULL DEFAULT FALSE;
-      WITH earliest_active AS (
-        SELECT DISTINCT ON (user_id) id
-        FROM user_devices
-        WHERE is_revoked = FALSE
-        ORDER BY user_id, created_at ASC, id ASC
-      )
-      UPDATE user_devices d
-      SET is_primary = TRUE
-      FROM earliest_active ea
-      WHERE d.id = ea.id
-        AND NOT EXISTS (
-          SELECT 1 FROM user_devices p
-          WHERE p.user_id = d.user_id AND p.is_primary = TRUE
-        );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_user_devices_one_primary ON user_devices (user_id) WHERE is_primary = TRUE;
     `,
   },
   {
@@ -1219,7 +1202,6 @@ export const REQUIRED_CRITICAL_COLUMNS: ReadonlyArray<{
   { table: "user_statuses", column: "expires_at" },
   { table: "user_statuses", column: "deleted_at" },
   { table: "user_devices", column: "is_revoked" },
-  { table: "user_devices", column: "is_primary" },
   { table: "payment_transaction_registry", column: "transaction_id" },
   { table: "payment_transaction_registry", column: "request_type" },
 ];

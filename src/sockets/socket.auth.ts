@@ -36,6 +36,7 @@ export async function authenticateSocket(
 
     const token = cookieToken || authToken;
     if (!token) {
+      console.warn("[SocketAuth] Rejected handshake: missing token");
       next(new Error("Authentication required"));
       return;
     }
@@ -55,6 +56,9 @@ export async function authenticateSocket(
 
     const user = result.rows[0];
     if (!user || !user.is_active) {
+      console.warn("[SocketAuth] Rejected handshake: user not found or inactive", {
+        userId: payload.sub,
+      });
       next(new Error("Unauthorized socket user"));
       return;
     }
@@ -82,7 +86,10 @@ export async function authenticateSocket(
     }
 
     next();
-  } catch {
+  } catch (err) {
+    console.warn("[SocketAuth] Rejected handshake: invalid or expired token", {
+      error: err instanceof Error ? err.message : "unknown",
+    });
     next(new Error("Invalid or expired authentication token"));
   }
 }

@@ -38,7 +38,3 @@ export const replenishPreKeysSchema = z.object({
   signedPreKey: signedPreKeySchema.optional(),
   oneTimePreKeys: z.array(preKeySchema).min(1).max(200),
 });
-
-export const setPrimaryDeviceSchema = z.object({
-  confirmTransfer: z.boolean().optional().default(false),
-});
