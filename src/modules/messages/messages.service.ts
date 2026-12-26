@@ -922,7 +922,8 @@ export async function getConversationMessages(
   currentUserId: string,
   page: number,
   limit: number,
-  beforeCursor?: string | null
+  beforeCursor?: string | null,
+  viewerDeviceId?: number | null
 ): Promise<PaginatedMessages> {
   await assertConversationParticipant(conversationId, currentUserId);
 
@@ -1064,10 +1065,25 @@ export async function getConversationMessages(
     cursor && result.rows.length > limit
       ? result.rows.slice(1)
       : result.rows;
+  const mapped = pageRows.map((row) => {
+    const item = mapMessageRow(row);
+    if (
+      viewerDeviceId &&
+      item.isEncrypted &&
+      Array.isArray(item.encryptedEnvelopes)
+    ) {
+      item.encryptedEnvelopes = item.encryptedEnvelopes.filter(
+        (env) =>
+          env.recipientUserId === currentUserId &&
+          env.recipientDeviceId === viewerDeviceId
+      );
+    }
+    return item;
+  });
   const items = await attachReplyPreviews(
     conversationId,
     currentUserId,
-    pageRows.map(mapMessageRow)
+    mapped
   );
   const nextCursor =
     hasMore && items.length > 0
@@ -1282,7 +1298,26 @@ export async function sendMessage(
     for (const uid of unhiddenRecipientIds) {
       io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
     }
-    io.to(`conversation:${conversationId}`).emit("message:new", hydratedMessage);
+    if (hydratedMessage.isEncrypted && Array.isArray(hydratedMessage.encryptedEnvelopes)) {
+      const sockets = await io.in(`conversation:${conversationId}`).fetchSockets();
+      for (const sock of sockets) {
+        const sockUserId = (sock.data?.user as { id?: string } | undefined)?.id;
+        if (!sockUserId) continue;
+        const sockDeviceId =
+          typeof sock.data?.deviceId === "number" ? sock.data.deviceId : null;
+        const scopedEnvelopes = hydratedMessage.encryptedEnvelopes.filter(
+          (env) =>
+            env.recipientUserId === sockUserId &&
+            (sockDeviceId === null || env.recipientDeviceId === sockDeviceId)
+        );
+        sock.emit("message:new", {
+          ...hydratedMessage,
+          encryptedEnvelopes: scopedEnvelopes,
+        });
+      }
+    } else {
+      io.to(`conversation:${conversationId}`).emit("message:new", hydratedMessage);
+    }
   }
   logMessageTiming("socket_emitted", timingStartedAt, {
     conversationId,

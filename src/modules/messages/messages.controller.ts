@@ -24,6 +24,20 @@ import {
   uploadAttachmentForMessage,
 } from "./messages.service";
 
+function parseViewerDeviceId(req: Request): number | null {
+  const raw = req.header("x-e2ee-device-id");
+  if (!raw) return null;
+  const parsed = Number(raw);
+  if (
+    !Number.isInteger(parsed) ||
+    parsed < 1 ||
+    parsed > 2_147_483_647
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
 export const getMessagesHandler = asyncHandler(async (req: Request, res: Response) => {
   const authUser = getAuthenticatedUser(req);
   const conversationId = String(req.params.conversationId);
@@ -33,13 +47,15 @@ export const getMessagesHandler = asyncHandler(async (req: Request, res: Respons
     typeof req.query.before === "string" && req.query.before.length > 0
       ? req.query.before
       : null;
+  const viewerDeviceId = parseViewerDeviceId(req);
 
   const result = await getConversationMessages(
     conversationId,
     authUser.id,
     page,
     limit,
-    before
+    before,
+    viewerDeviceId
   );
 
   res.status(200).json({

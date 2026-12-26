@@ -10,11 +10,13 @@ import {
   registerDeviceHandler,
   replenishPreKeysHandler,
   revokeDeviceHandler,
+  setPrimaryDeviceHandler,
 } from "./e2ee.controller";
 import {
   deviceIdParamSchema,
   registerDeviceSchema,
   replenishPreKeysSchema,
+  setPrimaryDeviceSchema,
   userIdParamSchema,
 } from "./e2ee.validation";
 
@@ -63,6 +65,12 @@ router.delete(
   "/devices/:deviceId",
   validate({ params: deviceIdParamSchema }),
   revokeDeviceHandler
+);
+
+router.post(
+  "/devices/:deviceId/primary",
+  validate({ params: deviceIdParamSchema, body: setPrimaryDeviceSchema }),
+  setPrimaryDeviceHandler
 );
 
 router.get(

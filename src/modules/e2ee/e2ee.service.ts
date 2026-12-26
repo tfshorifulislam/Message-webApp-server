@@ -15,8 +15,8 @@ export async function registerDevice(
   input: RegisterDeviceInput
 ): Promise<DeviceSummary> {
   const device = await withTransaction(async (client) => {
-    const existing = await client.query<{ is_revoked: boolean }>(
-      `SELECT is_revoked FROM user_devices WHERE user_id = $1 AND device_id = $2`,
+    const existing = await client.query<{ is_revoked: boolean; is_primary: boolean }>(
+      `SELECT is_revoked, is_primary FROM user_devices WHERE user_id = $1 AND device_id = $2`,
       [userId, input.deviceId]
     );
     if (existing.rows[0]?.is_revoked) {
@@ -27,6 +27,19 @@ export async function registerDevice(
       );
     }
 
+    // Only the first active device on an account becomes primary automatically.
+    // Subsequent devices stay secondary unless explicitly promoted.
+    const activePrimary = await client.query<{ device_id: number }>(
+      `SELECT device_id
+       FROM user_devices
+       WHERE user_id = $1 AND is_primary = TRUE AND is_revoked = FALSE
+       FOR UPDATE`,
+      [userId]
+    );
+    const shouldBePrimary =
+      activePrimary.rowCount === 0 ||
+      activePrimary.rows[0]?.device_id === input.deviceId;
+
     const upsert = await client.query<{
       id: string;
       user_id: string;
@@ -35,6 +48,7 @@ export async function registerDevice(
       registration_id: number;
       identity_key: string;
       signed_prekey_id: number;
+      is_primary: boolean;
       is_revoked: boolean;
       revoked_at: Date | null;
       created_at: Date;
@@ -42,9 +56,10 @@ export async function registerDevice(
     }>(
       `INSERT INTO user_devices (
          user_id, device_id, device_name, registration_id, identity_key,
-         signed_prekey_id, signed_prekey_public, signed_prekey_signature, last_seen_at
+         signed_prekey_id, signed_prekey_public, signed_prekey_signature,
+         is_primary, last_seen_at
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
        ON CONFLICT (user_id, device_id) DO UPDATE SET
          device_name = EXCLUDED.device_name,
          registration_id = EXCLUDED.registration_id,
@@ -52,9 +67,13 @@ export async function registerDevice(
          signed_prekey_id = EXCLUDED.signed_prekey_id,
          signed_prekey_public = EXCLUDED.signed_prekey_public,
          signed_prekey_signature = EXCLUDED.signed_prekey_signature,
+         is_primary = CASE
+           WHEN user_devices.is_primary THEN TRUE
+           ELSE EXCLUDED.is_primary
+         END,
          last_seen_at = NOW()
        RETURNING id, user_id, device_id, device_name, registration_id, identity_key,
-                 signed_prekey_id, is_revoked, revoked_at, created_at, last_seen_at`,
+                 signed_prekey_id, is_primary, is_revoked, revoked_at, created_at, last_seen_at`,
       [
         userId,
         input.deviceId,
@@ -64,6 +83,7 @@ export async function registerDevice(
         input.signedPreKey.keyId,
         input.signedPreKey.publicKey,
         input.signedPreKey.signature,
+        shouldBePrimary,
       ]
     );
 
@@ -93,6 +113,7 @@ export async function registerDevice(
       identityKey: row.identity_key,
       signedPreKeyId: row.signed_prekey_id,
       availablePreKeys: Number(countRes.rows[0]?.count || 0),
+      isPrimary: row.is_primary,
       isRevoked: row.is_revoked,
       revokedAt: row.revoked_at ? row.revoked_at.toISOString() : null,
       createdAt: row.created_at.toISOString(),
@@ -134,6 +155,7 @@ export async function listOwnDevices(userId: string): Promise<DeviceSummary[]> {
     identity_key: string;
     signed_prekey_id: number;
     available_prekeys: string;
+    is_primary: boolean;
     is_revoked: boolean;
     revoked_at: Date | null;
     created_at: Date;
@@ -141,7 +163,7 @@ export async function listOwnDevices(userId: string): Promise<DeviceSummary[]> {
   }>(
     `SELECT
        d.id, d.user_id, d.device_id, d.device_name, d.registration_id,
-       d.identity_key, d.signed_prekey_id, d.is_revoked, d.revoked_at,
+       d.identity_key, d.signed_prekey_id, d.is_primary, d.is_revoked, d.revoked_at,
        d.created_at, d.last_seen_at,
        (
          SELECT COUNT(*)::text
@@ -150,7 +172,7 @@ export async function listOwnDevices(userId: string): Promise<DeviceSummary[]> {
        ) AS available_prekeys
      FROM user_devices d
      WHERE d.user_id = $1
-     ORDER BY d.is_revoked ASC, d.last_seen_at DESC`,
+     ORDER BY d.is_revoked ASC, d.is_primary DESC, d.last_seen_at DESC`,
     [userId]
   );
 
@@ -163,6 +185,7 @@ export async function listOwnDevices(userId: string): Promise<DeviceSummary[]> {
     identityKey: row.identity_key,
     signedPreKeyId: row.signed_prekey_id,
     availablePreKeys: Number(row.available_prekeys || 0),
+    isPrimary: row.is_primary,
     isRevoked: row.is_revoked,
     revokedAt: row.revoked_at ? row.revoked_at.toISOString() : null,
     createdAt: row.created_at.toISOString(),
@@ -235,7 +258,7 @@ export async function revokeDevice(
   const revoked = await withTransaction(async (client) => {
     const res = await client.query<{ revoked_at: Date }>(
       `UPDATE user_devices
-       SET is_revoked = TRUE, revoked_at = NOW()
+       SET is_revoked = TRUE, is_primary = FALSE, revoked_at = NOW()
        WHERE user_id = $1 AND device_id = $2
        RETURNING revoked_at`,
       [userId, deviceId]
@@ -275,6 +298,120 @@ export async function revokeDevice(
   }
 
   return revoked;
+}
+
+export async function setPrimaryDevice(
+  userId: string,
+  deviceId: number,
+  confirmTransfer = false
+): Promise<DeviceSummary> {
+  const updated = await withTransaction(async (client) => {
+    const targetRes = await client.query<{
+      id: string;
+      is_revoked: boolean;
+      is_primary: boolean;
+    }>(
+      `SELECT id, is_revoked, is_primary
+       FROM user_devices
+       WHERE user_id = $1 AND device_id = $2
+       FOR UPDATE`,
+      [userId, deviceId]
+    );
+
+    const target = targetRes.rows[0];
+    if (!target) {
+      throw new AppError("Device not found", 404, "DEVICE_NOT_FOUND");
+    }
+    if (target.is_revoked) {
+      throw new AppError("Cannot promote a revoked device", 403, "DEVICE_REVOKED");
+    }
+
+    const existingPrimary = await client.query<{ device_id: number }>(
+      `SELECT device_id
+       FROM user_devices
+       WHERE user_id = $1 AND is_primary = TRUE AND is_revoked = FALSE AND device_id != $2
+       FOR UPDATE`,
+      [userId, deviceId]
+    );
+
+    if (existingPrimary.rowCount && existingPrimary.rowCount > 0 && !confirmTransfer) {
+      throw new AppError(
+        "Explicit primary-device transfer confirmation is required",
+        403,
+        "PRIMARY_TRANSFER_CONFIRMATION_REQUIRED"
+      );
+    }
+
+    await client.query(
+      `UPDATE user_devices
+       SET is_primary = FALSE
+       WHERE user_id = $1 AND is_primary = TRUE AND device_id != $2`,
+      [userId, deviceId]
+    );
+
+    const promoteRes = await client.query<{
+      id: string;
+      user_id: string;
+      device_id: number;
+      device_name: string;
+      registration_id: number;
+      identity_key: string;
+      signed_prekey_id: number;
+      is_primary: boolean;
+      is_revoked: boolean;
+      revoked_at: Date | null;
+      created_at: Date;
+      last_seen_at: Date;
+    }>(
+      `UPDATE user_devices
+       SET is_primary = TRUE, last_seen_at = NOW()
+       WHERE user_id = $1 AND device_id = $2
+       RETURNING id, user_id, device_id, device_name, registration_id, identity_key,
+                 signed_prekey_id, is_primary, is_revoked, revoked_at, created_at, last_seen_at`,
+      [userId, deviceId]
+    );
+
+    const countRes = await client.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count
+       FROM device_one_time_prekeys
+       WHERE user_id = $1 AND device_id = $2 AND consumed_at IS NULL`,
+      [userId, deviceId]
+    );
+
+    const row = promoteRes.rows[0];
+    return {
+      id: row.id,
+      userId: row.user_id,
+      deviceId: row.device_id,
+      deviceName: row.device_name,
+      registrationId: row.registration_id,
+      identityKey: row.identity_key,
+      signedPreKeyId: row.signed_prekey_id,
+      availablePreKeys: Number(countRes.rows[0]?.count || 0),
+      isPrimary: row.is_primary,
+      isRevoked: row.is_revoked,
+      revokedAt: row.revoked_at ? row.revoked_at.toISOString() : null,
+      createdAt: row.created_at.toISOString(),
+      lastSeenAt: row.last_seen_at.toISOString(),
+    };
+  });
+
+  const io = getSocketIO();
+  if (io) {
+    io.to(`user:${userId}`).emit("e2ee:device_registered", {
+      userId,
+      deviceId: updated.deviceId,
+    });
+    const audienceIds = await getPresenceAudienceUserIds(userId).catch(() => []);
+    for (const peerId of audienceIds) {
+      io.to(`user:${peerId}`).emit("e2ee:device_registered", {
+        userId,
+        deviceId: updated.deviceId,
+      });
+    }
+  }
+
+  return updated;
 }
 
 export async function assertAuthorizedE2eePeer(
@@ -342,19 +479,21 @@ export async function getPreKeyBundlesForUser(
     const devRes = await client.query<{
       user_id: string;
       device_id: number;
+      is_primary: boolean;
       registration_id: number;
       identity_key: string;
       signed_prekey_id: number;
       signed_prekey_public: string;
       signed_prekey_signature: string;
     }>(
-      `SELECT user_id, device_id, registration_id, identity_key,
+      `SELECT user_id, device_id, is_primary, registration_id, identity_key,
               signed_prekey_id, signed_prekey_public, signed_prekey_signature
        FROM user_devices
        WHERE user_id = $1
          AND is_revoked = FALSE
-         ${specificDeviceId ? "AND device_id = $2" : ""}
-       ORDER BY last_seen_at DESC`,
+         ${specificDeviceId ? "AND device_id = $2" : "AND is_primary = TRUE"}
+       ORDER BY last_seen_at DESC
+       ${specificDeviceId ? "" : "LIMIT 1"}`,
       specificDeviceId ? [targetUserId, specificDeviceId] : [targetUserId]
     );
 
@@ -391,6 +530,7 @@ export async function getPreKeyBundlesForUser(
       bundles.push({
         userId: dev.user_id,
         deviceId: dev.device_id,
+        isPrimary: dev.is_primary,
         registrationId: dev.registration_id,
         identityKey: dev.identity_key,
         signedPreKey: {

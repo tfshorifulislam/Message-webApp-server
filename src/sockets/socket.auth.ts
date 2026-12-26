@@ -66,6 +66,21 @@ export async function authenticateSocket(
       username: user.username,
     };
 
+    const rawDeviceId = socket.handshake.auth?.deviceId;
+    const parsedDeviceId =
+      typeof rawDeviceId === "number"
+        ? rawDeviceId
+        : typeof rawDeviceId === "string"
+          ? Number(rawDeviceId)
+          : NaN;
+    if (
+      Number.isInteger(parsedDeviceId) &&
+      parsedDeviceId >= 1 &&
+      parsedDeviceId <= 2_147_483_647
+    ) {
+      socket.data.deviceId = parsedDeviceId;
+    }
+
     next();
   } catch {
     next(new Error("Invalid or expired authentication token"));
