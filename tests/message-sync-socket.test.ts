@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import app from "../src/app";
 import { closeDatabasePool, pool } from "../src/config/database";
 import { initializeDatabaseSchema } from "../src/database/init";
+import { sendMessage } from "../src/modules/messages/messages.service";
 import { initializeSocketServer } from "../src/sockets";
 import { signAuthToken, signSocketToken } from "../src/utils/jwt";
 
@@ -241,16 +242,15 @@ describe("Message synchronization: real-time socket delivery and cursor paginati
       .set(auth(userB));
 
     const sentIds: string[] = [];
-    for (let i = 1; i <= 20; i++) {
-      const res = await request(app)
-        .post(`/api/conversations/${convId}/messages`)
-        .set(auth(userA))
-        .send({ content: `Msg ${i}`, messageType: "text" });
-      expect(res.status).toBe(201);
-      sentIds.push(res.body.data.id);
+    for (let i = 1; i <= 35; i++) {
+      const msg = await sendMessage(convId, userA.id, {
+        content: `Msg ${i}`,
+        messageType: "text",
+      });
+      sentIds.push(msg.id);
     }
 
-    // Default initial load without explicit limit -> 15 latest messages
+    // Default initial load without explicit limit -> 15 latest messages (21..35)
     const page1 = await request(app)
       .get(`/api/conversations/${convId}/messages`)
       .set(auth(userB));
@@ -259,10 +259,10 @@ describe("Message synchronization: real-time socket delivery and cursor paginati
     expect(page1.body.pagination.limit).toBe(15);
     expect(page1.body.pagination.hasMore).toBe(true);
     expect(page1.body.data.map((m: { id: string }) => m.id)).toEqual(
-      sentIds.slice(5, 20)
+      sentIds.slice(20, 35)
     );
 
-    // Load older page via nextCursor -> remaining 5 messages, hasMore=false
+    // Load older page 2 via nextCursor -> 15 messages (6..20), hasMore=true
     const page2 = await request(app)
       .get(
         `/api/conversations/${convId}/messages?limit=15&before=${encodeURIComponent(
@@ -271,9 +271,25 @@ describe("Message synchronization: real-time socket delivery and cursor paginati
       )
       .set(auth(userB));
     expect(page2.status).toBe(200);
-    expect(page2.body.data).toHaveLength(5);
-    expect(page2.body.pagination.hasMore).toBe(false);
+    expect(page2.body.data).toHaveLength(15);
+    expect(page2.body.pagination.limit).toBe(15);
+    expect(page2.body.pagination.hasMore).toBe(true);
     expect(page2.body.data.map((m: { id: string }) => m.id)).toEqual(
+      sentIds.slice(5, 20)
+    );
+
+    // Load older page 3 via nextCursor -> remaining 5 messages (1..5), hasMore=false
+    const page3 = await request(app)
+      .get(
+        `/api/conversations/${convId}/messages?limit=15&before=${encodeURIComponent(
+          page2.body.pagination.nextCursor
+        )}`
+      )
+      .set(auth(userB));
+    expect(page3.status).toBe(200);
+    expect(page3.body.data).toHaveLength(5);
+    expect(page3.body.pagination.hasMore).toBe(false);
+    expect(page3.body.data.map((m: { id: string }) => m.id)).toEqual(
       sentIds.slice(0, 5)
     );
   });
