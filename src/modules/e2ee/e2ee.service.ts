@@ -312,8 +312,8 @@ export async function assertAuthorizedE2eePeer(
        ) AS has_shared_conversation,
        EXISTS (
          SELECT 1 FROM mutual_friendships mf
-         WHERE (mf.user_a_id = $1 AND mf.user_b_id = $2)
-            OR (mf.user_a_id = $2 AND mf.user_b_id = $1)
+         WHERE (mf.user_one_id = $1 AND mf.user_two_id = $2)
+            OR (mf.user_one_id = $2 AND mf.user_two_id = $1)
        ) AS is_mutual`,
     [requesterUserId, targetUserId]
   );
