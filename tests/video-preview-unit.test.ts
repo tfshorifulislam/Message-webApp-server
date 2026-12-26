@@ -232,4 +232,71 @@ describe("Cross-device video status preview thumbnails", () => {
       "qmeet/statuses/user-a/vid1-preview.webp"
     );
   });
+
+  it("executes a valid single-VALUES INSERT into user_statuses when creating a video status", async () => {
+    const auth = await authorizeVideoStatusUpload("user-a", {
+      fileName: "clip.mp4",
+      mimeType: "video/mp4",
+      byteSize: 1_500_000,
+      durationSeconds: 10,
+      previewByteSize: 15_000,
+    });
+
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: "user-a" }] }) // SELECT id FROM users FOR UPDATE
+      .mockResolvedValueOnce({ rows: [{ count: 0 }] }) // daily limit count
+      .mockResolvedValueOnce({ rows: [{ id: "status-new" }] }) // INSERT INTO user_statuses
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: "status-new",
+            user_id: "user-a",
+            type: "video",
+            text_content: "Clean SQL",
+            background_color: null,
+            image_public_id: null,
+            image_url: null,
+            image_mime_type: null,
+            image_byte_size: null,
+            video_public_id: `qmeet/statuses/user-a/${auth.publicId}`,
+            video_preview_public_id: auth.preview!.objectKey,
+            video_url: auth.publicUrl,
+            video_mime_type: "video/mp4",
+            video_byte_size: 1_200_000,
+            video_duration_seconds: 10,
+            video_width: 720,
+            video_height: 1280,
+            visibility: "public",
+            expires_at: null,
+            created_at: new Date("2026-12-26T00:00:00.000Z"),
+            author_name: "Alice",
+            author_username: "alice",
+            author_avatar_url: null,
+          },
+        ],
+      });
+
+    const created = await createVideoStatus("user-a", {
+      uploadToken: auth.uploadToken,
+      publicId: `qmeet/statuses/user-a/${auth.publicId}`,
+      secureUrl: auth.publicUrl,
+      bytes: 1_200_000,
+      durationSeconds: 10,
+      width: 720,
+      height: 1280,
+      mimeType: "video/mp4",
+      caption: "Clean SQL",
+      previewPublicId: auth.preview!.objectKey,
+      previewUploadToken: auth.preview!.uploadToken,
+    });
+
+    const insertCall = mockQuery.mock.calls.find(
+      (call) => typeof call[0] === "string" && call[0].includes("INSERT INTO user_statuses")
+    );
+    expect(insertCall).toBeDefined();
+    const sql = String(insertCall![0]);
+    expect(sql.match(/\bVALUES\b/gi)?.length).toBe(1);
+    expect(sql.match(/\bexpires_at\b/gi)?.length).toBe(1);
+    expect(created.videoPreviewUrl).toContain(auth.preview!.objectKey);
+  });
 });

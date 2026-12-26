@@ -1291,11 +1291,9 @@ export async function createVideoStatus(
            video_width,
            video_height,
            visibility,
-           expires_at
            expires_at,
            video_preview_public_id
          )
-          VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', NULL)
           VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', NULL, $10)
           RETURNING id`,
         [
