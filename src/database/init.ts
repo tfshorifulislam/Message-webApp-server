@@ -79,6 +79,8 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         post_edit_date DATE,
         post_edit_count INTEGER NOT NULL DEFAULT 0
           CHECK (post_edit_count >= 0),
+        name_updated_at TIMESTAMPTZ,
+        username_updated_at TIMESTAMPTZ,
         is_active BOOLEAN NOT NULL DEFAULT TRUE,
         privacy_settings JSONB NOT NULL DEFAULT '{}'::jsonb,
         role VARCHAR(20) NOT NULL DEFAULT 'member'
@@ -102,6 +104,10 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS post_edit_date DATE;
       ALTER TABLE users
         ADD COLUMN IF NOT EXISTS post_edit_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS name_updated_at TIMESTAMPTZ;
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS username_updated_at TIMESTAMPTZ;
       ALTER TABLE users DROP CONSTRAINT IF EXISTS users_post_edit_count_nonneg;
       ALTER TABLE users ADD CONSTRAINT users_post_edit_count_nonneg CHECK (post_edit_count >= 0);
       CREATE INDEX IF NOT EXISTS idx_users_verified_until
@@ -631,6 +637,9 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ON friendship_requests (recipient_id, status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_friendship_requests_sender_status
         ON friendship_requests (sender_id, status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_friendship_requests_sender_cancelled_responded
+        ON friendship_requests (sender_id, responded_at DESC)
+        WHERE status = 'cancelled';
     `,
   },
   {
@@ -1181,6 +1190,8 @@ export const REQUIRED_CRITICAL_COLUMNS: ReadonlyArray<{
 }> = [
   { table: "users", column: "post_edit_date" },
   { table: "users", column: "post_edit_count" },
+  { table: "users", column: "name_updated_at" },
+  { table: "users", column: "username_updated_at" },
   { table: "users", column: "verified_until" },
   { table: "users", column: "privacy_settings" },
   { table: "users", column: "role" },

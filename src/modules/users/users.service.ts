@@ -1,4 +1,4 @@
-import { query } from "../../config/database";
+import { query, withTransaction } from "../../config/database";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
@@ -65,9 +65,61 @@ interface UserRow {
   post_edit_date?: string | null;
   post_edit_count?: number | null;
   today_dhaka?: string;
+  name_updated_at?: Date | null;
+  username_updated_at?: Date | null;
+  db_now?: Date;
   verified_until: Date | null;
   last_seen: Date;
   created_at: Date;
+}
+
+const NAME_UPDATE_COOLDOWN_DAYS = 7;
+const USERNAME_UPDATE_COOLDOWN_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function computeNextUpdateAt(
+  lastUpdatedAt: Date | null | undefined,
+  cooldownDays: number,
+  now: Date
+): string | null {
+  if (!lastUpdatedAt) return null;
+  const nextMs = new Date(lastUpdatedAt).getTime() + cooldownDays * DAY_MS;
+  if (now.getTime() >= nextMs) return null;
+  return new Date(nextMs).toISOString();
+}
+
+function assertFieldCooldown(
+  field: "name" | "username",
+  lastUpdatedAt: Date | null | undefined,
+  cooldownDays: number,
+  now: Date
+): void {
+  const nextEligibleAt = computeNextUpdateAt(lastUpdatedAt, cooldownDays, now);
+  if (!nextEligibleAt) return;
+
+  const retryAfterSeconds = Math.max(
+    1,
+    Math.ceil((new Date(nextEligibleAt).getTime() - now.getTime()) / 1000)
+  );
+  const label = field === "username" ? "Username" : "Name";
+  const code =
+    field === "username" ? "USERNAME_UPDATE_COOLDOWN" : "NAME_UPDATE_COOLDOWN";
+
+  throw new AppError(
+    `${label} can only be changed once every ${cooldownDays} days. You can update it again after ${nextEligibleAt}.`,
+    429,
+    code,
+    {
+      field,
+      cooldownDays,
+      lastUpdatedAt: new Date(lastUpdatedAt!).toISOString(),
+      nextEligibleAt,
+      retryAfterSeconds,
+    },
+    {
+      "Retry-After": String(retryAfterSeconds),
+    }
+  );
 }
 
 function mapPublicUser(
@@ -96,11 +148,28 @@ function mapPublicUser(
 }
 
 function mapOwnProfile(row: UserRow): OwnUserProfile {
+  const now = row.db_now ? new Date(row.db_now) : new Date();
   return {
     ...mapPublicUser(row),
     email: row.email,
     createdAt: row.created_at.toISOString(),
     settings: normalizeUserSettings(row.privacy_settings),
+    nameUpdatedAt: row.name_updated_at
+      ? new Date(row.name_updated_at).toISOString()
+      : null,
+    usernameUpdatedAt: row.username_updated_at
+      ? new Date(row.username_updated_at).toISOString()
+      : null,
+    nextNameUpdateAt: computeNextUpdateAt(
+      row.name_updated_at,
+      NAME_UPDATE_COOLDOWN_DAYS,
+      now
+    ),
+    nextUsernameUpdateAt: computeNextUpdateAt(
+      row.username_updated_at,
+      USERNAME_UPDATE_COOLDOWN_DAYS,
+      now
+    ),
     ...(row.today_dhaka
       ? {
           postEditQuota: computePostEditQuota(
@@ -141,6 +210,9 @@ export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
        post_edit_date::text AS post_edit_date,
        post_edit_count,
        ((NOW() AT TIME ZONE 'Asia/Dhaka')::date)::text AS today_dhaka,
+       name_updated_at,
+       username_updated_at,
+       NOW() AS db_now,
        verified_until,
        last_seen,
        created_at
@@ -164,66 +236,141 @@ export async function updateOwnProfile(
   userId: string,
   input: UpdateProfileInput
 ): Promise<OwnUserProfile> {
-  if (input.username) {
-    const existing = await query<{ id: string }>(
-      "SELECT id FROM users WHERE LOWER(username) = LOWER($1) AND id != $2",
-      [input.username, userId]
+  const updated = await withTransaction(async (client) => {
+    const currentRes = await client.query<UserRow>(
+      `SELECT
+         id,
+         name,
+         email,
+         username,
+         avatar_url,
+         bio,
+         privacy_settings,
+         post_edit_date::text AS post_edit_date,
+         post_edit_count,
+         ((NOW() AT TIME ZONE 'Asia/Dhaka')::date)::text AS today_dhaka,
+         name_updated_at,
+         username_updated_at,
+         NOW() AS db_now,
+         verified_until,
+         last_seen,
+         created_at
+       FROM users
+       WHERE id = $1 AND is_active = TRUE
+       FOR UPDATE`,
+      [userId]
     );
-    if (existing.rowCount && existing.rowCount > 0) {
-      throw new AppError("Username is already taken", 409, "USERNAME_TAKEN");
+    const current = currentRes.rows[0];
+    if (!current) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
     }
-  }
 
-  const updates: string[] = [];
-  const values: unknown[] = [];
+    const dbNow = current.db_now ? new Date(current.db_now) : new Date();
+    const nameChanged =
+      input.name !== undefined && input.name !== current.name;
+    const usernameChanged =
+      input.username !== undefined && input.username !== current.username;
 
-  if (input.name !== undefined) {
-    values.push(input.name);
-    updates.push(`name = $${values.length}`);
-  }
-  if (input.username !== undefined) {
-    values.push(input.username);
-    updates.push(`username = $${values.length}`);
-  }
-  if (input.bio !== undefined) {
-    const normalizedBio = input.bio.trim();
-    if (normalizedBio.length > 200) {
-      throw new AppError("Bio must be 200 characters or less", 400, "VALIDATION_ERROR");
+    if (usernameChanged) {
+      assertFieldCooldown(
+        "username",
+        current.username_updated_at,
+        USERNAME_UPDATE_COOLDOWN_DAYS,
+        dbNow
+      );
+      const existing = await client.query<{ id: string }>(
+        "SELECT id FROM users WHERE LOWER(username) = LOWER($1) AND id != $2",
+        [input.username, userId]
+      );
+      if (existing.rowCount && existing.rowCount > 0) {
+        throw new AppError("Username is already taken", 409, "USERNAME_TAKEN");
+      }
     }
-    values.push(normalizedBio);
-    updates.push(`bio = $${values.length}`);
-  }
-  if (input.avatarUrl !== undefined) {
-    values.push(input.avatarUrl);
-    updates.push(`avatar_url = $${values.length}`);
-  }
 
-  values.push(userId);
-  const result = await query<UserRow>(
-    `UPDATE users
-     SET ${updates.join(", ")}, updated_at = NOW()
-     WHERE id = $${values.length} AND is_active = TRUE
-     RETURNING
-       id,
-       name,
-       email,
-       username,
-       avatar_url,
-       bio,
-       privacy_settings,
-       post_edit_date::text AS post_edit_date,
-       post_edit_count,
-       ((NOW() AT TIME ZONE 'Asia/Dhaka')::date)::text AS today_dhaka,
-       verified_until,
-       last_seen,
-       created_at`,
-    values
-  );
+    if (nameChanged) {
+      assertFieldCooldown(
+        "name",
+        current.name_updated_at,
+        NAME_UPDATE_COOLDOWN_DAYS,
+        dbNow
+      );
+    }
 
-  const updated = result.rows[0];
-  if (!updated) {
-    throw new AppError("User not found", 404, "USER_NOT_FOUND");
-  }
+    const updates: string[] = [];
+    const values: unknown[] = [];
+
+    if (nameChanged) {
+      values.push(input.name);
+      updates.push(`name = $${values.length}`);
+      updates.push("name_updated_at = NOW()");
+    }
+    if (usernameChanged) {
+      values.push(input.username);
+      updates.push(`username = $${values.length}`);
+      updates.push("username_updated_at = NOW()");
+    }
+    if (input.bio !== undefined) {
+      const normalizedBio = input.bio.trim();
+      if (normalizedBio.length > 200) {
+        throw new AppError(
+          "Bio must be 200 characters or less",
+          400,
+          "VALIDATION_ERROR"
+        );
+      }
+      values.push(normalizedBio);
+      updates.push(`bio = $${values.length}`);
+    }
+    if (input.avatarUrl !== undefined) {
+      values.push(input.avatarUrl);
+      updates.push(`avatar_url = $${values.length}`);
+    }
+
+    if (updates.length === 0) {
+      return current;
+    }
+
+    values.push(userId);
+    try {
+      const result = await client.query<UserRow>(
+        `UPDATE users
+         SET ${updates.join(", ")}, updated_at = NOW()
+         WHERE id = $${values.length} AND is_active = TRUE
+         RETURNING
+           id,
+           name,
+           email,
+           username,
+           avatar_url,
+           bio,
+           privacy_settings,
+           post_edit_date::text AS post_edit_date,
+           post_edit_count,
+           ((NOW() AT TIME ZONE 'Asia/Dhaka')::date)::text AS today_dhaka,
+           name_updated_at,
+           username_updated_at,
+           NOW() AS db_now,
+           verified_until,
+           last_seen,
+           created_at`,
+        values
+      );
+      const row = result.rows[0];
+      if (!row) {
+        throw new AppError("User not found", 404, "USER_NOT_FOUND");
+      }
+      return row;
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        (error as { code?: unknown }).code === "23505"
+      ) {
+        throw new AppError("Username is already taken", 409, "USERNAME_TAKEN");
+      }
+      throw error;
+    }
+  });
 
   return {
     ...mapOwnProfile(updated),

@@ -47,6 +47,7 @@ type MockStatus = {
 const users = new Map<string, MockUser>();
 const statuses = new Map<string, MockStatus & { music_track_id?: string | null; music_start_seconds?: number | null; music_end_seconds?: number | null }>();
 const statusReactions = new Map<string, Set<string>>();
+const rateLimitCounters = new Map<string, { total_hits: number; reset_time: Date }>();
 const allowedParticipantConvs = new Set<string>();
 const MOCK_TRACK_ID = "33333333-3333-4333-8333-333333333333";
 const mockTracks = [
@@ -120,7 +121,19 @@ vi.mock("../src/config/database", () => ({
       return { rows: u ? [u] : [] };
     }
 
-    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, background_color, visibility, expires_at, music_track_id, music_start_seconds, music_end_seconds )")) {
+    if (normalized.startsWith("INSERT INTO rate_limit_counters")) {
+      const key = String(params[0]);
+      const resetTime = params[1] as Date;
+      const existing = rateLimitCounters.get(key);
+      if (!existing || existing.reset_time.getTime() <= Date.now()) {
+        rateLimitCounters.set(key, { total_hits: 1, reset_time: resetTime });
+      } else {
+        existing.total_hits += 1;
+      }
+      return { rows: [rateLimitCounters.get(key)!] };
+    }
+
+    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, background_color, visibility, expires_at )")) {
       seq += 1;
       const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
       const now = new Date();
@@ -139,14 +152,11 @@ vi.mock("../src/config/database", () => ({
         expires_at: null,
         created_at: now,
         deleted_at: null,
-        music_track_id: params[3] ? String(params[3]) : null,
-        music_start_seconds: params[4] !== null && params[4] !== undefined ? Number(params[4]) : null,
-        music_end_seconds: params[5] !== null && params[5] !== undefined ? Number(params[5]) : null,
       });
       return { rows: [{ id }] };
     }
 
-    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, image_public_id, image_url, image_mime_type, image_byte_size, visibility, expires_at, music_track_id, music_start_seconds, music_end_seconds )")) {
+    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, image_public_id, image_url, image_mime_type, image_byte_size, visibility, expires_at )")) {
       seq += 1;
       const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
       const now = new Date();
@@ -165,9 +175,6 @@ vi.mock("../src/config/database", () => ({
         expires_at: null,
         created_at: now,
         deleted_at: null,
-        music_track_id: params[6] ? String(params[6]) : null,
-        music_start_seconds: params[7] !== null && params[7] !== undefined ? Number(params[7]) : null,
-        music_end_seconds: params[8] !== null && params[8] !== undefined ? Number(params[8]) : null,
       });
       return { rows: [{ id }] };
     }
@@ -299,7 +306,10 @@ vi.mock("../src/config/database", () => ({
       return { rows: [s] };
     }
 
-    if (normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, audio_public_id, deleted_at FROM user_statuses WHERE id = $1")) {
+    if (
+      normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, audio_public_id, deleted_at FROM user_statuses WHERE id = $1") ||
+      normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, video_preview_public_id, audio_public_id, deleted_at FROM user_statuses WHERE id = $1")
+    ) {
       const s = statuses.get(String(params[0]));
       return { rows: s ? [s] : [] };
     }
@@ -479,6 +489,7 @@ describe("Callink Status API (unit)", () => {
     users.clear();
     statuses.clear();
     statusReactions.clear();
+    rateLimitCounters.clear();
     allowedParticipantConvs.clear();
     seq = 0;
 
@@ -793,39 +804,20 @@ describe("Callink Status API (unit)", () => {
     expect(aliceMine.body.data[0].userId).toBe(ALICE_ID);
   });
 
-  it("attaches validated 15-30s music segments to statuses after /api/music removal", async () => {
+  it("returns 404 for removed /api/music endpoint and creates text statuses without music metadata", async () => {
     const musicRes = await request(app)
       .get("/api/music?language=Bangla&trending=true")
       .set("Authorization", `Bearer ${aliceToken}`);
     expect(musicRes.status).toBe(404);
 
-    // Reject segment shorter than 15s
-    const badSeg = await request(app)
-      .post("/api/statuses")
-      .set("Authorization", `Bearer ${aliceToken}`)
-      .send({
-        textContent: "Too short segment",
-        musicTrackId: MOCK_TRACK_ID,
-        musicStartSeconds: 10,
-        musicEndSeconds: 18,
-      });
-    expect(badSeg.status).toBe(400);
-
-    // Accept valid 20s segment
     const okRes = await request(app)
       .post("/api/statuses")
       .set("Authorization", `Bearer ${aliceToken}`)
       .send({
         textContent: "Evening vibes",
-        musicTrackId: MOCK_TRACK_ID,
-        musicStartSeconds: 15,
-        musicEndSeconds: 35,
       });
     expect(okRes.status).toBe(201);
-    expect(okRes.body.data.music.trackId).toBe(MOCK_TRACK_ID);
-    expect(okRes.body.data.music.startSeconds).toBe(15);
-    expect(okRes.body.data.music.endSeconds).toBe(35);
-    expect(okRes.body.data.music.track.artist).toBe("Hemanta Mukherjee");
+    expect(okRes.body.data.music).toBeUndefined();
   });
 
   it("authorizes direct video uploads, rejects >15MB or >60s videos, and enforces 3-post daily limit", async () => {
@@ -897,6 +889,7 @@ describe("Callink Status API (unit)", () => {
     expect(directTooBig.body.error.message).toContain("15 MB");
 
     // Daily limit of 3 posts - only 3 videos can be created (up to 60s)
+    rateLimitCounters.clear();
     for (let i = 1; i <= 3; i += 1) {
       const authRes = await request(app)
         .post("/api/statuses/video/authorize")

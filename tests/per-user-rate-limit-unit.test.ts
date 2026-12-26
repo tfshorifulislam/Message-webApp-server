@@ -76,7 +76,15 @@ vi.mock("../src/config/database", () => ({
 
 import app from "../src/app";
 import { cleanupExpiredRateLimitCountersOnce } from "../src/middleware/postgres-rate-limit.store";
-import { createUserRateLimiter } from "../src/middleware/rate-limit.middleware";
+import {
+  authRateLimiter,
+  createUserRateLimiter,
+  mediaUploadRateLimiter,
+  messageSendRateLimiter,
+  postCreateRateLimiter,
+  profileUpdateRateLimiter,
+  searchRateLimiter,
+} from "../src/middleware/rate-limit.middleware";
 import { signAuthToken } from "../src/utils/jwt";
 
 function buildTestApp(max = 2) {
@@ -258,5 +266,111 @@ describe("Per-User PostgreSQL Rate Limiter (unit)", () => {
 
     infoSpy.mockRestore();
     errorSpy.mockRestore();
+  });
+});
+
+describe("Endpoint rate-limit configuration (unit)", () => {
+  beforeEach(() => {
+    mockState.counters.clear();
+    mockState.recordedKeys.length = 0;
+    mockState.forceDbError = false;
+  });
+
+  function mountWithAuth(limiter: express.RequestHandler) {
+    const testApp = express();
+    testApp.use(
+      "/limited",
+      (req, _res, next) => {
+        const uid = req.header("x-test-user");
+        if (uid) {
+          req.user = {
+            id: uid,
+            email: `${uid}@example.com`,
+            name: "User",
+            username: uid,
+          };
+        }
+        next();
+      },
+      limiter,
+      (_req, res) => {
+        res.status(200).json({ success: true });
+      }
+    );
+    return testApp;
+  }
+
+  it("enforces authRateLimiter at 10 requests per 15 minutes by client IP", async () => {
+    const testApp = mountWithAuth(authRateLimiter);
+    for (let i = 0; i < 10; i += 1) {
+      const res = await request(testApp).post("/limited");
+      expect(res.status).toBe(200);
+    }
+    const blocked = await request(testApp).post("/limited");
+    expect(blocked.status).toBe(429);
+    expect(blocked.body).toMatchObject({
+      success: false,
+      error: { code: "AUTH_RATE_LIMIT_EXCEEDED" },
+    });
+  });
+
+  it("enforces profileUpdate, postCreate, and mediaUpload at 5 requests per 15 minutes per user", async () => {
+    for (const [limiter, code] of [
+      [profileUpdateRateLimiter, "PROFILE_UPDATE_RATE_LIMIT_EXCEEDED"],
+      [postCreateRateLimiter, "POST_CREATE_RATE_LIMIT_EXCEEDED"],
+      [mediaUploadRateLimiter, "MEDIA_UPLOAD_RATE_LIMIT_EXCEEDED"],
+    ] as const) {
+      const testApp = mountWithAuth(limiter);
+      for (let i = 0; i < 5; i += 1) {
+        const res = await request(testApp)
+          .post("/limited")
+          .set("x-test-user", ALICE_ID);
+        expect(res.status).toBe(200);
+      }
+      const blocked = await request(testApp)
+        .post("/limited")
+        .set("x-test-user", ALICE_ID);
+      expect(blocked.status).toBe(429);
+      expect(blocked.body).toMatchObject({
+        success: false,
+        error: { code },
+      });
+    }
+  });
+
+  it("enforces searchRateLimiter at 15 requests per minute per user", async () => {
+    const testApp = mountWithAuth(searchRateLimiter);
+    for (let i = 0; i < 15; i += 1) {
+      const res = await request(testApp)
+        .get("/limited")
+        .set("x-test-user", ALICE_ID);
+      expect(res.status).toBe(200);
+    }
+    const blocked = await request(testApp)
+      .get("/limited")
+      .set("x-test-user", ALICE_ID);
+    expect(blocked.status).toBe(429);
+    expect(blocked.body).toMatchObject({
+      success: false,
+      error: { code: "SEARCH_RATE_LIMIT_EXCEEDED" },
+    });
+  });
+
+  it("enforces messageSendRateLimiter at 30 requests per minute per user", async () => {
+    const testApp = mountWithAuth(messageSendRateLimiter);
+    for (let i = 0; i < 30; i += 1) {
+      const res = await request(testApp)
+        .post("/limited")
+        .set("x-test-user", ALICE_ID);
+      expect(res.status).toBe(200);
+    }
+    const blocked = await request(testApp)
+      .post("/limited")
+      .set("x-test-user", ALICE_ID);
+    expect(blocked.status).toBe(429);
+    expect(blocked.body).toMatchObject({
+      success: false,
+      error: { code: "MESSAGE_SEND_RATE_LIMIT_EXCEEDED" },
+    });
   });
 });

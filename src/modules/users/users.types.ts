@@ -36,6 +36,10 @@ export interface OwnUserProfile extends PublicUser {
   createdAt: string;
   settings?: UserPrivacySettings;
   postEditQuota?: PostEditQuota;
+  nameUpdatedAt?: string | null;
+  usernameUpdatedAt?: string | null;
+  nextNameUpdateAt?: string | null;
+  nextUsernameUpdateAt?: string | null;
 }
 
 export interface UpdateProfileInput {

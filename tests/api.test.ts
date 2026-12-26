@@ -39,6 +39,7 @@ describe("Callink Backend Integration Tests", () => {
   let messageId: string;
 
   beforeAll(async () => {
+    await pool.query("DELETE FROM rate_limit_counters WHERE key LIKE 'rl:auth:%'");
     httpServer = http.createServer(app);
     ioServer = initializeSocketServer(httpServer);
 
@@ -83,6 +84,7 @@ describe("Callink Backend Integration Tests", () => {
   });
 
   afterAll(async () => {
+    await pool.query("DELETE FROM rate_limit_counters WHERE key LIKE 'rl:auth:%'");
     await new Promise<void>((resolve) => ioServer.close(() => resolve()));
     await new Promise((resolve) => setTimeout(resolve, 150));
     if (createdUserIds.length > 0) {

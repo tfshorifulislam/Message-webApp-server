@@ -20,10 +20,11 @@ export const apiRateLimiter = rateLimit({
 // Auth endpoints use the shared PostgreSQL store so limits hold across restarts/instances.
 export const authRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 40,
+  max: 10,
   standardHeaders: true,
   legacyHeaders: false,
   store: new PostgresRateLimitStore("rl:auth:"),
+  keyGenerator: (req: Request): string => ipKeyGenerator(req.ip || "unknown"),
   message: {
     success: false,
     error: {
@@ -122,5 +123,45 @@ export const statusViewsBatchRateLimiter = createUserRateLimiter({
   windowMs: ONE_MINUTE_MS,
   max: 60,
   message: "Too many view tracking requests, please slow down",
+});
+
+export const profileUpdateRateLimiter = createUserRateLimiter({
+  keyPrefix: "rl:user:profile-update:",
+  windowMs: FIFTEEN_MINUTES_MS,
+  max: 5,
+  code: "PROFILE_UPDATE_RATE_LIMIT_EXCEEDED",
+  message: "Too many profile update requests, please try again later",
+});
+
+export const postCreateRateLimiter = createUserRateLimiter({
+  keyPrefix: "rl:user:post-create:",
+  windowMs: FIFTEEN_MINUTES_MS,
+  max: 5,
+  code: "POST_CREATE_RATE_LIMIT_EXCEEDED",
+  message: "Too many post creation requests, please try again later",
+});
+
+export const searchRateLimiter = createUserRateLimiter({
+  keyPrefix: "rl:user:search:",
+  windowMs: ONE_MINUTE_MS,
+  max: 15,
+  code: "SEARCH_RATE_LIMIT_EXCEEDED",
+  message: "Too many search requests, please slow down",
+});
+
+export const messageSendRateLimiter = createUserRateLimiter({
+  keyPrefix: "rl:user:message-send:",
+  windowMs: ONE_MINUTE_MS,
+  max: 30,
+  code: "MESSAGE_SEND_RATE_LIMIT_EXCEEDED",
+  message: "Too many message requests, please slow down",
+});
+
+export const mediaUploadRateLimiter = createUserRateLimiter({
+  keyPrefix: "rl:user:media-upload:",
+  windowMs: FIFTEEN_MINUTES_MS,
+  max: 5,
+  code: "MEDIA_UPLOAD_RATE_LIMIT_EXCEEDED",
+  message: "Too many media upload requests, please try again later",
 });
 

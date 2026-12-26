@@ -290,7 +290,7 @@ describe("Hardening: Migration Ordering & Read-Only Startup Schema Verification"
     );
     expect(ordered[0]).toBe("001_initial_schema.sql");
     expect(ordered[ordered.length - 1]).toBe(
-      "043_permanent_statuses.sql"
+      "047_profile_name_username_cooldowns.sql"
     );
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qmeet-mig-"));

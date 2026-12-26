@@ -1,6 +1,10 @@
 import express, { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
-import { statusViewsBatchRateLimiter } from "../../middleware/rate-limit.middleware";
+import {
+  mediaUploadRateLimiter,
+  postCreateRateLimiter,
+  statusViewsBatchRateLimiter,
+} from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   authorizeAudioStatusHandler,
@@ -59,36 +63,42 @@ router.post(
 
 router.post(
   "/video/authorize",
+  mediaUploadRateLimiter,
   validate({ body: authorizeVideoStatusSchema }),
   authorizeVideoStatusHandler
 );
 
 router.post(
   "/video",
+  postCreateRateLimiter,
   validate({ body: createVideoStatusSchema }),
   createVideoStatusHandler
 );
 
 router.post(
   "/audio/authorize",
+  mediaUploadRateLimiter,
   validate({ body: authorizeAudioStatusSchema }),
   authorizeAudioStatusHandler
 );
 
 router.post(
   "/audio",
+  postCreateRateLimiter,
   validate({ body: createAudioStatusSchema }),
   createAudioStatusHandler
 );
 
 router.post(
   "/",
+  postCreateRateLimiter,
   validate({ body: createTextStatusSchema }),
   createTextStatusHandler
 );
 
 router.post(
   "/image",
+  postCreateRateLimiter,
   express.raw({
     type: ["image/*"],
     limit: "4mb",

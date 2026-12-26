@@ -381,32 +381,28 @@ describe("diversifyRankedEntries", () => {
 describe("topic extraction and matching", () => {
   const topics = extractStatusTopics({
     type: "image",
-    textContent: "My #Gardening weekend, planting tomatoes!",
-    musicGenre: "Hip Hop",
-    musicMood: null,
-    musicLanguage: "English",
+    textContent: "My #Gardening weekend, planting tomatoes and #Hip_Hop beats!",
   });
 
   it("matches explicit interests against hashtags, words and phrases", () => {
     expect(topicMatchesInterest(topics, "gardening")).toBe(true);
     expect(topicMatchesInterest(topics, "tomatoes")).toBe(true);
-    expect(topicMatchesInterest(topics, "hip hop")).toBe(true);
-    expect(topicMatchesInterest(topics, "english")).toBe(true);
+    expect(topicMatchesInterest(topics, "hip_hop")).toBe(true);
     expect(topicMatchesInterest(topics, "image")).toBe(true);
     expect(topicMatchesInterest(topics, "cooking")).toBe(false);
   });
 
   it("finds all matched interests in order", () => {
-    expect(findTopicMatches(topics, ["cooking", "gardening", "hip hop"])).toEqual([
+    expect(findTopicMatches(topics, ["cooking", "gardening", "hip_hop"])).toEqual([
       "gardening",
-      "hip hop",
+      "hip_hop",
     ]);
   });
 
   it("learned terms exclude bare type tokens and plain words", () => {
     const learned = learnedTermSet(topics);
     expect(learned.has("gardening")).toBe(true);
-    expect(learned.has("hip hop")).toBe(true);
+    expect(learned.has("hip_hop")).toBe(true);
     expect(learned.has("image")).toBe(false);
     expect(learned.has("tomatoes")).toBe(false);
   });

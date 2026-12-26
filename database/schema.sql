@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS users (
   bio VARCHAR(300) NOT NULL DEFAULT '',
   post_edit_date DATE,
   post_edit_count INTEGER NOT NULL DEFAULT 0 CHECK (post_edit_count >= 0),
+  name_updated_at TIMESTAMPTZ,
+  username_updated_at TIMESTAMPTZ,
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -195,6 +197,10 @@ CREATE INDEX IF NOT EXISTS idx_friendship_requests_recipient_status
 
 CREATE INDEX IF NOT EXISTS idx_friendship_requests_sender_status
   ON friendship_requests (sender_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_friendship_requests_sender_cancelled_responded
+  ON friendship_requests (sender_id, responded_at DESC)
+  WHERE status = 'cancelled';
 
 -- Mutual friendships (canonical unordered pair; see migration 018)
 CREATE TABLE IF NOT EXISTS mutual_friendships (

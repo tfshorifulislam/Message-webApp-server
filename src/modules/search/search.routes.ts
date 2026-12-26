@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
+import { searchRateLimiter } from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   getHashtagPostsHandler,
@@ -16,6 +17,7 @@ router.use(authenticate);
 
 router.get(
   "/",
+  searchRateLimiter,
   validate({ query: unifiedSearchQuerySchema }),
   unifiedSearchHandler
 );

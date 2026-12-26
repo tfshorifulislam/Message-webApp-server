@@ -114,7 +114,8 @@ async function executeSql(sql: string, params: unknown[] = []) {
 
   if (
     normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, deleted_at FROM user_statuses") ||
-    normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, audio_public_id, deleted_at FROM user_statuses")
+    normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, audio_public_id, deleted_at FROM user_statuses") ||
+    normalized.startsWith("SELECT id, user_id, image_public_id, video_public_id, video_preview_public_id, audio_public_id, deleted_at FROM user_statuses")
   ) {
     const statusId = params[0] as string;
     const post = state.posts.find((p) => p.id === statusId);
@@ -271,6 +272,49 @@ async function executeSql(sql: string, params: unknown[] = []) {
     };
     state.requests.push(row);
     return { rows: [row], rowCount: 1 };
+  }
+
+  if (normalized.includes("FROM friendship_requests WHERE id = $1 FOR UPDATE")) {
+    const requestId = params[0] as string;
+    const req = state.requests.find((r) => r.id === requestId);
+    return { rows: req ? [req] : [], rowCount: req ? 1 : 0 };
+  }
+
+  if (
+    normalized.includes("FROM friendship_requests") &&
+    normalized.includes("status = 'cancelled'")
+  ) {
+    const senderId = params[0] as string;
+    const sevenDaysAgo = state.now.getTime() - 7 * 24 * 60 * 60 * 1000;
+    const recent = state.requests
+      .filter(
+        (r) =>
+          r.sender_id === senderId &&
+          r.status === "cancelled" &&
+          r.responded_at !== null &&
+          r.responded_at.getTime() > sevenDaysAgo
+      )
+      .sort((a, b) => b.responded_at!.getTime() - a.responded_at!.getTime())[0];
+    if (!recent || !recent.responded_at) {
+      return { rows: [], rowCount: 0 };
+    }
+    const nextAvailableAt = new Date(
+      recent.responded_at.getTime() + 7 * 24 * 60 * 60 * 1000
+    );
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((nextAvailableAt.getTime() - state.now.getTime()) / 1000)
+    );
+    return {
+      rows: [
+        {
+          responded_at: recent.responded_at,
+          next_available_at: nextAvailableAt,
+          retry_after_seconds: retryAfterSeconds,
+        },
+      ],
+      rowCount: 1,
+    };
   }
 
   if (normalized.startsWith("UPDATE friendship_requests SET status = 'cancelled'")) {

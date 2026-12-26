@@ -1,5 +1,9 @@
 import express, { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
+import {
+  mediaUploadRateLimiter,
+  messageSendRateLimiter,
+} from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   authorizeDirectAttachmentHandler,
@@ -50,12 +54,14 @@ conversationMessagesRouter.get(
 
 conversationMessagesRouter.post(
   "/:conversationId/messages",
+  messageSendRateLimiter,
   validate({ params: conversationMessagesParamSchema, body: sendMessageSchema }),
   sendMessageHandler
 );
 
 conversationMessagesRouter.post(
   "/:conversationId/voice",
+  messageSendRateLimiter,
   express.raw({
     type: ["audio/*", "video/webm", "application/octet-stream"],
     limit: "11mb",
@@ -66,6 +72,7 @@ conversationMessagesRouter.post(
 
 conversationMessagesRouter.post(
   "/:conversationId/attachments/authorize",
+  mediaUploadRateLimiter,
   validate({
     params: conversationMessagesParamSchema,
     body: authorizeDirectAttachmentSchema,
@@ -84,6 +91,7 @@ conversationMessagesRouter.post(
 
 conversationMessagesRouter.post(
   "/:conversationId/attachments/upload",
+  mediaUploadRateLimiter,
   express.raw({
     type: ["image/*", "application/*", "text/*", "video/*", "audio/*"],
     limit: "26mb",
@@ -150,6 +158,7 @@ messagesRouter.delete(
 
 messagesRouter.post(
   "/:messageId/forward",
+  messageSendRateLimiter,
   validate({ params: messageIdParamSchema, body: forwardMessageBodySchema }),
   forwardMessageHandler
 );

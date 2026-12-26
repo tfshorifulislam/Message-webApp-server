@@ -184,3 +184,114 @@ describe("Mutual request rolling 7-day limit (production route)", () => {
     expect(res.status).toBe(401);
   });
 });
+
+describe("Mutual request global rolling 7-day withdrawal limit", () => {
+  it("does not count failed withdrawals and allows the first valid withdrawal", async () => {
+    const sender = await createUser("w1");
+    const recipient1 = await createUser("w1r1");
+    const recipient2 = await createUser("w1r2");
+
+    // Failed withdrawal: non-existent request
+    const notFound = await request(app)
+      .post(
+        "/api/friendships/requests/99999999-9999-4999-8999-999999999999/cancel"
+      )
+      .set(auth(sender));
+    expect(notFound.status).toBe(404);
+
+    // Send a request to recipient1
+    const send1 = await send(sender, recipient1.id);
+    expect(send1.status).toBe(201);
+    const req1Id = send1.body.data.id;
+
+    // Failed withdrawal: unauthorized user (recipient1 tries to cancel)
+    const forbidden = await request(app)
+      .post(`/api/friendships/requests/${req1Id}/cancel`)
+      .set(auth(recipient1));
+    expect(forbidden.status).toBe(403);
+
+    // First valid withdrawal by sender succeeds
+    const firstCancel = await request(app)
+      .post(`/api/friendships/requests/${req1Id}/cancel`)
+      .set(auth(sender));
+    expect(firstCancel.status).toBe(200);
+    expect(firstCancel.body.data.status).toBe("cancelled");
+    expect(firstCancel.body.data.respondedAt).toBeTruthy();
+
+    // Failed withdrawal: cancelling an already-cancelled request returns 409
+    const alreadyCancelled = await request(app)
+      .post(`/api/friendships/requests/${req1Id}/cancel`)
+      .set(auth(sender));
+    expect(alreadyCancelled.status).toBe(409);
+
+    // Re-send to the same recipient1 -> second withdrawal is blocked with 429
+    const sendAgainSame = await send(sender, recipient1.id);
+    expect(sendAgainSame.status).toBe(201);
+    const secondCancelSame = await request(app)
+      .post(`/api/friendships/requests/${sendAgainSame.body.data.id}/cancel`)
+      .set(auth(sender));
+    expect(secondCancelSame.status).toBe(429);
+    expect(secondCancelSame.body.error.code).toBe(
+      "WEEKLY_MUTUAL_WITHDRAWAL_LIMIT_REACHED"
+    );
+    expect(secondCancelSame.body.error.message).toMatch(/Try again in/i);
+    expect(secondCancelSame.body.error.details).toMatchObject({
+      limit: 1,
+      windowDays: 7,
+    });
+    expect(
+      secondCancelSame.body.error.details.retryAfterSeconds
+    ).toBeGreaterThan(6 * 24 * 60 * 60);
+    expect(
+      Number(secondCancelSame.headers["retry-after"])
+    ).toBeGreaterThan(6 * 24 * 60 * 60);
+
+    // Send to a DIFFERENT recipient2 -> withdrawal is STILL blocked (per-user, not per-recipient)
+    const sendOther = await send(sender, recipient2.id);
+    expect(sendOther.status).toBe(201);
+    const blockedDifferentRecipient = await request(app)
+      .post(`/api/friendships/requests/${sendOther.body.data.id}/cancel`)
+      .set(auth(sender));
+    expect(blockedDifferentRecipient.status).toBe(429);
+    expect(blockedDifferentRecipient.body.error.code).toBe(
+      "WEEKLY_MUTUAL_WITHDRAWAL_LIMIT_REACHED"
+    );
+
+    // Age the previous withdrawal outside the 7-day rolling window
+    await pool.query(
+      `UPDATE friendship_requests
+       SET responded_at = NOW() - INTERVAL '7 days 1 minute'
+       WHERE id = $1`,
+      [req1Id]
+    );
+
+    // Withdrawal is now allowed again
+    const allowedAfter7Days = await request(app)
+      .post(`/api/friendships/requests/${sendOther.body.data.id}/cancel`)
+      .set(auth(sender));
+    expect(allowedAfter7Days.status).toBe(200);
+    expect(allowedAfter7Days.body.data.status).toBe("cancelled");
+  });
+
+  it("prevents concurrent withdrawals by the same user from bypassing the 7-day limit", async () => {
+    const sender = await createUser("wc");
+    const r1 = await createUser("wcr1");
+    const r2 = await createUser("wcr2");
+
+    const [s1, s2] = await Promise.all([send(sender, r1.id), send(sender, r2.id)]);
+    expect(s1.status).toBe(201);
+    expect(s2.status).toBe(201);
+
+    const [c1, c2] = await Promise.all([
+      request(app)
+        .post(`/api/friendships/requests/${s1.body.data.id}/cancel`)
+        .set(auth(sender)),
+      request(app)
+        .post(`/api/friendships/requests/${s2.body.data.id}/cancel`)
+        .set(auth(sender)),
+    ]);
+
+    const statuses = [c1.status, c2.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 429]);
+  });
+});

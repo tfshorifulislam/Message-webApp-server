@@ -367,51 +367,119 @@ export async function rejectFriendshipRequest(requestId: string, actorId: string
   return { ...request, mutual: false };
 }
 
+function formatRemainingCooldown(totalSeconds: number): string {
+  const days = Math.floor(totalSeconds / 86400);
+  const hours = Math.floor((totalSeconds % 86400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+
+  if (days > 0) {
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  }
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  if (minutes > 0) {
+    return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  }
+  return `${seconds}s`;
+}
+
 export async function cancelFriendshipRequest(
   requestId: string,
   actorId: string
 ): Promise<FriendshipRequestRecord> {
-  // Single atomic UPDATE: the row lock taken by UPDATE serializes
-  // concurrent cancels, and the sender/status predicates make the
-  // operation race-safe without an explicit transaction. On no row
-  // updated, one follow-up SELECT classifies the error (404/403/409)
-  // with the same precedence as before.
-  const updateRes = await query<FriendshipRequestRow>(
-    `UPDATE friendship_requests
-     SET status = 'cancelled', responded_at = NOW(), updated_at = NOW()
-     WHERE id = $1 AND sender_id = $2 AND status = 'pending'
-     RETURNING id, sender_id, recipient_id, status, created_at, updated_at, responded_at, recipient_read_at`,
-    [requestId, actorId]
-  );
-  const updated = updateRes.rows[0];
-  if (updated) {
-    return mapRequestRow(updated);
-  }
+  return withTransaction(async (client) => {
+    // Lock the request row first (matching respondToFriendshipRequest's
+    // friendship_requests -> users lock order to prevent deadlocks), then
+    // lock the sender's user row so concurrent withdrawals by the same user
+    // serialize and cannot bypass the 1-per-7-days limit.
+    const requestRes = await client.query<FriendshipRequestRow>(
+      `SELECT id, sender_id, recipient_id, status, created_at, updated_at, responded_at, recipient_read_at
+       FROM friendship_requests
+       WHERE id = $1
+       FOR UPDATE`,
+      [requestId]
+    );
+    const existing = requestRes.rows[0];
+    if (!existing) {
+      throw new AppError(
+        "Friendship request not found",
+        404,
+        "FRIENDSHIP_REQUEST_NOT_FOUND"
+      );
+    }
+    if (existing.sender_id !== actorId) {
+      throw new AppError(
+        "Only the sender can cancel this mutual request",
+        403,
+        "FORBIDDEN_FRIENDSHIP_CANCEL"
+      );
+    }
+    if (existing.status !== "pending") {
+      throw new AppError(
+        "This mutual request is no longer pending",
+        409,
+        "FRIENDSHIP_REQUEST_NOT_PENDING"
+      );
+    }
 
-  const existingRes = await query<{ sender_id: string; status: string }>(
-    `SELECT sender_id, status FROM friendship_requests WHERE id = $1`,
-    [requestId]
-  );
-  const existing = existingRes.rows[0];
-  if (!existing) {
-    throw new AppError(
-      "Friendship request not found",
-      404,
-      "FRIENDSHIP_REQUEST_NOT_FOUND"
+    await lockUsers(client, [actorId]);
+
+    const recentWithdrawalRes = await client.query<{
+      responded_at: Date;
+      next_available_at: Date;
+      retry_after_seconds: number;
+    }>(
+      `SELECT
+         responded_at,
+         responded_at + INTERVAL '7 days' AS next_available_at,
+         GREATEST(
+           1,
+           CEIL(EXTRACT(EPOCH FROM ((responded_at + INTERVAL '7 days') - NOW())))
+         )::int AS retry_after_seconds
+       FROM friendship_requests
+       WHERE sender_id = $1
+         AND status = 'cancelled'
+         AND responded_at > NOW() - INTERVAL '7 days'
+       ORDER BY responded_at DESC
+       LIMIT 1`,
+      [actorId]
     );
-  }
-  if (existing.sender_id !== actorId) {
-    throw new AppError(
-      "Only the sender can cancel this mutual request",
-      403,
-      "FORBIDDEN_FRIENDSHIP_CANCEL"
+    const recentWithdrawal = recentWithdrawalRes.rows[0];
+    if (recentWithdrawal) {
+      const retryAfterSeconds = recentWithdrawal.retry_after_seconds;
+      const nextAvailableAt = new Date(
+        recentWithdrawal.next_available_at
+      ).toISOString();
+      throw new AppError(
+        `Weekly mutual request withdrawal limit reached. Try again in ${formatRemainingCooldown(retryAfterSeconds)}.`,
+        429,
+        "WEEKLY_MUTUAL_WITHDRAWAL_LIMIT_REACHED",
+        {
+          limit: 1,
+          windowDays: 7,
+          retryAfterSeconds,
+          nextAvailableAt,
+        },
+        {
+          "Retry-After": String(retryAfterSeconds),
+          "X-Mutual-Withdrawal-Limit": "1",
+          "X-Mutual-Withdrawal-Remaining": "0",
+          "X-Mutual-Withdrawal-Reset": String(retryAfterSeconds),
+        }
+      );
+    }
+
+    const updateRes = await client.query<FriendshipRequestRow>(
+      `UPDATE friendship_requests
+       SET status = 'cancelled', responded_at = NOW(), updated_at = NOW()
+       WHERE id = $1 AND sender_id = $2 AND status = 'pending'
+       RETURNING id, sender_id, recipient_id, status, created_at, updated_at, responded_at, recipient_read_at`,
+      [requestId, actorId]
     );
-  }
-  throw new AppError(
-    "This mutual request is no longer pending",
-    409,
-    "FRIENDSHIP_REQUEST_NOT_PENDING"
-  );
+    return mapRequestRow(updateRes.rows[0]);
+  });
 }
 
 export async function unmutualFriendship(
