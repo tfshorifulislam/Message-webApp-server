@@ -1,24 +1,10 @@
 import { Router } from "express";
 import { requireAdmin } from "../../middleware/admin.middleware";
 import { authenticate } from "../../middleware/auth.middleware";
-import {
-  walletDepositRateLimiter,
-  walletWithdrawalRateLimiter,
-} from "../../middleware/rate-limit.middleware";
+import { walletDepositRateLimiter, walletWithdrawalRateLimiter,} from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
-import {
-  creditWalletHandler,
-  getWalletHandler,
-  listWalletTransactionsHandler,
-  reviewWithdrawalHandler,
-  submitWithdrawalHandler,
-} from "./wallet.controller";
-import {
-  createDepositRequestHandler,
-  getDepositRequestByIdHandler,
-  listDepositPaymentMethodsHandler,
-  listDepositRequestsHandler,
-} from "./wallet.deposit.controller";
+import { creditWalletHandler, getWalletHandler, listWalletTransactionsHandler, reviewWithdrawalHandler, submitWithdrawalHandler,} from "./wallet.controller";
+import { createDepositRequestHandler, getDepositRequestByIdHandler, listDepositPaymentMethodsHandler, listDepositRequestsHandler,} from "./wallet.deposit.controller";
 import {
   createDepositRequestSchema,
   depositPaymentMethodsQuerySchema,
