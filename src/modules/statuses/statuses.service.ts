@@ -25,6 +25,7 @@ import {
     verifySignedVideoStatusToken,
 } from "../messages/cloudinary.service";
 import { createStatusLikeNotification } from "../notifications/notifications.service";
+import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
 import {
     isVerifiedUntilActive,
     verifiedUntilToIso,
@@ -586,6 +587,16 @@ export async function listPublicStatuses(options: {
   const { page, limit, userId, type, excludeUserId, viewerUserId } = options;
   const offset = (page - 1) * limit;
 
+  if (userId && viewerUserId) {
+    const blockMap = await getBlockedStatusMapForUser(viewerUserId);
+    if (blockMap.get(userId)) {
+      return {
+        items: [],
+        pagination: { page, limit, total: 0, totalPages: 0 },
+      };
+    }
+  }
+
   const conditions = [
     "s.deleted_at IS NULL",
     "s.visibility = 'public'",
@@ -803,6 +814,14 @@ export async function getStatusById(
 
   if (!res.rows[0]) {
     throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
+  }
+
+  if (viewerUserId) {
+    const blockMap = await getBlockedStatusMapForUser(viewerUserId);
+    const authorId = res.rows[0].user_id;
+    if (blockMap.get(authorId)) {
+      throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
+    }
   }
 
   return mapAndSignStatusRow(res.rows[0]);

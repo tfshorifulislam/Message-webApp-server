@@ -441,6 +441,10 @@ export async function getUserByUsername(
       ? await getBlockedStatusMapForUser(currentUserId)
       : undefined;
 
+  if (blockMap?.get(user.id)) {
+    throw new AppError("User not found", 404, "USER_NOT_FOUND");
+  }
+
   return {
     ...mapPublicUser(user, blockMap?.get(user.id), currentUserId),
     mutualCount: await getMutualCountForUser(user.id),

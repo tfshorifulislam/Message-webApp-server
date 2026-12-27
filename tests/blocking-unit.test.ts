@@ -523,12 +523,19 @@ describe("Bidirectional User Blocking System (unit)", () => {
     expect(await isPrivateConversationBlocked("conv-ab")).toBe(true);
     expect(await isPrivateConversationBlocked("group-abc")).toBe(false);
 
-    // Online status & lastSeen hidden on user lookups
-    const bViewOfA = await getUserByUsername("alice", USER_B);
-    expect(bViewOfA.online).toBe(false);
-    expect(bViewOfA.lastSeen).toBeNull();
-    expect(bViewOfA.isBlocked).toBe(true);
-    expect(bViewOfA.blockedByMe).toBe(false);
+    // Blocked user profiles are not returned in either direction
+    await expect(
+      getUserByUsername("alice", USER_B)
+    ).rejects.toMatchObject({
+      statusCode: 404,
+      code: "USER_NOT_FOUND",
+    });
+    await expect(
+      getUserByUsername("bob", USER_A)
+    ).rejects.toMatchObject({
+      statusCode: 404,
+      code: "USER_NOT_FOUND",
+    });
 
     const aSearch = await searchUsers(USER_A, "", 20);
     const bobFromA = aSearch.find((u) => u.id === USER_B)!;
