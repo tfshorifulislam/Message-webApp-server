@@ -16,8 +16,8 @@ export interface UrlConfig {
   workerMediaUrl: string;
 }
 
-const DEFAULT_BACKEND_URL = process.env.BACKEND_URL;
-const DEFAULT_FRONTEND_URL = process.env.FRONTEND_URL;
+const DEFAULT_BACKEND_URL = "http://localhost:8000";
+const DEFAULT_FRONTEND_URL = "http://localhost:3000";
 const DEFAULT_WORKER_MEDIA_URL = "https://qmeet-media.tfshorifulislam.workers.dev";
 const GOOGLE_CALLBACK_PATH = "/api/auth/google/callback";
 
