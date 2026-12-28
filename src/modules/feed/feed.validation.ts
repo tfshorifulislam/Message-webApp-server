@@ -20,6 +20,8 @@ export const reelsQuerySchema = z.object({
   seed: z.string().trim().min(1).max(64).optional(),
 });
 
+export type ReelsQuery = z.infer<typeof reelsQuerySchema>;
+
 const topicListSchema = (maxItems: number, label: string) =>
   z
     .array(z.string().trim().min(1).max(50))
