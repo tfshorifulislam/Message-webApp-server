@@ -24,14 +24,14 @@ describe("Unique Post Views (unit)", () => {
     vi.clearAllMocks();
   });
 
-  it("validates batch postIds payload and enforces max 80 items", () => {
+  it("validates batch postIds payload and enforces max 100 items", () => {
     const validId = "11111111-1111-4111-8111-111111111111";
     expect(
       batchRecordStatusViewsSchema.safeParse({ postIds: [validId] }).success
     ).toBe(true);
     expect(
       batchRecordStatusViewsSchema.safeParse({
-        postIds: Array.from({ length: 80 }, () => validId),
+        postIds: Array.from({ length: 100 }, () => validId),
       }).success
     ).toBe(true);
     expect(
@@ -42,7 +42,7 @@ describe("Unique Post Views (unit)", () => {
     ).toBe(false);
     expect(
       batchRecordStatusViewsSchema.safeParse({
-        postIds: Array.from({ length: 81 }, () => validId),
+        postIds: Array.from({ length: 101 }, () => validId),
       }).success
     ).toBe(false);
   });

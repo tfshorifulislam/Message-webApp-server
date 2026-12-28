@@ -242,5 +242,5 @@ export const batchRecordStatusViewsSchema = z.object({
   postIds: z
     .array(z.string().uuid("Invalid status ID"))
     .min(1, "At least one postId is required")
-    .max(80, "Cannot record more than 80 post views at once"),
+    .max(100, "Cannot record more than 100 post views at once"),
 });
