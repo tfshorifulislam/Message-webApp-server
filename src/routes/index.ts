@@ -10,7 +10,7 @@ import walletRoutes from "../modules/wallet/wallet.routes";
 import conversationsRoutes from "../modules/conversations/conversations.routes";
 import e2eeRoutes from "../modules/e2ee/e2ee.routes";
 import friendshipsRoutes from "../modules/friendships/friendships.routes";
-import feedRoutes from "../modules/feed/feed.routes";
+import reelsRoutes from "../modules/reels/reels.routes";
 import notificationsRoutes from "../modules/notifications/notifications.routes";
 import {
   conversationMessagesRouter,
@@ -31,7 +31,7 @@ router.use("/messages", messagesRouter);
 router.use("/calls", callsRouter);
 router.use("/e2ee", e2eeRoutes);
 router.use("/friendships", friendshipsRoutes);
-router.use("/feed", feedRoutes);
+router.use("/reels", reelsRoutes);
 router.use("/dashboard", dashboardRoutes);
 router.use("/ads", adsRoutes);
 router.use("/monetization", monetizationRoutes);

@@ -14,6 +14,12 @@ export const feedPostIdParamSchema = z.object({
   postId: z.string().uuid("Invalid post ID"),
 });
 
+export const reelsQuerySchema = z.object({
+  cursor: z.string().trim().min(1).max(1024).optional(),
+  limit: z.coerce.number().int().min(1).max(10).optional().default(10),
+  seed: z.string().trim().min(1).max(64).optional(),
+});
+
 const topicListSchema = (maxItems: number, label: string) =>
   z
     .array(z.string().trim().min(1).max(50))
