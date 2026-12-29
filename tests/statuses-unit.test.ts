@@ -351,6 +351,22 @@ vi.mock("../src/config/database", () => ({
       return { rows: [getReactionMeta(statusId, userId)] };
     }
 
+    if (normalized.startsWith("SELECT status_id, user_id FROM status_reactions WHERE status_id = ANY")) {
+      const statusIds = (params[0] as string[]) ?? [];
+      const userIds = new Set((params[1] as string[]) ?? []);
+      const rows: Array<{ status_id: string; user_id: string }> = [];
+      for (const sid of statusIds) {
+        const set = statusReactions.get(sid);
+        if (!set) continue;
+        for (const uid of set) {
+          if (userIds.has(uid)) {
+            rows.push({ status_id: sid, user_id: uid });
+          }
+        }
+      }
+      return { rows };
+    }
+
     if (normalized.startsWith("SELECT COUNT(*)::int AS used FROM user_statuses WHERE user_id = $1 AND type = 'video'")) {
       const uid = String(params[0]);
       const cutoff = Date.now() - 24 * 60 * 60 * 1000;
@@ -476,6 +492,7 @@ vi.mock("../src/modules/messages/cloudinary.service", async (importOriginal) => 
 });
 
 import { createApp } from "../src/app";
+import { messageBatcher } from "../src/modules/messages/message-batcher";
 
 const ALICE_ID = "11111111-1111-4111-8111-111111111111";
 const BOB_ID = "22222222-2222-4222-8222-222222222222";
@@ -486,6 +503,7 @@ describe("Callink Status API (unit)", () => {
   let bobToken = "";
 
   beforeEach(() => {
+    messageBatcher.resetForTests();
     users.clear();
     statuses.clear();
     statusReactions.clear();

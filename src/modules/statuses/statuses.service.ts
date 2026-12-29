@@ -24,6 +24,11 @@ import {
     verifySignedVideoPreviewToken,
     verifySignedVideoStatusToken,
 } from "../messages/cloudinary.service";
+import {
+    messageBatcher,
+    QueueCapacityReservation,
+    QueuedLoveRecord,
+} from "../messages/message-batcher";
 import { createStatusLikeNotification } from "../notifications/notifications.service";
 import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
 import {
@@ -384,6 +389,92 @@ export function mapStatusRow(row: StatusRow): StatusItem {
 }
 
 /**
+ * Runs a status/feed read with flush-epoch consistency whenever pending Love
+ * operations exist in RAM, avoiding double-counting or stale states mid-flush.
+ */
+export async function runWithLoveReadConsistency<T>(
+  reader: () => Promise<T>
+): Promise<T> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      await messageBatcher.waitForActiveFlush();
+    }
+    const epochBefore = messageBatcher.getFlushEpoch();
+    const res = await reader();
+    if (attempt === 0 && messageBatcher.getFlushEpoch() !== epochBefore) {
+      continue;
+    }
+    return res;
+  }
+  return reader();
+}
+
+/**
+ * Overlays unpersisted RAM Love (Like/Unlike) states onto status items read
+ * from PostgreSQL so reactionCount and reactedByMe remain immediately exact.
+ */
+export async function applyPendingLoveOverlay<
+  T extends { id: string; reactionCount: number; reactedByMe: boolean }
+>(items: T[], viewerUserId?: string): Promise<T[]> {
+  if (items.length === 0 || messageBatcher.getLoveQueueLength() === 0) {
+    return items;
+  }
+
+  const statusIds = Array.from(new Set(items.map((item) => item.id)));
+  const pending = messageBatcher.getPendingLoveForStatusIds(statusIds);
+  if (pending.length === 0) {
+    return items;
+  }
+
+  const pendingUserIds = Array.from(new Set(pending.map((p) => p.userId)));
+  const dbRes = await query<{ status_id: string; user_id: string }>(
+    `SELECT status_id, user_id
+     FROM status_reactions
+     WHERE status_id = ANY($1::uuid[])
+       AND user_id = ANY($2::uuid[])`,
+    [statusIds, pendingUserIds]
+  );
+
+  const dbPairSet = new Set(
+    dbRes.rows.map((r) => `${r.status_id}:${r.user_id}`)
+  );
+
+  const byStatus = new Map<string, QueuedLoveRecord[]>();
+  for (const p of pending) {
+    const list = byStatus.get(p.statusId) ?? [];
+    list.push(p);
+    byStatus.set(p.statusId, list);
+  }
+
+  return items.map((item) => {
+    const list = byStatus.get(item.id);
+    if (!list || list.length === 0) {
+      return item;
+    }
+
+    let delta = 0;
+    let reactedByMe = item.reactedByMe;
+    for (const p of list) {
+      const inDb = dbPairSet.has(`${p.statusId}:${p.userId}`);
+      if (p.reacted && !inDb) {
+        delta += 1;
+      } else if (!p.reacted && inDb) {
+        delta -= 1;
+      }
+      if (viewerUserId && p.userId === viewerUserId) {
+        reactedByMe = p.reacted;
+      }
+    }
+
+    return {
+      ...item,
+      reactionCount: Math.max(0, item.reactionCount + delta),
+      reactedByMe,
+    };
+  });
+}
+
+/**
  * Statuses are permanent (`expires_at = NULL`) and remain available until
  * deleted by their owner. No automatic 24-hour expiry or expiry filtering
  * is applied.
@@ -636,58 +727,63 @@ export async function listPublicStatuses(options: {
     ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $${listParams.push(viewerUserId)})`
     : "FALSE";
 
-  const rowsRes = await query<StatusRow>(
-    `SELECT
-       s.id,
-       s.user_id,
-       s.type,
-       s.text_content,
-       s.background_color,
-       s.image_public_id,
-       s.image_url,
-       s.image_mime_type,
-       s.image_byte_size,
-       s.video_public_id,
-       s.video_preview_public_id,
-       s.video_url,
-       s.video_mime_type,
-       s.video_byte_size,
-       s.video_duration_seconds,
-       s.video_width,
-       s.video_height,
-       s.audio_public_id,
-       s.audio_url,
-       s.audio_mime_type,
-       s.audio_byte_size,
-       s.audio_duration_seconds,
-       s.audio_waveform,
-       s.visibility,
-       s.expires_at,
-       s.created_at,
-       u.name AS author_name,
-       u.username AS author_username,
-       u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
-       (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
-       s.comment_count,
-       s.view_count,
-       ${reactedExpr} AS reacted_by_me
-     FROM user_statuses s
-     JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
-     WHERE ${whereClause}
-     ORDER BY s.created_at DESC
-     LIMIT ${limitParam} OFFSET ${offsetParam}`,
-    listParams
-  );
+  return runWithLoveReadConsistency(async () => {
+    const rowsRes = await query<StatusRow>(
+      `SELECT
+         s.id,
+         s.user_id,
+         s.type,
+         s.text_content,
+         s.background_color,
+         s.image_public_id,
+         s.image_url,
+         s.image_mime_type,
+         s.image_byte_size,
+         s.video_public_id,
+         s.video_preview_public_id,
+         s.video_url,
+         s.video_mime_type,
+         s.video_byte_size,
+         s.video_duration_seconds,
+         s.video_width,
+         s.video_height,
+         s.audio_public_id,
+         s.audio_url,
+         s.audio_mime_type,
+         s.audio_byte_size,
+         s.audio_duration_seconds,
+         s.audio_waveform,
+         s.visibility,
+         s.expires_at,
+         s.created_at,
+         u.name AS author_name,
+         u.username AS author_username,
+         u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
+         (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+         s.comment_count,
+         s.view_count,
+         ${reactedExpr} AS reacted_by_me
+       FROM user_statuses s
+       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+       WHERE ${whereClause}
+       ORDER BY s.created_at DESC
+       LIMIT ${limitParam} OFFSET ${offsetParam}`,
+      listParams
+    );
 
-  return {
-    items: await Promise.all(rowsRes.rows.map(mapAndSignStatusRow)),
-    pagination: {
-      page,
-      limit,
-      total,
-      totalPages,
-    },
-  };
+    const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
+    const items = await applyPendingLoveOverlay(mapped, viewerUserId);
+
+    return {
+      items,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+      },
+    };
+  });
 }
 
 export const DEFAULT_MY_STATUSES_LIMIT = 20;
@@ -704,131 +800,138 @@ export async function listMyStatuses(
   );
   const offset = (page - 1) * limit;
 
-  const rowsRes = await query<StatusRow & { total_count?: number }>(
-    `SELECT
-       s.id,
-       s.user_id,
-       s.type,
-       s.text_content,
-       s.background_color,
-       s.image_public_id,
-       s.image_url,
-       s.image_mime_type,
-       s.image_byte_size,
-       s.video_public_id,
-       s.video_preview_public_id,
-       s.video_url,
-       s.video_mime_type,
-       s.video_byte_size,
-       s.video_duration_seconds,
-       s.video_width,
-       s.video_height,
-       s.audio_public_id,
-       s.audio_url,
-       s.audio_mime_type,
-       s.audio_byte_size,
-       s.audio_duration_seconds,
-       s.audio_waveform,
-       s.visibility,
-       s.expires_at,
-       s.created_at,
-       u.name AS author_name,
-       u.username AS author_username,
-       u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
-       (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
-       s.comment_count,
-       s.view_count,
-       EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me,
-       COUNT(*) OVER()::int AS total_count
-     FROM user_statuses s
-     JOIN users u ON u.id = s.user_id
-       WHERE s.user_id = $1
-         AND s.deleted_at IS NULL
-       ORDER BY s.created_at DESC
-       LIMIT $2 OFFSET $3`,
-    [userId, limit, offset]
-  );
+  return runWithLoveReadConsistency(async () => {
+    const rowsRes = await query<StatusRow & { total_count?: number }>(
+      `SELECT
+         s.id,
+         s.user_id,
+         s.type,
+         s.text_content,
+         s.background_color,
+         s.image_public_id,
+         s.image_url,
+         s.image_mime_type,
+         s.image_byte_size,
+         s.video_public_id,
+         s.video_preview_public_id,
+         s.video_url,
+         s.video_mime_type,
+         s.video_byte_size,
+         s.video_duration_seconds,
+         s.video_width,
+         s.video_height,
+         s.audio_public_id,
+         s.audio_url,
+         s.audio_mime_type,
+         s.audio_byte_size,
+         s.audio_duration_seconds,
+         s.audio_waveform,
+         s.visibility,
+         s.expires_at,
+         s.created_at,
+         u.name AS author_name,
+         u.username AS author_username,
+         u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
+         (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+         s.comment_count,
+         s.view_count,
+         EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me,
+         COUNT(*) OVER()::int AS total_count
+       FROM user_statuses s
+       JOIN users u ON u.id = s.user_id
+         WHERE s.user_id = $1
+           AND s.deleted_at IS NULL
+         ORDER BY s.created_at DESC
+         LIMIT $2 OFFSET $3`,
+      [userId, limit, offset]
+    );
 
-  const total = Number(rowsRes.rows[0]?.total_count ?? 0);
-  const totalPages = Math.max(1, Math.ceil(total / limit));
-  const items = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
+    const total = Number(rowsRes.rows[0]?.total_count ?? 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
+    const items = await applyPendingLoveOverlay(mapped, userId);
 
-  return {
-    items,
-    pagination: {
-      page,
-      limit,
-      total,
-      totalPages,
-    },
-  };
+    return {
+      items,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+      },
+    };
+  });
 }
 
 export async function getStatusById(
   statusId: string,
   viewerUserId?: string
 ): Promise<StatusItem> {
-  const params: unknown[] = [statusId];
-  const reactedExpr = viewerUserId
-    ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $${params.push(viewerUserId)})`
-    : "FALSE";
+  return runWithLoveReadConsistency(async () => {
+    const params: unknown[] = [statusId];
+    const reactedExpr = viewerUserId
+      ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $${params.push(viewerUserId)})`
+      : "FALSE";
 
-  const res = await query<StatusRow>(
-    `SELECT
-       s.id,
-       s.user_id,
-       s.type,
-       s.text_content,
-       s.background_color,
-       s.image_public_id,
-       s.image_url,
-       s.image_mime_type,
-       s.image_byte_size,
-       s.video_public_id,
-       s.video_preview_public_id,
-       s.video_url,
-       s.video_mime_type,
-       s.video_byte_size,
-       s.video_duration_seconds,
-       s.video_width,
-       s.video_height,
-       s.audio_public_id,
-       s.audio_url,
-       s.audio_mime_type,
-       s.audio_byte_size,
-       s.audio_duration_seconds,
-       s.audio_waveform,
-       s.visibility,
-       s.expires_at,
-       s.created_at,
-       u.name AS author_name,
-       u.username AS author_username,
-       u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
-       (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
-       s.comment_count,
-       s.view_count,
-       ${reactedExpr} AS reacted_by_me
-      FROM user_statuses s
-      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
-       WHERE s.id = $1
-         AND s.deleted_at IS NULL
-         AND s.visibility = 'public'`,
-    params
-  );
+    const res = await query<StatusRow>(
+      `SELECT
+         s.id,
+         s.user_id,
+         s.type,
+         s.text_content,
+         s.background_color,
+         s.image_public_id,
+         s.image_url,
+         s.image_mime_type,
+         s.image_byte_size,
+         s.video_public_id,
+         s.video_preview_public_id,
+         s.video_url,
+         s.video_mime_type,
+         s.video_byte_size,
+         s.video_duration_seconds,
+         s.video_width,
+         s.video_height,
+         s.audio_public_id,
+         s.audio_url,
+         s.audio_mime_type,
+         s.audio_byte_size,
+         s.audio_duration_seconds,
+         s.audio_waveform,
+         s.visibility,
+         s.expires_at,
+         s.created_at,
+         u.name AS author_name,
+         u.username AS author_username,
+         u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
+         (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+         s.comment_count,
+         s.view_count,
+         ${reactedExpr} AS reacted_by_me
+        FROM user_statuses s
+        JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+         WHERE s.id = $1
+           AND s.deleted_at IS NULL
+           AND s.visibility = 'public'`,
+      params
+    );
 
-  if (!res.rows[0]) {
-    throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
-  }
-
-  if (viewerUserId) {
-    const blockMap = await getBlockedStatusMapForUser(viewerUserId);
-    const authorId = res.rows[0].user_id;
-    if (blockMap.get(authorId)) {
+    if (!res.rows[0]) {
       throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
     }
-  }
 
-  return mapAndSignStatusRow(res.rows[0]);
+    if (viewerUserId) {
+      const blockMap = await getBlockedStatusMapForUser(viewerUserId);
+      const authorId = res.rows[0].user_id;
+      if (blockMap.get(authorId)) {
+        throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
+      }
+    }
+
+    const mapped = await mapAndSignStatusRow(res.rows[0]);
+    const overlaid = await applyPendingLoveOverlay([mapped], viewerUserId);
+    return overlaid[0];
+  });
 }
 
 export async function getStatusImageData(statusId: string): Promise<{
@@ -920,6 +1023,9 @@ export async function deleteOwnStatus(
       statusId,
     ]);
   });
+
+  messageBatcher.markStatusDeleted(statusId);
+  messageBatcher.removeLoveForStatus(statusId);
 
   if (row.image_public_id) {
     if (row.image_public_id.startsWith("qmeet/statuses/")) {
@@ -1601,103 +1707,100 @@ export async function toggleStatusLoveReaction(
   reactionCount: number;
   reactedByMe: boolean;
 }> {
-  const status = await getStatusById(statusId, userId);
+  const loveOp = messageBatcher.beginSendOperation();
+  try {
+    return await messageBatcher.runWithLoveKeyLock(statusId, userId, async () => {
+      let reservation: QueueCapacityReservation | null = null;
+      try {
+        const status = await getStatusById(statusId, userId);
 
-  // Reaction change + notification creation happen in one transaction so
-  // a like can never be recorded without its notification (or vice versa).
-  // Policy: unliking keeps the historical notification; only the reaction
-  // row is removed. Self-likes never notify, and a notification is created
-  // only when the reaction row was actually inserted by this request.
-  const createdNotification = await withTransaction(async (client) => {
-    const insertReaction = async () =>
-      client.query<{ id: string }>(
-        `INSERT INTO status_reactions (status_id, user_id, reaction)
-         VALUES ($1, $2, 'love')
-         ON CONFLICT (status_id, user_id) DO NOTHING
-         RETURNING id`,
-        [statusId, userId]
-      );
+        const wasReacted = status.reactedByMe;
+        const nextReacted =
+          typeof desiredReacted === "boolean" ? desiredReacted : !wasReacted;
+        const reactionCount =
+          nextReacted === wasReacted
+            ? status.reactionCount
+            : nextReacted
+              ? status.reactionCount + 1
+              : Math.max(0, status.reactionCount - 1);
 
-    let inserted = false;
-    if (desiredReacted === true) {
-      inserted = (await insertReaction()).rowCount === 1;
-    } else if (desiredReacted === false) {
-      await client.query(
-        `DELETE FROM status_reactions
-         WHERE status_id = $1 AND user_id = $2`,
-        [statusId, userId]
-      );
-    } else {
-      const deleted = await client.query<{ id: string }>(
-        `DELETE FROM status_reactions
-         WHERE status_id = $1 AND user_id = $2
-         RETURNING id`,
-        [statusId, userId]
-      );
-      if (!deleted.rowCount || deleted.rowCount === 0) {
-        inserted = (await insertReaction()).rowCount === 1;
+        if (messageBatcher.isStatusDeleted(statusId)) {
+          throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
+        }
+
+        reservation = messageBatcher.reserveLoveCapacity(statusId, userId, {
+          operation: loveOp,
+        });
+
+        // Policy: unliking keeps the historical notification; self-likes never
+        // notify; a notification is created only when transitioning from
+        // unliked -> liked. Write the notification BEFORE enqueueLove so a DB
+        // error cannot leave a dangling RAM Like that suppresses retries.
+        const createdNotification =
+          !wasReacted && nextReacted
+            ? await createStatusLikeNotification(
+                { query },
+                {
+                  recipientId: status.userId,
+                  actorId: userId,
+                  statusId,
+                }
+              )
+            : null;
+
+        if (messageBatcher.isStatusDeleted(statusId)) {
+          throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
+        }
+
+        messageBatcher.enqueueLove(
+          {
+            statusId,
+            userId,
+            reacted: nextReacted,
+          },
+          {
+            operation: loveOp,
+            reservation,
+          }
+        );
+
+        const io = getSocketIO();
+        if (io) {
+          const targetRooms = Array.from(
+            new Set([`user:${status.userId}`, `user:${userId}`, `status:${statusId}`])
+          );
+          io.to(targetRooms).emit("status:reaction:updated", {
+            statusId,
+            reactionCount,
+            userId,
+            reacted: nextReacted,
+          });
+        }
+
+        if (createdNotification) {
+          getSocketIO()?.to(`user:${status.userId}`).emit("notification:new", {
+            id: createdNotification.id,
+            type: "status_like",
+            actorId: userId,
+            recipientId: status.userId,
+            statusId,
+            readAt: null,
+            createdAt: new Date(createdNotification.createdAt).toISOString(),
+          });
+        }
+
+        return {
+          statusId,
+          reactionCount,
+          reactedByMe: nextReacted,
+        };
+      } finally {
+        reservation?.release();
       }
-    }
-
-    if (!inserted) {
-      return null;
-    }
-
-    return createStatusLikeNotification(client, {
-      recipientId: status.userId,
-      actorId: userId,
-      statusId,
     });
-  });
-
-  const summary = await query<{
-    reaction_count: number | string;
-    reacted_by_me: boolean;
-  }>(
-    `SELECT
-       COUNT(*)::int AS reaction_count,
-       EXISTS (
-         SELECT 1 FROM status_reactions
-         WHERE status_id = $1 AND user_id = $2
-       ) AS reacted_by_me
-     FROM status_reactions
-     WHERE status_id = $1`,
-    [statusId, userId]
-  );
-
-  const reactionCount = Number(summary.rows[0]?.reaction_count ?? 0);
-  const reactedByMe = Boolean(summary.rows[0]?.reacted_by_me);
-
-  const io = getSocketIO();
-  if (io) {
-    const targetRooms = Array.from(
-      new Set([`user:${status.userId}`, `user:${userId}`, `status:${statusId}`])
-    );
-    io.to(targetRooms).emit("status:reaction:updated", {
-      statusId,
-      reactionCount,
-      userId,
-      reacted: reactedByMe,
-    });
+  } finally {
+    loveOp.finish();
   }
-
-  if (createdNotification) {
-    getSocketIO()?.to(`user:${status.userId}`).emit("notification:new", {
-      id: createdNotification.id,
-      type: "status_like",
-      actorId: userId,
-      recipientId: status.userId,
-      statusId,
-      readAt: null,
-      createdAt: new Date(createdNotification.createdAt).toISOString(),
-    });
-  }
-
-  return {
-    statusId,
-    reactionCount,
-    reactedByMe,
-  };
 }
 
 

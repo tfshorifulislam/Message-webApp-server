@@ -7,7 +7,9 @@ import {
   SPONSORED_PER_PAGE,
 } from "../ads/ads.service";
 import {
+  applyPendingLoveOverlay,
   mapAndSignStatusRow,
+  runWithLoveReadConsistency,
   StatusRow,
 } from "../statuses/statuses.service";
 import type { StatusType } from "../statuses/statuses.types";
@@ -568,69 +570,72 @@ async function insertSponsoredItems(args: {
   organicCandidateIds: string[];
   organicItems: FeedItem[];
 }): Promise<FeedItem[]> {
-  const candidates = await fetchSponsoredCandidates(args.userId, {
-    type: args.type,
-    excludeStatusIds: args.organicCandidateIds,
-    limit: 20,
+  return runWithLoveReadConsistency(async () => {
+    const candidates = await fetchSponsoredCandidates(args.userId, {
+      type: args.type,
+      excludeStatusIds: args.organicCandidateIds,
+      limit: 20,
+    });
+    if (candidates.length === 0) return args.organicItems;
+
+    const scored: Array<{
+      relevance: number;
+      createdAtMs: number;
+      row: StatusRow;
+      campaignId: string;
+    }> = [];
+    for (const candidate of candidates) {
+      const row = candidate.row;
+      const topics = extractStatusTopics({
+        type: row.type,
+        textContent: row.text_content,
+      });
+      const isExcluded = args.preferences.excludedTopics.some((topic) =>
+        topicMatchesInterest(topics, topic)
+      );
+      if (isExcluded) continue;
+
+      const explicitMatch =
+        findTopicMatches(topics, args.preferences.interests).length > 0;
+      const learnedMatch = topicsIntersectTerms(
+        topics,
+        args.history.learnedTerms,
+        args.history.learnedMultiWordTerms
+      );
+      const authorAffinity = args.history.authorAffinity.get(row.user_id) ?? 0;
+      const relevance =
+        (explicitMatch ? 2 : 0) + (learnedMatch ? 1 : 0) + authorAffinity * 0.25;
+
+      scored.push({
+        relevance,
+        createdAtMs: new Date(row.created_at).getTime(),
+        row,
+        campaignId: candidate.campaignId,
+      });
+    }
+
+    scored.sort(
+      (a, b) => b.relevance - a.relevance || b.createdAtMs - a.createdAtMs
+    );
+
+    const pickedCandidates = scored.slice(0, SPONSORED_PER_PAGE);
+    const signedPicked = await Promise.all(
+      pickedCandidates.map(async (picked) => ({
+        ...(await mapAndSignStatusRow(picked.row)),
+        feedSource: "sponsored" as const,
+        sponsoredCampaignId: picked.campaignId,
+      }))
+    );
+    const overlaidPicked = await applyPendingLoveOverlay(signedPicked, args.userId);
+
+    const items = [...args.organicItems];
+    for (const sponsoredItem of overlaidPicked) {
+      // Random varying position, never displacing the first organic post.
+      const position = 1 + Math.floor(Math.random() * items.length);
+      items.splice(position, 0, sponsoredItem);
+    }
+    return items;
   });
-  if (candidates.length === 0) return args.organicItems;
-
-  const scored: Array<{
-    relevance: number;
-    createdAtMs: number;
-    row: StatusRow;
-    campaignId: string;
-  }> = [];
-  for (const candidate of candidates) {
-    const row = candidate.row;
-    const topics = extractStatusTopics({
-      type: row.type,
-      textContent: row.text_content,
-    });
-    const isExcluded = args.preferences.excludedTopics.some((topic) =>
-      topicMatchesInterest(topics, topic)
-    );
-    if (isExcluded) continue;
-
-    const explicitMatch =
-      findTopicMatches(topics, args.preferences.interests).length > 0;
-    const learnedMatch = topicsIntersectTerms(
-      topics,
-      args.history.learnedTerms,
-      args.history.learnedMultiWordTerms
-    );
-    const authorAffinity = args.history.authorAffinity.get(row.user_id) ?? 0;
-    const relevance =
-      (explicitMatch ? 2 : 0) + (learnedMatch ? 1 : 0) + authorAffinity * 0.25;
-
-    scored.push({
-      relevance,
-      createdAtMs: new Date(row.created_at).getTime(),
-      row,
-      campaignId: candidate.campaignId,
-    });
-  }
-
-  scored.sort(
-    (a, b) => b.relevance - a.relevance || b.createdAtMs - a.createdAtMs
-  );
-
-  const pickedCandidates = scored.slice(0, SPONSORED_PER_PAGE);
-  const signedPicked = await Promise.all(
-    pickedCandidates.map(async (picked) => ({
-      ...(await mapAndSignStatusRow(picked.row)),
-      feedSource: "sponsored" as const,
-      sponsoredCampaignId: picked.campaignId,
-    }))
-  );
-
-  const items = [...args.organicItems];
-  for (const sponsoredItem of signedPicked) {
-    // Random varying position, never displacing the first organic post.
-    const position = 1 + Math.floor(Math.random() * items.length);
-    items.splice(position, 0, sponsoredItem);
-  }
-  return items;
 }
 
 export async function getPersonalizedFeed(
@@ -655,92 +660,113 @@ export async function getPersonalizedFeed(
     getFeedPreferences(userId),
     fetchReportedAuthorIds(userId),
   ]);
-  const [candidates, history] = await Promise.all([
-    fetchFeedCandidates(userId, options.type, cursorPosition?.anchorMs),
-    fetchViewerHistory(userId),
-  ]);
-  const mutualEngagement = await fetchMutualEngagement(
-    userId,
-    candidates.map((row) => row.id)
-  );
 
-  const entries: RankedEntry[] = [];
-
-  for (const row of candidates) {
-    const topics = extractStatusTopics({
-      type: row.type,
-      textContent: row.text_content,
-    });
-
-    const isExcluded = preferences.excludedTopics.some((topic) =>
-      topicMatchesInterest(topics, topic)
+  const {
+    organicItems,
+    organicCandidateIds,
+    history,
+    nextCursor,
+    hasMore,
+  } = await runWithLoveReadConsistency(async () => {
+    const [candidates, viewerHistory] = await Promise.all([
+      fetchFeedCandidates(userId, options.type, cursorPosition?.anchorMs),
+      fetchViewerHistory(userId),
+    ]);
+    const mutualEngagement = await fetchMutualEngagement(
+      userId,
+      candidates.map((row) => row.id)
     );
-    if (isExcluded) continue;
 
-    const explicitMatches = findTopicMatches(topics, preferences.interests);
-    const createdAtMs = new Date(row.created_at).getTime();
-    const learnedTopicMatchStrength = countLearnedTopicMatches(
-      topics,
-      history.learnedTermWeights,
-      history.learnedMultiWordTerms
+    const entries: RankedEntry[] = [];
+
+    for (const row of candidates) {
+      const topics = extractStatusTopics({
+        type: row.type,
+        textContent: row.text_content,
+      });
+
+      const isExcluded = preferences.excludedTopics.some((topic) =>
+        topicMatchesInterest(topics, topic)
+      );
+      if (isExcluded) continue;
+
+      const explicitMatches = findTopicMatches(topics, preferences.interests);
+      const createdAtMs = new Date(row.created_at).getTime();
+      const learnedTopicMatchStrength = countLearnedTopicMatches(
+        topics,
+        viewerHistory.learnedTermWeights,
+        viewerHistory.learnedMultiWordTerms
+      );
+      const signals: FeedCandidateSignals = {
+        isMutual: Boolean(row.is_mutual),
+        explicitInterestMatch: explicitMatches[0] ?? null,
+        explicitInterestMatchCount: explicitMatches.length,
+        hasLearnedTopicMatch: learnedTopicMatchStrength > 0,
+        learnedTopicMatchStrength,
+        authorInteractionCount: viewerHistory.authorLikeAffinity.get(row.user_id) ?? 0,
+        authorCommentCount: viewerHistory.authorCommentAffinity.get(row.user_id) ?? 0,
+        authorViewCount: viewerHistory.authorViewAffinity.get(row.user_id) ?? 0,
+        mutualEngagementCount: mutualEngagement.get(row.id) ?? 0,
+        isReportedAuthor: reportedAuthorIds.has(row.user_id),
+        reactionCount: Number(row.reaction_count ?? 0),
+        commentCount: Number(row.comment_count ?? 0),
+        ageHours: Math.max(0, (sessionAnchorMs - createdAtMs) / 3_600_000),
+      };
+
+      const score = scoreFeedCandidate(signals);
+      const classification = classifyFeedCandidate(signals);
+
+      entries.push({
+        score,
+        createdAtMs,
+        id: row.id,
+        authorId: row.user_id,
+        type: row.type,
+        row,
+        feedSource: classification.feedSource,
+        ...(classification.recommendationReason
+          ? { recommendationReason: classification.recommendationReason }
+          : {}),
+      });
+    }
+
+    // Session-seeded jitter, author/type diversity, and streak spreading all
+    // bake cleanly into strictly monotonic descending scores so the signed
+    // cursor paginates one ranking session consistently with zero duplicates.
+    const ranked = applyRefreshSessionRanking(entries, { sessionSeed });
+    ranked.sort(compareRankedCandidates);
+
+    const visible = cursorPosition
+      ? ranked.filter(
+          (entry) =>
+            entry.id !== cursorPosition.id && isAfterCursor(entry, cursorPosition)
+        )
+      : ranked;
+    const page = visible.slice(0, limit);
+    const pageHasMore = visible.length > limit;
+
+    const mapped = await Promise.all(
+      page.map(async (entry) => ({
+        ...(await mapAndSignStatusRow(entry.row)),
+        feedSource: entry.feedSource,
+        ...(entry.recommendationReason
+          ? { recommendationReason: entry.recommendationReason }
+          : {}),
+      }))
     );
-    const signals: FeedCandidateSignals = {
-      isMutual: Boolean(row.is_mutual),
-      explicitInterestMatch: explicitMatches[0] ?? null,
-      explicitInterestMatchCount: explicitMatches.length,
-      hasLearnedTopicMatch: learnedTopicMatchStrength > 0,
-      learnedTopicMatchStrength,
-      authorInteractionCount: history.authorLikeAffinity.get(row.user_id) ?? 0,
-      authorCommentCount: history.authorCommentAffinity.get(row.user_id) ?? 0,
-      authorViewCount: history.authorViewAffinity.get(row.user_id) ?? 0,
-      mutualEngagementCount: mutualEngagement.get(row.id) ?? 0,
-      isReportedAuthor: reportedAuthorIds.has(row.user_id),
-      reactionCount: Number(row.reaction_count ?? 0),
-      commentCount: Number(row.comment_count ?? 0),
-      ageHours: Math.max(0, (sessionAnchorMs - createdAtMs) / 3_600_000),
+    const overlaid = await applyPendingLoveOverlay(mapped, userId);
+
+    return {
+      organicItems: overlaid,
+      organicCandidateIds: ranked.map((entry) => entry.id),
+      history: viewerHistory,
+      nextCursor: pageHasMore
+        ? encodeFeedCursor(page[page.length - 1], sessionSeed, sessionAnchorMs)
+        : null,
+      hasMore: pageHasMore,
     };
+  });
 
-    const score = scoreFeedCandidate(signals);
-    const classification = classifyFeedCandidate(signals);
-
-    entries.push({
-      score,
-      createdAtMs,
-      id: row.id,
-      authorId: row.user_id,
-      type: row.type,
-      row,
-      feedSource: classification.feedSource,
-      ...(classification.recommendationReason
-        ? { recommendationReason: classification.recommendationReason }
-        : {}),
-    });
-  }
-
-  // Session-seeded jitter, author/type diversity, and streak spreading all
-  // bake cleanly into strictly monotonic descending scores so the signed
-  // cursor paginates one ranking session consistently with zero duplicates.
-  const ranked = applyRefreshSessionRanking(entries, { sessionSeed });
-  ranked.sort(compareRankedCandidates);
-
-  const visible = cursorPosition
-    ? ranked.filter(
-        (entry) =>
-          entry.id !== cursorPosition.id && isAfterCursor(entry, cursorPosition)
-      )
-    : ranked;
-  const page = visible.slice(0, limit);
-  const hasMore = visible.length > limit;
-
-  const organicItems: FeedItem[] = await Promise.all(
-    page.map(async (entry) => ({
-      ...(await mapAndSignStatusRow(entry.row)),
-      feedSource: entry.feedSource,
-      ...(entry.recommendationReason
-        ? { recommendationReason: entry.recommendationReason }
-        : {}),
-    }))
-  );
   const items =
     organicItems.length > 0
       ? await insertSponsoredItems({
@@ -748,16 +774,14 @@ export async function getPersonalizedFeed(
           type: options.type,
           preferences,
           history,
-          organicCandidateIds: ranked.map((entry) => entry.id),
+          organicCandidateIds,
           organicItems,
         })
       : organicItems;
 
   return {
     items,
-    nextCursor: hasMore
-      ? encodeFeedCursor(page[page.length - 1], sessionSeed, sessionAnchorMs)
-      : null,
+    nextCursor,
     hasMore,
   };
 }

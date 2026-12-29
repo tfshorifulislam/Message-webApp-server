@@ -4,7 +4,9 @@ import {
   verifiedUntilToIso,
 } from "../subscription/verified-status";
 import {
+  applyPendingLoveOverlay,
   mapAndSignStatusRow,
+  runWithLoveReadConsistency,
   type StatusRow,
 } from "../statuses/statuses.service";
 import type { StatusItem } from "../statuses/statuses.types";
@@ -223,30 +225,33 @@ async function searchPosts(
     )
   `;
 
-  const [rowsRes, countRes] = await Promise.all([
-    query<StatusRow>(
-      `SELECT ${STATUS_PROJECTION}
-       FROM user_statuses s
-       JOIN users u ON u.id = s.user_id
-       WHERE ${whereClause}
-       ORDER BY s.created_at DESC
-       LIMIT $4 OFFSET $5`,
-      [viewerUserId, pattern, tagCandidate, limit, offset]
-    ),
-    query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count
-       FROM user_statuses s
-       JOIN users u ON u.id = s.user_id
-       WHERE ${whereClause}`,
-      [viewerUserId, pattern, tagCandidate]
-    ),
-  ]);
+  return runWithLoveReadConsistency(async () => {
+    const [rowsRes, countRes] = await Promise.all([
+      query<StatusRow>(
+        `SELECT ${STATUS_PROJECTION}
+         FROM user_statuses s
+         JOIN users u ON u.id = s.user_id
+         WHERE ${whereClause}
+         ORDER BY s.created_at DESC
+         LIMIT $4 OFFSET $5`,
+        [viewerUserId, pattern, tagCandidate, limit, offset]
+      ),
+      query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count
+         FROM user_statuses s
+         JOIN users u ON u.id = s.user_id
+         WHERE ${whereClause}`,
+        [viewerUserId, pattern, tagCandidate]
+      ),
+    ]);
 
-  const items = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
-  return {
-    items,
-    total: Number(countRes.rows[0]?.count ?? 0),
-  };
+    const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
+    const items = await applyPendingLoveOverlay(mapped, viewerUserId);
+    return {
+      items,
+      total: Number(countRes.rows[0]?.count ?? 0),
+    };
+  });
 }
 
 async function searchHashtags(
@@ -338,45 +343,48 @@ export async function getPostsByHashtag(
   const offset = (page - 1) * limit;
   const blockedFilter = NOT_BLOCKED_USER_PREDICATE("$1", "s.user_id");
 
-  const [rowsRes, countRes] = await Promise.all([
-    query<StatusRow>(
-      `SELECT ${STATUS_PROJECTION}
-       FROM hashtags h
-       JOIN status_hashtags sh ON sh.hashtag_id = h.id
-       JOIN user_statuses s ON s.id = sh.status_id
-       JOIN users u ON u.id = s.user_id
-       WHERE h.name = $2
-         AND s.deleted_at IS NULL
-         AND s.visibility = 'public'
-         AND u.is_active = TRUE
-         AND ${blockedFilter}
-       ORDER BY s.created_at DESC
-       LIMIT $3 OFFSET $4`,
-      [viewerUserId, tag, limit, offset]
-    ),
-    query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count
-       FROM hashtags h
-       JOIN status_hashtags sh ON sh.hashtag_id = h.id
-       JOIN user_statuses s ON s.id = sh.status_id
-       JOIN users u ON u.id = s.user_id
-       WHERE h.name = $2
-         AND s.deleted_at IS NULL
-         AND s.visibility = 'public'
-         AND u.is_active = TRUE
-         AND ${blockedFilter}`,
-      [viewerUserId, tag]
-    ),
-  ]);
+  return runWithLoveReadConsistency(async () => {
+    const [rowsRes, countRes] = await Promise.all([
+      query<StatusRow>(
+        `SELECT ${STATUS_PROJECTION}
+         FROM hashtags h
+         JOIN status_hashtags sh ON sh.hashtag_id = h.id
+         JOIN user_statuses s ON s.id = sh.status_id
+         JOIN users u ON u.id = s.user_id
+         WHERE h.name = $2
+           AND s.deleted_at IS NULL
+           AND s.visibility = 'public'
+           AND u.is_active = TRUE
+           AND ${blockedFilter}
+         ORDER BY s.created_at DESC
+         LIMIT $3 OFFSET $4`,
+        [viewerUserId, tag, limit, offset]
+      ),
+      query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count
+         FROM hashtags h
+         JOIN status_hashtags sh ON sh.hashtag_id = h.id
+         JOIN user_statuses s ON s.id = sh.status_id
+         JOIN users u ON u.id = s.user_id
+         WHERE h.name = $2
+           AND s.deleted_at IS NULL
+           AND s.visibility = 'public'
+           AND u.is_active = TRUE
+           AND ${blockedFilter}`,
+        [viewerUserId, tag]
+      ),
+    ]);
 
-  const total = Number(countRes.rows[0]?.count ?? 0);
-  const items = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
-  return {
-    hashtag: tag,
-    items,
-    total,
-    pagination: buildPagination(page, limit, total),
-  };
+    const total = Number(countRes.rows[0]?.count ?? 0);
+    const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
+    const items = await applyPendingLoveOverlay(mapped, viewerUserId);
+    return {
+      hashtag: tag,
+      items,
+      total,
+      pagination: buildPagination(page, limit, total),
+    };
+  });
 }
 
 export async function unifiedSearch(

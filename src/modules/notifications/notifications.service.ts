@@ -155,7 +155,14 @@ async function mapNotificationRow(row: NotificationRow): Promise<NotificationIte
  * (idx_notifications_status_like_unread_unique).
  */
 export async function createStatusLikeNotification(
-  client: PoolClient,
+  client: {
+    query: <
+      T extends { id: string; created_at: Date } = { id: string; created_at: Date }
+    >(
+      text: string,
+      params?: unknown[]
+    ) => Promise<{ rows: T[] }>;
+  },
   input: {
     recipientId: string;
     actorId: string;
@@ -168,7 +175,11 @@ export async function createStatusLikeNotification(
 
   const result = await client.query<{ id: string; created_at: Date }>(
     `INSERT INTO notifications (recipient_id, actor_id, type, status_id)
-     VALUES ($1, $2, 'status_like', $3)
+     SELECT $1, $2, 'status_like', s.id
+     FROM user_statuses s
+     WHERE s.id = $3
+       AND s.deleted_at IS NULL
+       AND s.visibility = 'public'
      ON CONFLICT DO NOTHING
      RETURNING id, created_at`,
     [input.recipientId, input.actorId, input.statusId]

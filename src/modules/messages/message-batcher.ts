@@ -128,6 +128,40 @@ export interface BatcherOptions {
   onMessagesDiscarded?: (messageIds: string[]) => void;
 }
 
+export interface QueuedLoveInput {
+  statusId: string;
+  userId: string;
+  reacted: boolean;
+  createdAt?: Date;
+  updatedAt?: Date;
+}
+
+export interface QueuedLoveRecord {
+  key: string;
+  statusId: string;
+  userId: string;
+  reacted: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+  enqueuedAt: number;
+  seq: number;
+  estimatedBytes: number;
+}
+
+const QUEUED_LOVE_RECORD_BYTES = 256;
+
+export function estimateQueuedLoveBytes(
+  love:
+    | QueuedLoveInput
+    | Pick<QueuedLoveRecord, "statusId" | "userId">
+): number {
+  return (
+    QUEUED_LOVE_RECORD_BYTES +
+    Buffer.byteLength(love.statusId ?? "", "utf8") +
+    Buffer.byteLength(love.userId ?? "", "utf8")
+  );
+}
+
 export interface QueueCapacityReservation {
   bytes: number;
   released: boolean;
@@ -306,6 +340,7 @@ export class GlobalMessageBatcher {
   private onMessagesDiscarded?: (messageIds: string[]) => void;
 
   private queue: QueuedMessageRecord[] = [];
+  private loveQueue = new Map<string, QueuedLoveRecord>();
   private totalQueueBytes = 0;
   private reservedCount = 0;
   private reservedBytes = 0;
@@ -315,9 +350,13 @@ export class GlobalMessageBatcher {
   private activeShutdownPromise: Promise<boolean> | null = null;
   private activeBatchIds = new Set<string>();
   private activeConversationIds = new Set<string>();
+  private activeLoveBatchSeq = new Map<string, number>();
   private activeSendOperations = new Set<string>();
   private sendIdleWaiters: Array<() => void> = [];
   private inFlightClientMessages = new Map<string, Promise<MessageResponse>>();
+  private loveLocks = new Map<string, Promise<unknown>>();
+  private deletedStatusIds = new Map<string, number>();
+  private nextLoveSeq = 0;
   private consecutiveFailures = 0;
   private shuttingDown = false;
   private lastTimestampMs = 0;
@@ -384,6 +423,14 @@ export class GlobalMessageBatcher {
     return this.queue.length;
   }
 
+  getLoveQueueLength(): number {
+    return this.loveQueue.size;
+  }
+
+  getTotalPendingCount(): number {
+    return this.queue.length + this.loveQueue.size;
+  }
+
   getMaxQueueSize(): number {
     return this.maxQueueSize;
   }
@@ -408,9 +455,10 @@ export class GlobalMessageBatcher {
     return this.reservedBytes;
   }
 
-  isQueueFull(additionalBytes = 0): boolean {
+  isQueueFull(additionalBytes = 0, additionalItems = 1): boolean {
     return (
-      this.queue.length + this.reservedCount >= this.maxQueueSize ||
+      this.getTotalPendingCount() + this.reservedCount + additionalItems >
+        this.maxQueueSize ||
       this.totalQueueBytes + this.reservedBytes + additionalBytes >
         this.maxQueueBytes
     );
@@ -487,6 +535,10 @@ export class GlobalMessageBatcher {
     for (const msg of this.queue) {
       msg.estimatedBytes = estimateQueuedMessageBytes(msg);
       total += msg.estimatedBytes;
+    }
+    for (const love of this.loveQueue.values()) {
+      love.estimatedBytes = estimateQueuedLoveBytes(love);
+      total += love.estimatedBytes;
     }
     this.totalQueueBytes = total;
   }
@@ -650,7 +702,7 @@ export class GlobalMessageBatcher {
     }
 
     if (
-      this.queue.length + this.reservedCount >= this.maxQueueSize ||
+      this.getTotalPendingCount() + this.reservedCount >= this.maxQueueSize ||
       this.totalQueueBytes + this.reservedBytes + estimatedBytes >
         this.maxQueueBytes
     ) {
@@ -661,7 +713,8 @@ export class GlobalMessageBatcher {
       );
     }
 
-    const wasEmpty = this.queue.length === 0;
+    const wasCombinedEmpty =
+      this.queue.length === 0 && this.loveQueue.size === 0;
     const createdAt = input.createdAt ?? this.nextMonotonicTimestamp();
     const updatedAt = input.updatedAt ?? createdAt;
 
@@ -706,12 +759,170 @@ export class GlobalMessageBatcher {
 
     if (!this.shuttingDown && !this.activeFlushPromise && !this.retryTimer) {
       if (
-        this.queue.length >= this.batchSize ||
+        this.getTotalPendingCount() >= this.batchSize ||
         this.totalQueueBytes >= this.earlyFlushBytesThreshold
       ) {
         this.clearFlushTimer();
         void this.flush();
-      } else if (wasEmpty && !this.flushTimer) {
+      } else if (wasCombinedEmpty && !this.flushTimer) {
+        this.startFlushTimer(this.flushTimeoutMs);
+      }
+    }
+
+    return record;
+  }
+
+  /**
+   * Serializes concurrent Love (Like/Unlike) operations for the same
+   * (statusId, userId) pair so coalescing and returned counts remain exact.
+   */
+  async runWithLoveKeyLock<T>(
+    statusId: string,
+    userId: string,
+    runner: () => Promise<T>
+  ): Promise<T> {
+    const key = `${statusId}:${userId}`;
+    const prev = this.loveLocks.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(() => runner());
+    this.loveLocks.set(key, next);
+    try {
+      return await next;
+    } finally {
+      if (this.loveLocks.get(key) === next) {
+        this.loveLocks.delete(key);
+      }
+    }
+  }
+
+  markStatusDeleted(statusId: string): void {
+    const now = Date.now();
+    this.deletedStatusIds.set(statusId, now + 60_000);
+    if (this.deletedStatusIds.size > 2_000) {
+      for (const [id, expiresAt] of this.deletedStatusIds.entries()) {
+        if (expiresAt <= now) {
+          this.deletedStatusIds.delete(id);
+        }
+      }
+    }
+  }
+
+  isStatusDeleted(statusId: string): boolean {
+    const expiresAt = this.deletedStatusIds.get(statusId);
+    if (!expiresAt) return false;
+    if (expiresAt <= Date.now()) {
+      this.deletedStatusIds.delete(statusId);
+      return false;
+    }
+    return true;
+  }
+
+  reserveLoveCapacity(
+    statusId: string,
+    userId: string,
+    options?: { operation?: InFlightSendOperation | null }
+  ): QueueCapacityReservation | null {
+    if (this.shuttingDown && !this.isActiveSendOperation(options?.operation)) {
+      throw new AppError(
+        "Server is shutting down; reaction cannot be queued",
+        503,
+        "SERVER_SHUTTING_DOWN"
+      );
+    }
+
+    const key = `${statusId}:${userId}`;
+    if (this.loveQueue.has(key)) {
+      return null;
+    }
+
+    const bytes = estimateQueuedLoveBytes({ statusId, userId, reacted: true });
+    return this.reserveCapacity(bytes, options);
+  }
+
+  enqueueLove(
+    input: QueuedLoveInput,
+    options?: {
+      operation?: InFlightSendOperation | null;
+      reservation?: QueueCapacityReservation | null;
+    }
+  ): QueuedLoveRecord {
+    if (this.shuttingDown && !this.isActiveSendOperation(options?.operation)) {
+      options?.reservation?.release();
+      throw new AppError(
+        "Server is shutting down; reaction cannot be queued",
+        503,
+        "SERVER_SHUTTING_DOWN"
+      );
+    }
+
+    const key = `${input.statusId}:${input.userId}`;
+    const existing = this.loveQueue.get(key);
+    const estimatedBytes = estimateQueuedLoveBytes(input);
+    const reservation = options?.reservation ?? null;
+
+    if (existing) {
+      reservation?.release();
+    } else if (
+      reservation &&
+      !reservation.released &&
+      !reservation.consumed
+    ) {
+      this.reservedCount = Math.max(0, this.reservedCount - 1);
+      this.reservedBytes = Math.max(0, this.reservedBytes - reservation.bytes);
+      reservation.consumed = true;
+      if (
+        this.getTotalPendingCount() + this.reservedCount >= this.maxQueueSize ||
+        this.totalQueueBytes + this.reservedBytes + estimatedBytes >
+          this.maxQueueBytes
+      ) {
+        throw new AppError(
+          "Messaging queue is temporarily at capacity; please retry shortly",
+          503,
+          "MESSAGE_QUEUE_OVERLOADED"
+        );
+      }
+    } else if (this.isQueueFull(estimatedBytes, 1)) {
+      throw new AppError(
+        "Messaging queue is temporarily at capacity; please retry shortly",
+        503,
+        "MESSAGE_QUEUE_OVERLOADED"
+      );
+    }
+
+    const wasCombinedEmpty =
+      this.queue.length === 0 && this.loveQueue.size === 0;
+    const timestamp = input.updatedAt ?? this.nextMonotonicTimestamp();
+    const seq = ++this.nextLoveSeq;
+
+    let record: QueuedLoveRecord;
+    if (existing) {
+      existing.reacted = input.reacted;
+      existing.updatedAt = timestamp;
+      existing.seq = seq;
+      record = existing;
+    } else {
+      record = {
+        key,
+        statusId: input.statusId,
+        userId: input.userId,
+        reacted: input.reacted,
+        createdAt: input.createdAt ?? timestamp,
+        updatedAt: timestamp,
+        enqueuedAt: Date.now(),
+        seq,
+        estimatedBytes,
+      };
+      this.loveQueue.set(key, record);
+      this.totalQueueBytes += estimatedBytes;
+    }
+
+    if (!this.shuttingDown && !this.activeFlushPromise && !this.retryTimer) {
+      if (
+        this.getTotalPendingCount() >= this.batchSize ||
+        this.totalQueueBytes >= this.earlyFlushBytesThreshold
+      ) {
+        this.clearFlushTimer();
+        void this.flush();
+      } else if (wasCombinedEmpty && !this.flushTimer) {
         this.startFlushTimer(this.flushTimeoutMs);
       }
     }
@@ -743,7 +954,7 @@ export class GlobalMessageBatcher {
   }
 
   private scheduleRetry(): void {
-    if (this.shuttingDown || this.queue.length === 0) return;
+    if (this.shuttingDown || this.getTotalPendingCount() === 0) return;
     this.clearFlushTimer();
     this.clearRetryTimer();
     const delayMs = Math.min(
@@ -757,12 +968,22 @@ export class GlobalMessageBatcher {
     this.retryTimer.unref?.();
   }
 
+  private getOldestPendingEnqueuedAt(): number | null {
+    let oldest = this.queue.length > 0 ? this.queue[0].enqueuedAt : null;
+    for (const love of this.loveQueue.values()) {
+      if (oldest === null || love.enqueuedAt < oldest) {
+        oldest = love.enqueuedAt;
+      }
+    }
+    return oldest;
+  }
+
   async flush(): Promise<boolean> {
     if (this.activeFlushPromise) {
       return this.activeFlushPromise;
     }
 
-    if (this.queue.length === 0) {
+    if (this.getTotalPendingCount() === 0) {
       this.clearFlushTimer();
       this.clearRetryTimer();
       return true;
@@ -772,34 +993,68 @@ export class GlobalMessageBatcher {
     this.clearRetryTimer();
 
     const run = (async (): Promise<boolean> => {
-      const batch = this.queue.slice(0, this.batchSize);
-      if (batch.length === 0) {
+      const loveValues = Array.from(this.loveQueue.values());
+      const msgBatch: QueuedMessageRecord[] = [];
+      const loveBatch: QueuedLoveRecord[] = [];
+      let mi = 0;
+      let li = 0;
+      while (
+        msgBatch.length + loveBatch.length < this.batchSize &&
+        (mi < this.queue.length || li < loveValues.length)
+      ) {
+        const m = mi < this.queue.length ? this.queue[mi] : null;
+        const l = li < loveValues.length ? loveValues[li] : null;
+        if (m && (!l || m.enqueuedAt <= l.enqueuedAt)) {
+          msgBatch.push(m);
+          mi += 1;
+        } else if (l) {
+          loveBatch.push({ ...l });
+          li += 1;
+        }
+      }
+
+      if (msgBatch.length === 0 && loveBatch.length === 0) {
         return true;
       }
 
       this.flushEpoch += 1;
-      this.activeBatchIds = new Set(batch.map((m) => m.id));
-      this.activeConversationIds = new Set(batch.map((m) => m.conversationId));
+      this.activeBatchIds = new Set(msgBatch.map((m) => m.id));
+      this.activeConversationIds = new Set(msgBatch.map((m) => m.conversationId));
+      this.activeLoveBatchSeq = new Map(loveBatch.map((l) => [l.key, l.seq]));
 
       let succeeded = false;
       try {
-        await this.persistBatch(batch);
-        // Remove only the successfully flushed messages from RAM.
-        // Messages that arrived while the DB query was in flight remain in queue.
+        await this.persistBatch(msgBatch, loveBatch);
+        // Remove only the successfully flushed messages/loves whose state hasn't
+        // changed in RAM while the DB query was in flight.
         const flushedIds = this.activeBatchIds;
-        this.queue = this.queue.filter((m) => !flushedIds.has(m.id));
+        if (flushedIds.size > 0) {
+          this.queue = this.queue.filter((m) => !flushedIds.has(m.id));
+        }
+        for (const flushedLove of loveBatch) {
+          const current = this.loveQueue.get(flushedLove.key);
+          if (current && current.seq === flushedLove.seq) {
+            this.loveQueue.delete(flushedLove.key);
+          }
+        }
         this.consecutiveFailures = 0;
         succeeded = true;
         return true;
       } catch (error) {
         if (isPermanentConstraintError(error)) {
-          const isolated = await this.isolateAndPersistBatch(batch);
+          const isolated = await this.isolateAndPersistBatch(msgBatch, loveBatch);
           if (isolated.succeededIds.size > 0 || isolated.discardedIds.size > 0) {
             this.queue = this.queue.filter(
               (m) =>
                 !isolated.succeededIds.has(m.id) &&
                 !isolated.discardedIds.has(m.id)
             );
+          }
+          for (const flushedLove of isolated.resolvedLoves) {
+            const current = this.loveQueue.get(flushedLove.key);
+            if (current && current.seq === flushedLove.seq) {
+              this.loveQueue.delete(flushedLove.key);
+            }
           }
           if (isolated.discardedIds.size > 0) {
             try {
@@ -817,7 +1072,7 @@ export class GlobalMessageBatcher {
 
         this.consecutiveFailures += 1;
         console.error(
-          `[MessageBatcher] Bulk INSERT failed (batchSize=${batch.length}, attempt=${this.consecutiveFailures}):`,
+          `[MessageBatcher] Bulk flush failed (messages=${msgBatch.length}, loves=${loveBatch.length}, attempt=${this.consecutiveFailures}):`,
           error instanceof Error ? error.message : String(error)
         );
         return false;
@@ -826,17 +1081,19 @@ export class GlobalMessageBatcher {
         this.flushEpoch += 1;
         this.activeBatchIds = new Set();
         this.activeConversationIds = new Set();
+        this.activeLoveBatchSeq = new Map();
         this.activeFlushPromise = null;
 
-        if (!this.shuttingDown && this.queue.length > 0) {
+        if (!this.shuttingDown && this.getTotalPendingCount() > 0) {
           if (succeeded) {
             if (
-              this.queue.length >= this.batchSize ||
+              this.getTotalPendingCount() >= this.batchSize ||
               this.totalQueueBytes >= this.earlyFlushBytesThreshold
             ) {
               void this.flush();
             } else if (!this.flushTimer && !this.retryTimer) {
-              const elapsed = Date.now() - this.queue[0].enqueuedAt;
+              const oldest = this.getOldestPendingEnqueuedAt() ?? Date.now();
+              const elapsed = Date.now() - oldest;
               const remainingMs = Math.max(0, this.flushTimeoutMs - elapsed);
               this.startFlushTimer(remainingMs);
             }
@@ -851,18 +1108,23 @@ export class GlobalMessageBatcher {
     return run;
   }
 
-  private async isolateAndPersistBatch(batch: QueuedMessageRecord[]): Promise<{
+  private async isolateAndPersistBatch(
+    msgBatch: QueuedMessageRecord[],
+    loveBatch: QueuedLoveRecord[]
+  ): Promise<{
     succeededIds: Set<string>;
     discardedIds: Set<string>;
+    resolvedLoves: QueuedLoveRecord[];
     transientFailure: boolean;
   }> {
     const succeededIds = new Set<string>();
     const discardedIds = new Set<string>();
+    const resolvedLoves: QueuedLoveRecord[] = [];
     let transientFailure = false;
 
-    for (const msg of batch) {
+    for (const msg of msgBatch) {
       try {
-        await this.persistBatch([msg]);
+        await this.persistBatch([msg], []);
         succeededIds.add(msg.id);
       } catch (err) {
         if (!isPermanentConstraintError(err)) {
@@ -879,7 +1141,7 @@ export class GlobalMessageBatcher {
 
         if (canRetryWithoutReply) {
           try {
-            await this.persistBatch([{ ...msg, replyToId: null }]);
+            await this.persistBatch([{ ...msg, replyToId: null }], []);
             msg.replyToId = null;
             succeededIds.add(msg.id);
             continue;
@@ -898,7 +1160,25 @@ export class GlobalMessageBatcher {
       }
     }
 
-    return { succeededIds, discardedIds, transientFailure };
+    if (!transientFailure) {
+      for (const love of loveBatch) {
+        try {
+          await this.persistBatch([], [love]);
+          resolvedLoves.push(love);
+        } catch (err) {
+          if (!isPermanentConstraintError(err)) {
+            transientFailure = true;
+            break;
+          }
+          resolvedLoves.push(love);
+          console.error(
+            `[MessageBatcher] Quarantine-discarded unpersistable love key=${love.key} code=${getPgErrorCode(err) ?? "unknown"}`
+          );
+        }
+      }
+    }
+
+    return { succeededIds, discardedIds, resolvedLoves, transientFailure };
   }
 
   async flushOnShutdown(
@@ -930,20 +1210,20 @@ export class GlobalMessageBatcher {
           }
         }
 
-        while (this.queue.length > 0 && !timedOut) {
+        while (this.getTotalPendingCount() > 0 && !timedOut) {
           const ok = await this.flush();
           if (!ok) {
             return false;
           }
         }
-        return !timedOut && this.queue.length === 0;
+        return !timedOut && this.getTotalPendingCount() === 0;
       })();
 
       const timeoutPromise = new Promise<boolean>((resolve) => {
         timer = setTimeout(() => {
           timedOut = true;
           console.warn(
-            `[MessageBatcher] Shutdown flush reached ${deadlineMs}ms timeout with ${this.queue.length} pending message(s).`
+            `[MessageBatcher] Shutdown flush reached ${deadlineMs}ms timeout with ${this.getTotalPendingCount()} pending item(s).`
           );
           resolve(false);
         }, deadlineMs);
@@ -969,10 +1249,16 @@ export class GlobalMessageBatcher {
     }
   }
 
-  private async persistBatch(batch: QueuedMessageRecord[]): Promise<void> {
+  private async persistBatch(
+    msgBatch: QueuedMessageRecord[],
+    loveBatch: QueuedLoveRecord[] = []
+  ): Promise<void> {
+    if (msgBatch.length === 0 && loveBatch.length === 0) return;
+
     await withTransaction(async (client) => {
-      const msgValues: unknown[] = [];
-      const msgTuples = batch.map((msg, idx) => {
+      if (msgBatch.length > 0) {
+        const msgValues: unknown[] = [];
+        const msgTuples = msgBatch.map((msg, idx) => {
         const base = idx * 22;
         msgValues.push(
           msg.id,
@@ -1033,7 +1319,7 @@ export class GlobalMessageBatcher {
         msgValues
       );
 
-      const withAttachments = batch.filter((m) => m.attachment !== null);
+      const withAttachments = msgBatch.filter((m) => m.attachment !== null);
       if (withAttachments.length > 0) {
         const attValues: unknown[] = [];
         const attTuples = withAttachments.map((msg, idx) => {
@@ -1089,7 +1375,7 @@ export class GlobalMessageBatcher {
       const statusValues: MessageStatusType[] = [];
       const statusUpdatedAts: Date[] = [];
 
-      for (const msg of batch) {
+      for (const msg of msgBatch) {
         for (const [userId, status] of msg.recipientStatuses.entries()) {
           statusMsgIds.push(msg.id);
           statusUserIds.push(userId);
@@ -1118,7 +1404,7 @@ export class GlobalMessageBatcher {
 
       const reactionEntries: Array<{ messageId: string; userId: string; emoji: string }> = [];
       const starEntries: Array<{ userId: string; messageId: string }> = [];
-      for (const msg of batch) {
+      for (const msg of msgBatch) {
         for (const [uid, emoji] of msg.reactions.entries()) {
           reactionEntries.push({ messageId: msg.id, userId: uid, emoji });
         }
@@ -1160,7 +1446,90 @@ export class GlobalMessageBatcher {
           starValues
         );
       }
+      }
+
+      if (loveBatch.length > 0) {
+        const likes = loveBatch.filter((l) => l.reacted);
+        const unlikes = loveBatch.filter((l) => !l.reacted);
+
+        if (unlikes.length > 0) {
+          await client.query(
+            `DELETE FROM status_reactions sr
+             USING unnest($1::uuid[], $2::uuid[]) AS v(status_id, user_id)
+             WHERE sr.status_id = v.status_id
+               AND sr.user_id = v.user_id`,
+            [unlikes.map((u) => u.statusId), unlikes.map((u) => u.userId)]
+          );
+        }
+
+        if (likes.length > 0) {
+          await client.query(
+            `INSERT INTO status_reactions (status_id, user_id, reaction, created_at)
+             SELECT v.status_id, v.user_id, 'love', v.created_at
+             FROM unnest($1::uuid[], $2::uuid[], $3::timestamptz[])
+               AS v(status_id, user_id, created_at)
+             WHERE EXISTS (
+               SELECT 1 FROM user_statuses s
+               WHERE s.id = v.status_id AND s.deleted_at IS NULL
+             )
+             AND EXISTS (
+               SELECT 1 FROM users u WHERE u.id = v.user_id
+             )
+             ON CONFLICT (status_id, user_id) DO NOTHING`,
+            [
+              likes.map((l) => l.statusId),
+              likes.map((l) => l.userId),
+              likes.map((l) => l.createdAt),
+            ]
+          );
+        }
+      }
     });
+  }
+
+  getPendingLoveForStatus(statusId: string): QueuedLoveRecord[] {
+    if (this.loveQueue.size === 0) return [];
+    const items: QueuedLoveRecord[] = [];
+    for (const love of this.loveQueue.values()) {
+      if (love.statusId === statusId) {
+        items.push(love);
+      }
+    }
+    return items;
+  }
+
+  getPendingLoveForStatusIds(statusIds: string[]): QueuedLoveRecord[] {
+    if (this.loveQueue.size === 0 || statusIds.length === 0) return [];
+    const wanted = new Set(statusIds);
+    const items: QueuedLoveRecord[] = [];
+    for (const love of this.loveQueue.values()) {
+      if (wanted.has(love.statusId)) {
+        items.push(love);
+      }
+    }
+    return items;
+  }
+
+  removeLoveForStatus(statusId: string): number {
+    if (this.loveQueue.size === 0) return 0;
+    let removed = 0;
+    for (const [key, love] of this.loveQueue.entries()) {
+      if (
+        love.statusId === statusId &&
+        this.activeLoveBatchSeq.get(key) !== love.seq
+      ) {
+        this.loveQueue.delete(key);
+        removed += 1;
+      }
+    }
+    if (removed > 0) {
+      this.recalculateQueueBytes();
+      if (this.getTotalPendingCount() === 0) {
+        this.clearFlushTimer();
+        this.clearRetryTimer();
+      }
+    }
+    return removed;
   }
 
   findByClientMessageId(
@@ -1428,6 +1797,7 @@ export class GlobalMessageBatcher {
     this.clearFlushTimer();
     this.clearRetryTimer();
     this.queue = [];
+    this.loveQueue.clear();
     this.totalQueueBytes = 0;
     this.reservedCount = 0;
     this.reservedBytes = 0;
@@ -1435,6 +1805,7 @@ export class GlobalMessageBatcher {
     this.activeShutdownPromise = null;
     this.activeBatchIds = new Set();
     this.activeConversationIds = new Set();
+    this.activeLoveBatchSeq.clear();
     this.activeSendOperations.clear();
     if (this.sendIdleWaiters.length > 0) {
       const waiters = this.sendIdleWaiters;
@@ -1444,6 +1815,9 @@ export class GlobalMessageBatcher {
       }
     }
     this.inFlightClientMessages.clear();
+    this.loveLocks.clear();
+    this.deletedStatusIds.clear();
+    this.nextLoveSeq = 0;
     this.consecutiveFailures = 0;
     this.shuttingDown = false;
     this.lastTimestampMs = 0;

@@ -67,6 +67,20 @@ const mockState = {
   committedQuotaUpdates: 0,
   rolledBackTransactions: 0,
   failOnQuotaUpdate: false,
+  storedPosts: new Map<
+    string,
+    { id: string; user_id: string; text_content: string; created_at: Date; deleted_at: Date | null }
+  >(),
+  storedPostReactions: new Map<string, { status_id: string; user_id: string }>(),
+  loveInsertCalls: 0,
+  loveDeleteCalls: 0,
+  failNextNotificationInserts: 0,
+  storedNotifications: [] as Array<{
+    id: string;
+    recipient_id: string;
+    actor_id: string;
+    status_id: string;
+  }>,
 };
 
 function resetMockState(): void {
@@ -98,6 +112,12 @@ function resetMockState(): void {
   mockState.committedQuotaUpdates = 0;
   mockState.rolledBackTransactions = 0;
   mockState.failOnQuotaUpdate = false;
+  mockState.storedPosts.clear();
+  mockState.storedPostReactions.clear();
+  mockState.loveInsertCalls = 0;
+  mockState.loveDeleteCalls = 0;
+  mockState.failNextNotificationInserts = 0;
+  mockState.storedNotifications = [];
 }
 
 function makePgError(message: string, code: string, constraint?: string): Error {
@@ -495,6 +515,237 @@ async function dispatchSql(sql: string, params: unknown[] = []) {
     };
   }
 
+  if (n.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id") && n.includes("WHERE s.id = $1")) {
+    const statusId = String(params[0]);
+    const viewerId = params.length >= 2 ? String(params[1]) : undefined;
+    const post = mockState.storedPosts.get(statusId);
+    if (!post || post.deleted_at) return { rows: [] };
+    let reactionCount = 0;
+    let reactedByMe = false;
+    for (const r of mockState.storedPostReactions.values()) {
+      if (r.status_id === statusId) {
+        reactionCount += 1;
+        if (viewerId && r.user_id === viewerId) reactedByMe = true;
+      }
+    }
+    return {
+      rows: [
+        {
+          id: post.id,
+          user_id: post.user_id,
+          type: "text",
+          text_content: post.text_content,
+          background_color: "#000000",
+          image_public_id: null,
+          image_url: null,
+          image_mime_type: null,
+          image_byte_size: null,
+          video_public_id: null,
+          video_preview_public_id: null,
+          video_url: null,
+          video_mime_type: null,
+          video_byte_size: null,
+          video_duration_seconds: null,
+          video_width: null,
+          video_height: null,
+          audio_public_id: null,
+          audio_url: null,
+          audio_mime_type: null,
+          audio_byte_size: null,
+          audio_duration_seconds: null,
+          audio_waveform: null,
+          visibility: "public",
+          expires_at: null,
+          created_at: post.created_at,
+          author_name: "Author",
+          author_username: "author",
+          author_avatar_url: null,
+          author_is_verified: false,
+          author_verified_until: null,
+          reaction_count: reactionCount,
+          comment_count: 0,
+          view_count: 0,
+          reacted_by_me: reactedByMe,
+        },
+      ],
+    };
+  }
+
+  if (n.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id") && n.includes("ORDER BY s.created_at DESC")) {
+    const viewerId = params.length >= 3 ? String(params[2]) : undefined;
+    const rows = Array.from(mockState.storedPosts.values())
+      .filter((p) => !p.deleted_at)
+      .sort((a, b) => b.created_at.getTime() - a.created_at.getTime())
+      .map((post) => {
+        let reactionCount = 0;
+        let reactedByMe = false;
+        for (const r of mockState.storedPostReactions.values()) {
+          if (r.status_id === post.id) {
+            reactionCount += 1;
+            if (viewerId && r.user_id === viewerId) reactedByMe = true;
+          }
+        }
+        return {
+          id: post.id,
+          user_id: post.user_id,
+          type: "text",
+          text_content: post.text_content,
+          background_color: "#000000",
+          image_public_id: null,
+          image_url: null,
+          image_mime_type: null,
+          image_byte_size: null,
+          video_public_id: null,
+          video_preview_public_id: null,
+          video_url: null,
+          video_mime_type: null,
+          video_byte_size: null,
+          video_duration_seconds: null,
+          video_width: null,
+          video_height: null,
+          audio_public_id: null,
+          audio_url: null,
+          audio_mime_type: null,
+          audio_byte_size: null,
+          audio_duration_seconds: null,
+          audio_waveform: null,
+          visibility: "public",
+          expires_at: null,
+          created_at: post.created_at,
+          author_name: "Author",
+          author_username: "author",
+          author_avatar_url: null,
+          author_is_verified: false,
+          author_verified_until: null,
+          reaction_count: reactionCount,
+          comment_count: 0,
+          view_count: 0,
+          reacted_by_me: reactedByMe,
+        };
+      });
+    return { rows };
+  }
+
+  if (n.startsWith("SELECT COUNT(*)::text AS total FROM user_statuses")) {
+    return {
+      rows: [
+        {
+          total: String(
+            Array.from(mockState.storedPosts.values()).filter((p) => !p.deleted_at)
+              .length
+          ),
+        },
+      ],
+    };
+  }
+
+  if (n.startsWith("SELECT status_id, user_id FROM status_reactions WHERE status_id = ANY")) {
+    const sIds = new Set((params[0] as string[]) ?? []);
+    const uIds = new Set((params[1] as string[]) ?? []);
+    const rows = Array.from(mockState.storedPostReactions.values()).filter(
+      (r) => sIds.has(r.status_id) && uIds.has(r.user_id)
+    );
+    return { rows };
+  }
+
+  if (n.startsWith("INSERT INTO status_reactions")) {
+    if (mockState.holdNextInsert) {
+      mockState.holdNextInsert = false;
+      mockState.insertStartedPromiseResolve?.();
+      mockState.insertStartedPromiseResolve = null;
+      await new Promise<void>((resolve) => {
+        mockState.deferredInsertResolve = resolve;
+      });
+    }
+    mockState.loveInsertCalls += 1;
+    if (mockState.failNextInserts > 0) {
+      mockState.failNextInserts -= 1;
+      throw new Error("Simulated PostgreSQL love insert error");
+    }
+    const statusIds = (params[0] as string[]) ?? [];
+    const userIds = (params[1] as string[]) ?? [];
+    let inserted = 0;
+    for (let i = 0; i < statusIds.length; i++) {
+      const sid = statusIds[i];
+      const uid = userIds[i];
+      const post = mockState.storedPosts.get(sid);
+      if (!post || post.deleted_at) continue;
+      const key = `${sid}:${uid}`;
+      if (!mockState.storedPostReactions.has(key)) {
+        mockState.storedPostReactions.set(key, { status_id: sid, user_id: uid });
+        inserted += 1;
+      }
+    }
+    return { rows: [], rowCount: inserted };
+  }
+
+  if (n.startsWith("DELETE FROM status_reactions sr USING")) {
+    if (mockState.holdNextInsert) {
+      mockState.holdNextInsert = false;
+      mockState.insertStartedPromiseResolve?.();
+      mockState.insertStartedPromiseResolve = null;
+      await new Promise<void>((resolve) => {
+        mockState.deferredInsertResolve = resolve;
+      });
+    }
+    mockState.loveDeleteCalls += 1;
+    if (mockState.failNextInserts > 0) {
+      mockState.failNextInserts -= 1;
+      throw new Error("Simulated PostgreSQL love delete error");
+    }
+    const statusIds = (params[0] as string[]) ?? [];
+    const userIds = (params[1] as string[]) ?? [];
+    let removed = 0;
+    for (let i = 0; i < statusIds.length; i++) {
+      if (mockState.storedPostReactions.delete(`${statusIds[i]}:${userIds[i]}`)) {
+        removed += 1;
+      }
+    }
+    return { rows: [], rowCount: removed };
+  }
+
+  if (n.startsWith("SELECT id, user_id, image_public_id") && n.includes("FROM user_statuses WHERE id = $1")) {
+    const p = mockState.storedPosts.get(String(params[0]));
+    return { rows: p ? [p] : [] };
+  }
+
+  if (n.startsWith("UPDATE user_statuses SET deleted_at = NOW() WHERE id = $1")) {
+    const p = mockState.storedPosts.get(String(params[0]));
+    if (p && p.user_id === String(params[1])) {
+      p.deleted_at = new Date();
+    }
+    return { rows: [] };
+  }
+
+  if (n.startsWith("INSERT INTO notifications")) {
+    if (mockState.failNextNotificationInserts > 0) {
+      mockState.failNextNotificationInserts -= 1;
+      throw new Error("Simulated notification DB error");
+    }
+    const recipientId = String(params[0]);
+    const actorId = String(params[1]);
+    const statusId = String(params[2]);
+    const post = mockState.storedPosts.get(statusId);
+    if (!post || post.deleted_at) {
+      return { rows: [] };
+    }
+    const duplicateUnread = mockState.storedNotifications.some(
+      (nt) =>
+        nt.recipient_id === recipientId &&
+        nt.actor_id === actorId &&
+        nt.status_id === statusId
+    );
+    if (duplicateUnread) return { rows: [] };
+    const id = crypto.randomUUID();
+    mockState.storedNotifications.push({
+      id,
+      recipient_id: recipientId,
+      actor_id: actorId,
+      status_id: statusId,
+    });
+    return { rows: [{ id, created_at: new Date() }] };
+  }
+
   return { rows: [], rowCount: 0 };
 }
 
@@ -561,6 +812,7 @@ vi.mock("../src/modules/notifications/push.service", () => ({
 
 import {
   beginMessageBatchShutdown,
+  estimateQueuedLoveBytes,
   estimateQueuedMessageBytes,
   flushMessageBatch,
   flushMessageBatchOnShutdown,
@@ -583,6 +835,12 @@ import {
   starMessage,
   toggleMessageReaction,
 } from "../src/modules/messages/messages.service";
+import {
+  deleteOwnStatus,
+  getStatusById,
+  listPublicStatuses,
+  toggleStatusLoveReaction,
+} from "../src/modules/statuses/statuses.service";
 import { listUserConversations } from "../src/modules/conversations/conversations.service";
 import { createAttachmentUploadToken } from "../src/modules/messages/cloudinary.service";
 import { buildSocketErrorAck } from "../src/sockets/socket.events";
@@ -1732,5 +1990,407 @@ describe("Global In-Memory Message Batcher", () => {
 
     // Shutdown completes immediately since zero operations remain in-flight
     expect(await flushMessageBatchOnShutdown(5_000)).toBe(true);
+  });
+
+  describe("Shared Love (Like/Unlike) Batching & Coalescing", () => {
+    it("batches Like and Unlike, preserves immediate Socket.IO/read counts before flush, and flushes accurately", async () => {
+      const statusId = "00000000-0000-4000-8000-000000000a01";
+      mockState.storedPosts.set(statusId, {
+        id: statusId,
+        user_id: "author-1",
+        text_content: "Love batch post",
+        created_at: new Date(),
+        deleted_at: null,
+      });
+
+      const likeRes = await toggleStatusLoveReaction(statusId, "user-1", true);
+      expect(likeRes).toEqual({ statusId, reactionCount: 1, reactedByMe: true });
+      // No status_reactions DB write occurred yet
+      expect(mockState.loveInsertCalls).toBe(0);
+      expect(mockState.storedPostReactions.size).toBe(0);
+      expect(messageBatcher.getLoveQueueLength()).toBe(1);
+
+      // Socket.IO event delivered immediately
+      const sockEv = mockState.emittedSocketEvents.find(
+        (e) => e.event === "status:reaction:updated"
+      );
+      expect(sockEv?.payload).toMatchObject({
+        statusId,
+        reactionCount: 1,
+        userId: "user-1",
+        reacted: true,
+      });
+
+      // API reads before PostgreSQL flush see exact pending count & state
+      const readBeforeFlush = await getStatusById(statusId, "user-1");
+      expect(readBeforeFlush.reactionCount).toBe(1);
+      expect(readBeforeFlush.reactedByMe).toBe(true);
+
+      const listBeforeFlush = await listPublicStatuses({}, "user-2");
+      expect(listBeforeFlush.items[0].reactionCount).toBe(1);
+      expect(listBeforeFlush.items[0].reactedByMe).toBe(false);
+
+      // Flush persists the Like to DB
+      expect(await flushMessageBatch()).toBe(true);
+      expect(mockState.loveInsertCalls).toBe(1);
+      expect(mockState.storedPostReactions.has(`${statusId}:user-1`)).toBe(true);
+      expect(messageBatcher.getLoveQueueLength()).toBe(0);
+
+      // Unlike queues deletion, reflects 0 immediately in API reads, and deletes on flush
+      const unlikeRes = await toggleStatusLoveReaction(statusId, "user-1", false);
+      expect(unlikeRes).toEqual({ statusId, reactionCount: 0, reactedByMe: false });
+      expect((await getStatusById(statusId, "user-1")).reactionCount).toBe(0);
+      expect(mockState.storedPostReactions.has(`${statusId}:user-1`)).toBe(true);
+
+      expect(await flushMessageBatch()).toBe(true);
+      expect(mockState.loveDeleteCalls).toBe(1);
+      expect(mockState.storedPostReactions.has(`${statusId}:user-1`)).toBe(false);
+    });
+
+    it("coalesces Like -> Unlike -> Like into one entry, persists only final Like, and preserves 5-minute timer", async () => {
+      const statusId = "00000000-0000-4000-8000-000000000a02";
+      mockState.storedPosts.set(statusId, {
+        id: statusId,
+        user_id: "author-1",
+        text_content: "Coalesce post",
+        created_at: new Date(),
+        deleted_at: null,
+      });
+
+      const r1 = await toggleStatusLoveReaction(statusId, "user-1", true);
+      expect(r1).toEqual({ statusId, reactionCount: 1, reactedByMe: true });
+
+      // Advance 2 minutes, then Unlike -> Like
+      await vi.advanceTimersByTimeAsync(120_000);
+      const r2 = await toggleStatusLoveReaction(statusId, "user-1", false);
+      expect(r2).toEqual({ statusId, reactionCount: 0, reactedByMe: false });
+      const r3 = await toggleStatusLoveReaction(statusId, "user-1", true);
+      expect(r3).toEqual({ statusId, reactionCount: 1, reactedByMe: true });
+
+      // Repeated Like remains idempotent
+      const r4 = await toggleStatusLoveReaction(statusId, "user-1", true);
+      expect(r4).toEqual({ statusId, reactionCount: 1, reactedByMe: true });
+
+      expect(messageBatcher.getLoveQueueLength()).toBe(1);
+      expect(mockState.loveInsertCalls).toBe(0);
+      expect(mockState.loveDeleteCalls).toBe(0);
+
+      // Original 5-minute timer finishes at 300s total (180s left) and persists only the final Like
+      await vi.advanceTimersByTimeAsync(MESSAGE_BATCH_TIMEOUT_MS - 120_000);
+      await flushMicrotasks();
+
+      expect(mockState.loveInsertCalls).toBe(1);
+      expect(mockState.loveDeleteCalls).toBe(0);
+      expect(mockState.storedPostReactions.has(`${statusId}:user-1`)).toBe(true);
+      expect(messageBatcher.getTotalPendingCount()).toBe(0);
+    });
+
+    it("handles multiple users liking the same post, concurrent requests, and changes during active flush", async () => {
+      const statusId = "00000000-0000-4000-8000-000000000a03";
+      mockState.storedPosts.set(statusId, {
+        id: statusId,
+        user_id: "author-1",
+        text_content: "Multi user post",
+        created_at: new Date(),
+        deleted_at: null,
+      });
+
+      // Concurrent likes from 5 users + repeated concurrent toggles on user-1
+      await Promise.all([
+        toggleStatusLoveReaction(statusId, "user-1"), // -> true
+        toggleStatusLoveReaction(statusId, "user-1"), // -> false
+        toggleStatusLoveReaction(statusId, "user-1"), // -> true
+        toggleStatusLoveReaction(statusId, "user-2", true),
+        toggleStatusLoveReaction(statusId, "user-3", true),
+        toggleStatusLoveReaction(statusId, "user-4", true),
+        toggleStatusLoveReaction(statusId, "user-5", true),
+      ]);
+
+      expect(messageBatcher.getLoveQueueLength()).toBe(5);
+      const readMid = await getStatusById(statusId, "user-1");
+      expect(readMid.reactionCount).toBe(5);
+      expect(readMid.reactedByMe).toBe(true);
+
+      // Hold flush of the 5 Likes while user-2 concurrently Unlikes
+      mockState.holdNextInsert = true;
+      let notifyStarted!: () => void;
+      const insertStarted = new Promise<void>((resolve) => {
+        notifyStarted = resolve;
+      });
+      mockState.insertStartedPromiseResolve = notifyStarted;
+
+      const flushPromise = flushMessageBatch();
+      await insertStarted;
+
+      const midFlushUnlike = await toggleStatusLoveReaction(statusId, "user-2", false);
+      expect(midFlushUnlike).toEqual({ statusId, reactionCount: 4, reactedByMe: false });
+
+      mockState.deferredInsertResolve?.();
+      expect(await flushPromise).toBe(true);
+
+      // The newer user-2 Unlike must NOT be lost when the first flush finished
+      expect(messageBatcher.getLoveQueueLength()).toBe(1);
+      expect((await getStatusById(statusId, "user-2")).reactionCount).toBe(4);
+      expect((await getStatusById(statusId, "user-2")).reactedByMe).toBe(false);
+
+      expect(await flushMessageBatch()).toBe(true);
+      expect(messageBatcher.getLoveQueueLength()).toBe(0);
+      expect((await getStatusById(statusId, "user-2")).reactionCount).toBe(4);
+      expect((await getStatusById(statusId, "user-1")).reactionCount).toBe(4);
+      expect((await getStatusById(statusId, "user-1")).reactedByMe).toBe(true);
+    });
+
+    it("shares 100 combined pending threshold across Messages and Love with separate DB persistence", async () => {
+      const convId = "00000000-0000-4000-8000-000000000a04";
+      const statusId = "00000000-0000-4000-8000-000000000a05";
+      mockState.storedPosts.set(statusId, {
+        id: statusId,
+        user_id: "author-1",
+        text_content: "Shared 100 threshold",
+        created_at: new Date(),
+        deleted_at: null,
+      });
+
+      // 60 messages + 39 loves = 99 total -> must NOT immediately flush
+      for (let i = 0; i < 60; i++) {
+        await sendMessage(convId, "user-1", { content: `msg-${i}` });
+      }
+      for (let i = 0; i < 39; i++) {
+        await toggleStatusLoveReaction(statusId, `liker-${i}`, true);
+      }
+
+      expect(messageBatcher.getQueueLength()).toBe(60);
+      expect(messageBatcher.getLoveQueueLength()).toBe(39);
+      expect(messageBatcher.getTotalPendingCount()).toBe(99);
+      expect(mockState.bulkInsertCalls).toHaveLength(0);
+      expect(mockState.loveInsertCalls).toBe(0);
+
+      // 100th combined item (a Love) triggers one flush persisting both separately
+      await toggleStatusLoveReaction(statusId, "liker-39", true);
+      await flushMicrotasks();
+
+      expect(mockState.bulkInsertCalls).toHaveLength(1);
+      expect(mockState.bulkInsertCalls[0].rowCount).toBe(60);
+      expect(mockState.loveInsertCalls).toBe(1);
+      expect(messageBatcher.getTotalPendingCount()).toBe(0);
+      expect((await getStatusById(statusId, "liker-39")).reactionCount).toBe(40);
+    });
+
+    it("enforces shared byte capacity, 80% early flush, DB retry backoff, and safe shutdown for Love ops", async () => {
+      const sampleLoveBytes = estimateQueuedLoveBytes({
+        statusId: "00000000-0000-4000-8000-000000000a06",
+        userId: "u-00",
+        reacted: true,
+      });
+      expect(sampleLoveBytes).toBeGreaterThan(256);
+
+      // 1. Byte capacity & 80% early flush threshold with Love items
+      const smallByteBatcher = new GlobalMessageBatcher({
+        batchSize: MESSAGE_BATCH_SIZE,
+        flushTimeoutMs: MESSAGE_BATCH_TIMEOUT_MS,
+        maxQueueSize: 2_000,
+        maxQueueBytes: sampleLoveBytes * 5, // 80% = 4 items
+      });
+      for (let i = 0; i < 3; i++) {
+        smallByteBatcher.enqueueLove({
+          statusId: "00000000-0000-4000-8000-000000000a06",
+          userId: `u-0${i}`,
+          reacted: true,
+        });
+      }
+      await flushMicrotasks();
+      expect(mockState.loveInsertCalls).toBe(0);
+      expect(smallByteBatcher.getLoveQueueLength()).toBe(3);
+
+      // 4th Love reaches 80% byte threshold -> triggers early flush
+      smallByteBatcher.enqueueLove({
+        statusId: "00000000-0000-4000-8000-000000000a06",
+        userId: "u-03",
+        reacted: true,
+      });
+      await smallByteBatcher.waitForActiveFlush();
+      expect(mockState.loveInsertCalls).toBe(1);
+      expect(smallByteBatcher.getLoveQueueLength()).toBe(0);
+      expect(smallByteBatcher.getQueueBytes()).toBe(0);
+
+      // Overload test: failed flush retains items; 6th unique Love throws 503 while existing key coalesces
+      mockState.failNextInserts = 1;
+      for (let i = 0; i < 5; i++) {
+        smallByteBatcher.enqueueLove({
+          statusId: "00000000-0000-4000-8000-000000000a06",
+          userId: `ov-${i}`,
+          reacted: true,
+        });
+      }
+      await smallByteBatcher.waitForActiveFlush();
+      expect(smallByteBatcher.getLoveQueueLength()).toBe(5);
+      expect(smallByteBatcher.getQueueBytes()).toBe(sampleLoveBytes * 5);
+
+      expect(() =>
+        smallByteBatcher.enqueueLove({
+          statusId: "00000000-0000-4000-8000-000000000a06",
+          userId: "ov-new",
+          reacted: true,
+        })
+      ).toThrowError(
+        expect.objectContaining({
+          statusCode: 503,
+          code: "MESSAGE_QUEUE_OVERLOADED",
+        })
+      );
+
+      // Coalescing existing key succeeds even at cap
+      const coalesced = smallByteBatcher.enqueueLove({
+        statusId: "00000000-0000-4000-8000-000000000a06",
+        userId: "ov-0",
+        reacted: false,
+      });
+      expect(coalesced.reacted).toBe(false);
+
+      // Retry timer flushes retained items after backoff
+      await vi.advanceTimersByTimeAsync(1_000);
+      await smallByteBatcher.waitForActiveFlush();
+      expect(smallByteBatcher.getLoveQueueLength()).toBe(0);
+      expect(smallByteBatcher.getQueueBytes()).toBe(0);
+      smallByteBatcher.resetForTests();
+
+      // 2. Shutdown waits for in-flight Love op and rejects new Love requests
+      const statusId = "00000000-0000-4000-8000-000000000a07";
+      mockState.storedPosts.set(statusId, {
+        id: statusId,
+        user_id: "author-1",
+        text_content: "Shutdown love post",
+        created_at: new Date(),
+        deleted_at: null,
+      });
+
+      let enteredLookup = false;
+      let releaseLookup!: () => void;
+      const lookupGate = new Promise<void>((resolve) => {
+        releaseLookup = resolve;
+      });
+      mockState.onQueryHook = async (sql) => {
+        if (sql.includes("FROM user_statuses s") && !enteredLookup) {
+          enteredLookup = true;
+          await lookupGate;
+        }
+      };
+
+      const inFlightLove = toggleStatusLoveReaction(statusId, "user-1", true);
+      for (let i = 0; i < 15 && !enteredLookup; i++) {
+        await Promise.resolve();
+      }
+      expect(enteredLookup).toBe(true);
+      expect(messageBatcher.getInFlightSendCount()).toBe(1);
+
+      const shutdownPromise = flushMessageBatchOnShutdown(5_000);
+
+      // New Love requests during shutdown reject with 503 SERVER_SHUTTING_DOWN
+      await expect(
+        toggleStatusLoveReaction(statusId, "user-2", true)
+      ).rejects.toMatchObject({
+        statusCode: 503,
+        code: "SERVER_SHUTTING_DOWN",
+      });
+
+      mockState.onQueryHook = null;
+      releaseLookup();
+      const completedLove = await inFlightLove;
+      expect(completedLove).toEqual({
+        statusId,
+        reactionCount: 1,
+        reactedByMe: true,
+      });
+      expect(await shutdownPromise).toBe(true);
+      expect(mockState.storedPostReactions.has(`${statusId}:user-1`)).toBe(true);
+      expect(messageBatcher.getLoveQueueLength()).toBe(0);
+    });
+
+    it("keeps RAM and notifications consistent on notification DB failure and retries cleanly without duplicates", async () => {
+      const statusId = "00000000-0000-4000-8000-000000000a08";
+      mockState.storedPosts.set(statusId, {
+        id: statusId,
+        user_id: "author-1",
+        text_content: "Notification retry post",
+        created_at: new Date(),
+        deleted_at: null,
+      });
+
+      // Simulated notification insert failure must NOT leave Like queued in RAM
+      mockState.failNextNotificationInserts = 1;
+      await expect(
+        toggleStatusLoveReaction(statusId, "user-1", true)
+      ).rejects.toThrow("Simulated notification DB error");
+
+      expect(messageBatcher.getLoveQueueLength()).toBe(0);
+      expect(messageBatcher.getReservedCount()).toBe(0);
+      expect(messageBatcher.getReservedBytes()).toBe(0);
+      expect(messageBatcher.getInFlightSendCount()).toBe(0);
+      expect(mockState.storedNotifications).toHaveLength(0);
+      expect((await getStatusById(statusId, "user-1")).reactedByMe).toBe(false);
+
+      // Client retry succeeds and creates the notification once
+      const retryRes = await toggleStatusLoveReaction(statusId, "user-1", true);
+      expect(retryRes).toEqual({ statusId, reactionCount: 1, reactedByMe: true });
+      expect(mockState.storedNotifications).toHaveLength(1);
+      expect(messageBatcher.getLoveQueueLength()).toBe(1);
+
+      // Unlike -> Like while unread must not create a duplicate notification
+      await toggleStatusLoveReaction(statusId, "user-1", false);
+      const relike = await toggleStatusLoveReaction(statusId, "user-1", true);
+      expect(relike).toEqual({ statusId, reactionCount: 1, reactedByMe: true });
+      expect(mockState.storedNotifications).toHaveLength(1);
+
+      expect(await flushMessageBatch()).toBe(true);
+      expect(mockState.storedPostReactions.has(`${statusId}:user-1`)).toBe(true);
+    });
+
+    it("prevents orphan notifications and reactions during concurrent Like and status deletion", async () => {
+      const statusId = "00000000-0000-4000-8000-000000000a09";
+      mockState.storedPosts.set(statusId, {
+        id: statusId,
+        user_id: "author-1",
+        text_content: "Concurrent delete race post",
+        created_at: new Date(),
+        deleted_at: null,
+      });
+
+      // Pause an in-flight Like right as it attempts notification INSERT
+      let notifEntered = false;
+      let releaseNotifGate!: () => void;
+      const notifGate = new Promise<void>((resolve) => {
+        releaseNotifGate = resolve;
+      });
+      mockState.onQueryHook = async (sql) => {
+        if (sql.startsWith("INSERT INTO notifications") && !notifEntered) {
+          notifEntered = true;
+          await notifGate;
+        }
+      };
+
+      const likePromise = toggleStatusLoveReaction(statusId, "user-2", true);
+      for (let i = 0; i < 15 && !notifEntered; i++) {
+        await Promise.resolve();
+      }
+      expect(notifEntered).toBe(true);
+
+      // Author deletes the status concurrently while Like is paused mid-flight
+      await deleteOwnStatus(statusId, "author-1");
+
+      // Resume in-flight Like -> must see deleted status, reject 404, leave 0 notifications & 0 reactions
+      mockState.onQueryHook = null;
+      releaseNotifGate();
+      await expect(likePromise).rejects.toMatchObject({
+        statusCode: 404,
+        code: "STATUS_NOT_FOUND",
+      });
+
+      expect(mockState.storedNotifications).toHaveLength(0);
+      expect(messageBatcher.getLoveQueueLength()).toBe(0);
+      expect(messageBatcher.getReservedCount()).toBe(0);
+      expect(messageBatcher.getInFlightSendCount()).toBe(0);
+      expect(await flushMessageBatch()).toBe(true);
+      expect(mockState.storedPostReactions.size).toBe(0);
+    });
   });
 });

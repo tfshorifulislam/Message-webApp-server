@@ -2,7 +2,9 @@ import type { PoolClient } from "pg";
 import { pool, query, withTransaction } from "../../config/database";
 import { AppError } from "../../utils/app-error";
 import {
+  applyPendingLoveOverlay,
   mapAndSignStatusRow,
+  runWithLoveReadConsistency,
   type StatusRow,
 } from "../statuses/statuses.service";
 import type { StatusType } from "../statuses/statuses.types";
@@ -576,55 +578,59 @@ export async function listMyEligiblePosts(
   pagination: { page: number; limit: number; total: number; totalPages: number };
 }> {
   const offset = (page - 1) * limit;
-  const [res, countRes] = await Promise.all([
-    query<StatusRow & { reacted_by_me: boolean; has_live_campaign: boolean }>(
-      `SELECT
-         s.id, s.user_id, s.type, s.text_content, s.background_color,
-         s.image_public_id, s.image_url, s.image_mime_type,
-         s.image_byte_size, s.video_public_id, s.video_preview_public_id, s.video_url,
-         s.video_mime_type, s.video_byte_size, s.video_duration_seconds,
-         s.video_width, s.video_height, s.audio_public_id, s.audio_url,
-         s.audio_mime_type, s.audio_byte_size, s.audio_duration_seconds,
-         s.audio_waveform, s.visibility, s.view_count, s.created_at,
-         u.name AS author_name, u.username AS author_username,
-         u.avatar_url AS author_avatar_url,
-         (SELECT COUNT(*)::int FROM status_reactions sr
-          WHERE sr.status_id = s.id) AS reaction_count,
-         EXISTS (SELECT 1 FROM status_reactions sr2
-                 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me,
-         EXISTS (SELECT 1 FROM ad_campaigns c
-                 WHERE c.post_id = s.id
-                   AND c.status IN ('pending', 'active', 'paused'))
-           AS has_live_campaign
-       FROM user_statuses s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.user_id = $1 AND s.deleted_at IS NULL
-         AND s.visibility = 'public'
-       ORDER BY s.created_at DESC
-       LIMIT $2 OFFSET $3`,
-      [userId, limit, offset]
-    ),
-    query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM user_statuses
-       WHERE user_id = $1 AND deleted_at IS NULL AND visibility = 'public'`,
-      [userId]
-    ),
-  ]);
-  const total = Number(countRes.rows[0]?.count ?? 0);
-  return {
-    items: await Promise.all(
+  return runWithLoveReadConsistency(async () => {
+    const [res, countRes] = await Promise.all([
+      query<StatusRow & { reacted_by_me: boolean; has_live_campaign: boolean }>(
+        `SELECT
+           s.id, s.user_id, s.type, s.text_content, s.background_color,
+           s.image_public_id, s.image_url, s.image_mime_type,
+           s.image_byte_size, s.video_public_id, s.video_preview_public_id, s.video_url,
+           s.video_mime_type, s.video_byte_size, s.video_duration_seconds,
+           s.video_width, s.video_height, s.audio_public_id, s.audio_url,
+           s.audio_mime_type, s.audio_byte_size, s.audio_duration_seconds,
+           s.audio_waveform, s.visibility, s.view_count, s.created_at,
+           u.name AS author_name, u.username AS author_username,
+           u.avatar_url AS author_avatar_url,
+           (SELECT COUNT(*)::int FROM status_reactions sr
+            WHERE sr.status_id = s.id) AS reaction_count,
+           EXISTS (SELECT 1 FROM status_reactions sr2
+                   WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me,
+           EXISTS (SELECT 1 FROM ad_campaigns c
+                   WHERE c.post_id = s.id
+                     AND c.status IN ('pending', 'active', 'paused'))
+             AS has_live_campaign
+         FROM user_statuses s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.user_id = $1 AND s.deleted_at IS NULL
+           AND s.visibility = 'public'
+         ORDER BY s.created_at DESC
+         LIMIT $2 OFFSET $3`,
+        [userId, limit, offset]
+      ),
+      query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM user_statuses
+         WHERE user_id = $1 AND deleted_at IS NULL AND visibility = 'public'`,
+        [userId]
+      ),
+    ]);
+    const total = Number(countRes.rows[0]?.count ?? 0);
+    const mapped = await Promise.all(
       res.rows.map(async (row) => ({
         ...(await mapAndSignStatusRow(row)),
         hasLiveCampaign: Boolean(row.has_live_campaign),
       }))
-    ),
-    pagination: {
-      page,
-      limit,
-      total,
-      totalPages: total === 0 ? 0 : Math.ceil(total / limit),
-    },
-  };
+    );
+    const items = await applyPendingLoveOverlay(mapped, userId);
+    return {
+      items,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: total === 0 ? 0 : Math.ceil(total / limit),
+      },
+    };
+  });
 }
 
 /* ------------------------------------------------------------------ */

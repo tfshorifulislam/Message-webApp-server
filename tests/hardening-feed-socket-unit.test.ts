@@ -50,6 +50,7 @@ vi.mock("../src/modules/messages/cloudinary.service", () => ({
 
 vi.mock("../src/modules/ads/ads.service", () => ({
   fetchSponsoredCandidates: vi.fn(async () => []),
+  SPONSORED_PER_PAGE: 1,
 }));
 
 vi.mock("../src/sockets/io", () => ({
@@ -59,6 +60,8 @@ vi.mock("../src/sockets/io", () => ({
   }),
 }));
 
+import { messageBatcher } from "../src/modules/messages/message-batcher";
+import { fetchSponsoredCandidates } from "../src/modules/ads/ads.service";
 import { getPersonalizedFeed } from "../src/modules/feed/feed.service";
 import {
   canAccessStatusRoom,
@@ -144,11 +147,132 @@ describe("Hardening: Feed Media Signing Optimization", () => {
     // Only the 3 returned items should have their media URLs signed!
     expect(mockGetWorkerFileUrl).toHaveBeenCalledTimes(3);
   });
+
+  it("retries organic and sponsored feed reads when a Love batch flush completes mid-fetch", async () => {
+    messageBatcher.resetForTests();
+
+    const organicId = "00000000-0000-4000-8000-00000000f001";
+    const sponsoredId = "00000000-0000-4000-8000-00000000f002";
+
+    const makeRow = (id: string, userId: string, count: number, reacted: boolean) => ({
+      id,
+      user_id: userId,
+      type: "text",
+      text_content: `Post ${id}`,
+      background_color: "#000000",
+      image_public_id: null,
+      image_url: null,
+      image_mime_type: null,
+      image_byte_size: null,
+      video_public_id: null,
+      video_preview_public_id: null,
+      video_url: null,
+      video_mime_type: null,
+      video_byte_size: null,
+      video_duration_seconds: null,
+      video_width: null,
+      video_height: null,
+      audio_public_id: null,
+      audio_url: null,
+      audio_mime_type: null,
+      audio_byte_size: null,
+      audio_duration_seconds: null,
+      audio_waveform: null,
+      visibility: "public",
+      expires_at: null,
+      created_at: new Date(),
+      author_name: "Author",
+      author_username: "author",
+      author_avatar_url: null,
+      author_verified_until: null,
+      reaction_count: count,
+      comment_count: 0,
+      view_count: 0,
+      reacted_by_me: reacted,
+      is_mutual: false,
+    });
+
+    // Queue pending Likes on both organic and sponsored posts
+    messageBatcher.enqueueLove({
+      statusId: organicId,
+      userId: "viewer-1",
+      reacted: true,
+    });
+    messageBatcher.enqueueLove({
+      statusId: sponsoredId,
+      userId: "viewer-1",
+      reacted: true,
+    });
+
+    let flushPromise: Promise<boolean> | null = null;
+    mockWithTransaction.mockImplementation(async (cb: (client: { query: () => Promise<unknown> }) => Promise<unknown>) => {
+      return cb({ query: async () => ({ rows: [], rowCount: 0 }) });
+    });
+
+    // Organic Attempt 0 reads stale 0 count, then flush completes before mapping
+    mockQuery
+      // getFeedPreferences
+      .mockResolvedValueOnce({ rows: [] })
+      // fetchReportedAuthorIds
+      .mockResolvedValueOnce({ rows: [] })
+      // Attempt 0: fetchFeedCandidates -> returns stale 0
+      .mockResolvedValueOnce({ rows: [makeRow(organicId, "author-1", 0, false)] })
+      // Attempt 0: fetchViewerHistory -> simulates active flush completing mid-rank
+      .mockImplementationOnce(async () => {
+        flushPromise = messageBatcher.flush();
+        await flushPromise;
+        return { rows: [] };
+      })
+      // Attempt 0: fetchMutualEngagement
+      .mockResolvedValueOnce({ rows: [] })
+      // Attempt 1 (epoch changed): fetchFeedCandidates -> returns post-flush DB count 1
+      .mockResolvedValueOnce({ rows: [makeRow(organicId, "author-1", 1, true)] })
+      // Attempt 1: fetchViewerHistory
+      .mockResolvedValueOnce({ rows: [] })
+      // Attempt 1: fetchMutualEngagement
+      .mockResolvedValueOnce({ rows: [] });
+
+    // Sponsored read: first call sees 0 + simulates another flush epoch bump; retry sees 1
+    vi.mocked(fetchSponsoredCandidates)
+      .mockImplementationOnce(async () => {
+        messageBatcher.enqueueLove({
+          statusId: "00000000-0000-4000-8000-00000000f999",
+          userId: "viewer-1",
+          reacted: true,
+        });
+        await messageBatcher.flush();
+        return [
+          {
+            campaignId: "camp-1",
+            advertiserId: "adv-1",
+            row: makeRow(sponsoredId, "adv-1", 0, false),
+          },
+        ] as never;
+      })
+      .mockResolvedValueOnce([
+        {
+          campaignId: "camp-1",
+          advertiserId: "adv-1",
+          row: makeRow(sponsoredId, "adv-1", 1, true),
+        },
+      ] as never);
+
+    const page = await getPersonalizedFeed("viewer-1", { limit: 10 });
+    const org = page.items.find((i) => i.id === organicId);
+    const sp = page.items.find((i) => i.id === sponsoredId);
+
+    expect(org?.reactionCount).toBe(1);
+    expect(org?.reactedByMe).toBe(true);
+    expect(sp?.reactionCount).toBe(1);
+    expect(sp?.reactedByMe).toBe(true);
+    expect(flushPromise).not.toBeNull();
+  });
 });
 
 describe("Hardening: Targeted Socket Broadcasts for Status Reactions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    messageBatcher.resetForTests();
   });
 
   it("emits status:reaction:updated to author, reactor, and status room — never global io.emit", async () => {
@@ -176,25 +300,13 @@ describe("Hardening: Targeted Socket Broadcasts for Status Reactions", () => {
       ],
     });
 
-    const txClient = {
-      query: vi
-        .fn()
-        // delete reaction -> none, so insert
-        .mockResolvedValueOnce({ rowCount: 0, rows: [] })
-        // insert reaction
-        .mockResolvedValueOnce({ rowCount: 1 })
-        // notification insert
-        .mockResolvedValueOnce({
-          rowCount: 1,
-          rows: [{ id: "notif-1", created_at: new Date() }],
-        }),
-    };
-    mockWithTransaction.mockImplementationOnce(
-      async (fn: (client: typeof txClient) => Promise<unknown>) => fn(txClient)
-    );
-    // 2. reaction count summary
+    // 2. getBlockedStatusMapForUser lookup
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+
+    // 3. Notification insert for immediate like transition
     mockQuery.mockResolvedValueOnce({
-      rows: [{ reaction_count: 1, reacted_by_me: true }],
+      rowCount: 1,
+      rows: [{ id: "notif-1", created_at: new Date() }],
     });
 
     await toggleStatusLoveReaction("status-1", "reactor-1", true);
