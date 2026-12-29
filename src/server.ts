@@ -12,6 +12,11 @@ import {
   stopDisappearingCleanupJob,
 } from "./modules/messages/disappearing-cleanup";
 import {
+  beginMessageBatchShutdown,
+  flushMessageBatchOnShutdown,
+  MESSAGE_BATCH_SHUTDOWN_TIMEOUT_MS,
+} from "./modules/messages/message-batcher";
+import {
   startRateLimitCleanupJob,
   stopRateLimitCleanupJob,
 } from "./middleware/postgres-rate-limit.store";
@@ -66,6 +71,7 @@ async function startServer(): Promise<void> {
 
       let exitCode = 0;
       try {
+        beginMessageBatchShutdown();
         stopDisappearingCleanupJob();
         stopRateLimitCleanupJob();
         stopPushDeliveryWorker();
@@ -84,6 +90,15 @@ async function startServer(): Promise<void> {
           });
           httpServer.closeAllConnections?.();
         });
+
+        const flushed = await flushMessageBatchOnShutdown(
+          MESSAGE_BATCH_SHUTDOWN_TIMEOUT_MS
+        );
+        if (!flushed) {
+          console.warn(
+            "[MessageBatcher] Graceful shutdown flush did not complete cleanly; pending in-memory messages may be lost."
+          );
+        }
 
         await closeDatabasePool();
       } catch (error) {

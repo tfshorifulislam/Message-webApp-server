@@ -1,5 +1,6 @@
 import { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
 import { parse } from "pg-connection-string";
+import { messageBatcher } from "../modules/messages/message-batcher";
 import config from "./index";
 
 // Determine which environment variable provided the connection string.
@@ -95,9 +96,18 @@ export async function withTransaction<T>(
 
 
 
+export function syncDbClockOffsetFromDbNow(dbNow: Date | string | null | undefined): void {
+  if (!dbNow) return;
+  const dbMs = dbNow instanceof Date ? dbNow.getTime() : Date.parse(String(dbNow));
+  if (Number.isFinite(dbMs)) {
+    messageBatcher.setDbClockOffsetMs(dbMs - Date.now());
+  }
+}
+
 export async function testDatabaseConnection(): Promise<void> {
   try {
-    await pool.query("SELECT 1");
+    const res = await pool.query<{ db_now: Date }>("SELECT NOW() AS db_now");
+    syncDbClockOffsetFromDbNow(res.rows[0]?.db_now);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error("Database connection test failed:", message);

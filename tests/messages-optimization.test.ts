@@ -65,35 +65,39 @@ vi.mock("../src/config/database", () => {
       return { rows: [] };
     }
 
-    // INSERT INTO messages (params: [conv, sender, replyTo, content, type, NULL, encrypted, encVer, devId, envelopes, clientMessageId, ttl])
+    // INSERT INTO messages (bulk 22-column VALUES)
     if (n.startsWith("INSERT INTO messages")) {
       insertCount++;
-      const id = `msg-${++createdAtCounter}`;
-      const now = new Date(Date.now() + createdAtCounter);
-      insertedClientIds.add(params[9] as string);
-      return {
-        rows: [{
+      const rows: unknown[] = [];
+      for (let i = 0; i < params.length; i += 22) {
+        const id = params[i] as string;
+        const clientMessageId = params[i + 11] as string | null;
+        if (clientMessageId) {
+          insertedClientIds.add(clientMessageId);
+        }
+        rows.push({
           id,
-          conversation_id: params[0] as string,
-          sender_id: params[1] as string,
-          reply_to_id: params[2] ?? null,
-          content: params[3] as string,
-          message_type: params[4] as string,
-          expires_at: null,
-          client_message_id: params[9] ?? null,
-          disappearing_ttl_seconds: params[10] ?? null,
-          first_read_at: null,
-          read_completed_at: null,
-          is_encrypted: params[5] === true,
-          encryption_version: params[6] as number | null,
-          sender_device_id: params[7] as number | null,
-          encrypted_envelopes: params[8] as string | null,
-          created_at: now,
-          updated_at: now,
-          deleted_at: null,
+          conversation_id: params[i + 1] as string,
+          sender_id: params[i + 2] as string,
+          reply_to_id: params[i + 3] ?? null,
+          content: params[i + 4] as string,
+          message_type: params[i + 5] as string,
+          expires_at: params[i + 6] ?? null,
+          client_message_id: clientMessageId,
+          disappearing_ttl_seconds: params[i + 12] ?? null,
+          first_read_at: params[i + 13] ?? null,
+          read_completed_at: params[i + 14] ?? null,
+          is_encrypted: params[i + 7] === true,
+          encryption_version: params[i + 8] as number | null,
+          sender_device_id: params[i + 9] as number | null,
+          encrypted_envelopes: params[i + 10] as string | null,
+          created_at: params[i + 19] as Date,
+          updated_at: params[i + 20] as Date,
+          deleted_at: params[i + 21] ?? null,
           aggregated_status: "sent",
-        }],
-      };
+        });
+      }
+      return { rows, rowCount: rows.length };
     }
 
     // merged unhide + recipients + touch conversation
@@ -146,6 +150,7 @@ vi.mock("../src/modules/notifications/push.service", () => ({
   sendMessagePushNotification: vi.fn(async () => undefined),
 }));
 
+import { flushMessageBatch, messageBatcher } from "../src/modules/messages/message-batcher";
 import { sendMessage, markMessageAsRead } from "../src/modules/messages/messages.service";
 import * as databaseModule from "../src/config/database";
 
@@ -157,21 +162,26 @@ const db = databaseModule as {
 
 describe("Message pipeline optimization (unit, query counts)", () => {
   beforeEach(() => {
+    messageBatcher.resetForTests();
     db.resetDbQueryCount();
   });
 
-  it("sends a single text message in exactly 5 DB round trips", async () => {
+  it("sends a single text message in 3 DB round trips without immediate INSERT, then flushes in 1 bulk INSERT", async () => {
     const msg = await sendMessage("conv-1", "alice", {
       content: "hello",
       clientMessageId: "cm-1",
     });
     expect(msg.content).toBe("hello");
     expect(msg.id).toBeDefined();
-    expect(db.getDbQueryCount()).toBe(5); // authz + idempotency + insert + unhide/touch + statuses
+    expect(db.getDbQueryCount()).toBe(3); // authz + idempotency + unhide/touch
+    expect(db.getDbInsertCount()).toBe(0); // deferred to global batcher
+
+    await flushMessageBatch();
     expect(db.getDbInsertCount()).toBe(1);
   });
 
-  it("sends 10 rapidly in 50 round trips with distinct ordered ids", async () => {
+  it("sends 10 rapidly in 30 round trips with 0 immediate inserts, then 1 bulk INSERT on flush", async () => {
+    const createdAts: number[] = [];
     const ids: string[] = [];
     for (let i = 0; i < 10; i++) {
       const m = await sendMessage("conv-1", "alice", {
@@ -179,14 +189,18 @@ describe("Message pipeline optimization (unit, query counts)", () => {
         clientMessageId: `cm-rapid-${i}`,
       });
       ids.push(m.id);
+      createdAts.push(Date.parse(m.createdAt));
     }
-    expect(db.getDbQueryCount()).toBe(50); // 10 x 5
-    expect(db.getDbInsertCount()).toBe(10);
+    expect(db.getDbQueryCount()).toBe(30); // 10 x 3
+    expect(db.getDbInsertCount()).toBe(0); // queued in RAM
     expect(new Set(ids).size).toBe(10); // distinct ids
-    expect(ids).toEqual([...ids].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))); // created_at-ordered
+    expect(createdAts).toEqual([...createdAts].sort((a, b) => a - b)); // strictly ordered
+
+    await flushMessageBatch();
+    expect(db.getDbInsertCount()).toBe(1); // single bulk INSERT for all 10
   });
 
-  it("deduplicates a concurrent retry with same clientMessageId", async () => {
+  it("deduplicates a concurrent retry with same clientMessageId in RAM", async () => {
     await sendMessage("conv-1", "alice", { content: "once", clientMessageId: "cm-dedup" });
     const beforeInserts = db.getDbInsertCount();
     const beforeQueries = db.getDbQueryCount();
@@ -197,7 +211,7 @@ describe("Message pipeline optimization (unit, query counts)", () => {
     });
     expect(deduped.deduped).toBe(true);
     expect(db.getDbInsertCount()).toBe(beforeInserts); // no new insert
-    expect(db.getDbQueryCount()).toBe(beforeQueries + 2); // authz + idempotency only
+    expect(db.getDbQueryCount()).toBe(beforeQueries + 1); // authz only; deduped in RAM
   });
 
   it("marks a single message as read in 4 round trips", async () => {

@@ -3,6 +3,7 @@ import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
+import { messageBatcher, QueuedMessageRecord } from "../messages/message-batcher";
 import { getBlockedUserIdsForUser } from "../relationships/relationships.queries";
 import {
   ConversationParticipantInfo,
@@ -23,6 +24,7 @@ export function registerConversationCleanupHook(
 }
 
 function runConversationCleanupHooks(conversationId: string): void {
+  messageBatcher.removeConversationMessages(conversationId);
   for (const hook of conversationCleanupHooks) {
     try {
       hook(conversationId);
@@ -118,6 +120,7 @@ interface ConversationRow {
   is_pinned: boolean;
   is_muted: boolean;
   is_archived?: boolean;
+  history_cleared_at?: Date | null;
   disappearing_ttl_seconds?: number | null;
   created_at: Date;
   updated_at: Date;
@@ -158,7 +161,7 @@ function mapConversationRow(row: ConversationRow): ConversationSummary {
       ? isUserOnline(row.other_user_id)
       : false;
 
-  return {
+  const summary: ConversationSummary = {
     id: row.id,
     type: row.type,
     name: isGroup
@@ -204,17 +207,80 @@ function mapConversationRow(row: ConversationRow): ConversationSummary {
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
+
+  return summary;
+}
+
+function applyQueuedSummaryOverlay(
+  summary: ConversationSummary,
+  queuedMessages: QueuedMessageRecord[] | undefined,
+  currentUserId: string,
+  historyClearedAt?: Date | null
+): ConversationSummary {
+  if (!queuedMessages || queuedMessages.length === 0) {
+    return summary;
+  }
+
+  const nowMs = messageBatcher.nowAligned().getTime();
+  const clearedMs = historyClearedAt ? historyClearedAt.getTime() : null;
+  const visible = queuedMessages.filter(
+    (m) =>
+      (clearedMs === null || m.createdAt.getTime() > clearedMs) &&
+      (!m.expiresAt || m.expiresAt.getTime() > nowMs)
+  );
+  if (visible.length === 0) {
+    return summary;
+  }
+
+  let latestMsg: QueuedMessageRecord | null = null;
+  let extraUnread = 0;
+
+  for (const m of visible) {
+    if (!latestMsg || m.createdAt.getTime() > latestMsg.createdAt.getTime()) {
+      latestMsg = m;
+    }
+    const status = m.recipientStatuses.get(currentUserId);
+    if (!m.deletedAt && status && status !== "read") {
+      extraUnread += 1;
+    }
+  }
+
+  const currentLastMs = summary.lastMessageAt
+    ? Date.parse(summary.lastMessageAt)
+    : 0;
+  const shouldReplaceLast =
+    latestMsg !== null && latestMsg.createdAt.getTime() >= currentLastMs;
+
+  return {
+    ...summary,
+    lastMessage: shouldReplaceLast
+      ? latestMsg!.deletedAt
+        ? "Message deleted"
+        : latestMsg!.content
+      : summary.lastMessage,
+    lastMessageAt: shouldReplaceLast
+      ? latestMsg!.createdAt.toISOString()
+      : summary.lastMessageAt,
+    unreadCount: summary.unreadCount + extraUnread,
+  };
 }
 
 export async function assertConversationParticipant(
   conversationId: string,
   userId: string
-): Promise<{ role: ConversationRole; type: "private" | "group" }> {
+): Promise<{
+  role: ConversationRole;
+  type: "private" | "group";
+  is_hidden?: boolean;
+  history_cleared_at?: Date | null;
+}> {
   const result = await query<{
     role: ConversationRole;
     type: "private" | "group";
+    is_hidden: boolean;
+    history_cleared_at: Date | null;
   }>(
-    `SELECT cp.role, c.type
+    `SELECT cp.role, c.type, cp.is_hidden, cp.history_cleared_at
      FROM conversation_participants cp
      JOIN conversations c ON c.id = cp.conversation_id
      WHERE cp.conversation_id = $1 AND cp.user_id = $2`,
@@ -394,88 +460,109 @@ export async function getConversationById(
 ): Promise<ConversationSummary> {
   await assertConversationParticipant(conversationId, currentUserId);
 
-  const result = await query<ConversationRow>(
-    `SELECT
-       c.id,
-       c.type,
-       c.name,
-       c.description,
-       c.avatar_url AS group_avatar_url,
-       c.created_by,
-       cp_self.role AS current_user_role,
-       COALESCE(
-         ur.status,
-         CASE WHEN c.request_status = 'rejected' THEN 'blocked' ELSE c.request_status END
-       ) AS relationship_status,
-       ur.blocked_by,
-       c.request_status,
-       COALESCE(ur.initiator_id, c.request_initiator_id) AS request_initiator_id,
-       COALESCE(ur.pending_message_count, req_stats.message_count, 0) AS request_message_count,
-       COALESCE(ur.pending_char_count, req_stats.char_count, 0) AS request_char_count,
-       (
-         SELECT COUNT(*)
-         FROM conversation_participants cp_cnt
-         WHERE cp_cnt.conversation_id = c.id
-       ) AS member_count,
-       cp_self.is_pinned,
-       cp_self.is_muted,
-       cp_self.is_archived,
-       c.disappearing_ttl_seconds,
-       c.created_at,
-       c.updated_at,
-       u.id AS other_user_id,
-       u.name AS other_user_name,
-       u.username AS other_user_username,
-       u.avatar_url AS other_user_avatar,
-       u.last_seen AS other_user_last_seen,
-       lm.content AS last_message_content,
-       lm.deleted_at AS last_message_deleted_at,
-       lm.created_at AS last_message_created_at,
-       (
-         SELECT COUNT(*)
-         FROM message_statuses ms
-         JOIN messages m2 ON m2.id = ms.message_id
-         WHERE m2.conversation_id = c.id
-           AND m2.deleted_at IS NULL
-           AND (cp_self.history_cleared_at IS NULL OR m2.created_at > cp_self.history_cleared_at)
-           AND ms.user_id = $2
-           AND ms.status != 'read'
-       ) AS unread_count
-     FROM conversations c
-     JOIN conversation_participants cp_self
-       ON cp_self.conversation_id = c.id AND cp_self.user_id = $2
-     LEFT JOIN user_relationships ur
-       ON ur.id = c.relationship_id
-     LEFT JOIN conversation_participants cp_other
-       ON c.type = 'private' AND cp_other.conversation_id = c.id AND cp_other.user_id != $2
-     LEFT JOIN users u ON u.id = cp_other.user_id
-     LEFT JOIN LATERAL (
-       SELECT m.content, m.deleted_at, m.created_at
-       FROM messages m
-       WHERE m.conversation_id = c.id
-         AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
-       ORDER BY m.created_at DESC
-       LIMIT 1
-     ) lm ON TRUE
-     LEFT JOIN LATERAL (
-       SELECT
-         COUNT(*)::int AS message_count,
-         COALESCE(SUM(CHAR_LENGTH(m_req.content)), 0)::int AS char_count
-       FROM messages m_req
-       WHERE m_req.conversation_id = c.id
-         AND c.request_initiator_id IS NOT NULL
-         AND m_req.sender_id = c.request_initiator_id
-     ) req_stats ON c.type = 'private' AND ur.id IS NULL AND c.request_status = 'pending'
-     WHERE c.id = $1 AND cp_self.is_hidden = FALSE`,
-    [conversationId, currentUserId]
-  );
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      await messageBatcher.waitForActiveFlush();
+    }
+    const epochBefore = messageBatcher.getFlushEpoch();
 
-  const row = result.rows[0];
-  if (!row) {
-    throw new AppError("Conversation not found", 404, "CONVERSATION_NOT_FOUND");
+    const result = await query<ConversationRow>(
+      `SELECT
+         c.id,
+         c.type,
+         c.name,
+         c.description,
+         c.avatar_url AS group_avatar_url,
+         c.created_by,
+         cp_self.role AS current_user_role,
+         COALESCE(
+           ur.status,
+           CASE WHEN c.request_status = 'rejected' THEN 'blocked' ELSE c.request_status END
+         ) AS relationship_status,
+         ur.blocked_by,
+         c.request_status,
+         COALESCE(ur.initiator_id, c.request_initiator_id) AS request_initiator_id,
+         COALESCE(ur.pending_message_count, req_stats.message_count, 0) AS request_message_count,
+         COALESCE(ur.pending_char_count, req_stats.char_count, 0) AS request_char_count,
+         (
+           SELECT COUNT(*)
+           FROM conversation_participants cp_cnt
+           WHERE cp_cnt.conversation_id = c.id
+         ) AS member_count,
+         cp_self.is_pinned,
+         cp_self.is_muted,
+         cp_self.is_archived,
+         cp_self.history_cleared_at,
+         c.disappearing_ttl_seconds,
+         c.created_at,
+         c.updated_at,
+         u.id AS other_user_id,
+         u.name AS other_user_name,
+         u.username AS other_user_username,
+         u.avatar_url AS other_user_avatar,
+         u.last_seen AS other_user_last_seen,
+         lm.content AS last_message_content,
+         lm.deleted_at AS last_message_deleted_at,
+         lm.created_at AS last_message_created_at,
+         (
+           SELECT COUNT(*)
+           FROM message_statuses ms
+           JOIN messages m2 ON m2.id = ms.message_id
+           WHERE m2.conversation_id = c.id
+             AND m2.deleted_at IS NULL
+             AND (cp_self.history_cleared_at IS NULL OR m2.created_at > cp_self.history_cleared_at)
+             AND ms.user_id = $2
+             AND ms.status != 'read'
+         ) AS unread_count
+       FROM conversations c
+       JOIN conversation_participants cp_self
+         ON cp_self.conversation_id = c.id AND cp_self.user_id = $2
+       LEFT JOIN user_relationships ur
+         ON ur.id = c.relationship_id
+       LEFT JOIN conversation_participants cp_other
+         ON c.type = 'private' AND cp_other.conversation_id = c.id AND cp_other.user_id != $2
+       LEFT JOIN users u ON u.id = cp_other.user_id
+       LEFT JOIN LATERAL (
+         SELECT m.content, m.deleted_at, m.created_at
+         FROM messages m
+         WHERE m.conversation_id = c.id
+           AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
+         ORDER BY m.created_at DESC
+         LIMIT 1
+       ) lm ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT
+           COUNT(*)::int AS message_count,
+           COALESCE(SUM(CHAR_LENGTH(m_req.content)), 0)::int AS char_count
+         FROM messages m_req
+         WHERE m_req.conversation_id = c.id
+           AND c.request_initiator_id IS NOT NULL
+           AND m_req.sender_id = c.request_initiator_id
+       ) req_stats ON c.type = 'private' AND ur.id IS NULL AND c.request_status = 'pending'
+       WHERE c.id = $1 AND cp_self.is_hidden = FALSE`,
+      [conversationId, currentUserId]
+    );
+
+    if (attempt === 0 && messageBatcher.getFlushEpoch() !== epochBefore) {
+      continue;
+    }
+
+    const row = result.rows[0];
+    if (!row) {
+      throw new AppError("Conversation not found", 404, "CONVERSATION_NOT_FOUND");
+    }
+
+    const summary = mapConversationRow(row);
+    const queued = messageBatcher.getForConversation(conversationId);
+    return applyQueuedSummaryOverlay(
+      summary,
+      queued,
+      currentUserId,
+      row.history_cleared_at ?? null
+    );
   }
 
-  return mapConversationRow(row);
+  throw new AppError("Conversation not found", 404, "CONVERSATION_NOT_FOUND");
 }
 
 export async function listUserConversations(
@@ -487,149 +574,206 @@ export async function listUserConversations(
   const cleanedSearch = search.replace(/^@+/, "").trim();
   const offset = (page - 1) * limit;
 
-  const whereSearch = cleanedSearch
-    ? `AND (
-         LOWER(COALESCE(u.name, '')) LIKE LOWER($2)
-         OR LOWER(COALESCE(u.username, '')) LIKE LOWER($2)
-         OR (c.type = 'group' AND LOWER(COALESCE(c.name, '')) LIKE LOWER($2))
-       )`
-    : "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      await messageBatcher.waitForActiveFlush();
+    }
 
-  const visibilityClause = `
-    AND NOT (
-      c.type = 'private'
-      AND COALESCE(ur.status, c.request_status) = 'pending'
-      AND COALESCE(ur.initiator_id, c.request_initiator_id) IS NOT NULL
-      AND COALESCE(ur.initiator_id, c.request_initiator_id) != $1
-      AND NOT EXISTS (
-        SELECT 1
-        FROM messages m_vis
-        WHERE m_vis.conversation_id = c.id
-          AND (cp_self.history_cleared_at IS NULL OR m_vis.created_at > cp_self.history_cleared_at)
+    const epochBefore = messageBatcher.getFlushEpoch();
+    const queuedByConv = messageBatcher.getQueuedForUserInConversations(currentUserId);
+    const queuedConvIds = Array.from(queuedByConv.keys());
+
+    const whereSearch = cleanedSearch
+      ? `AND (
+           LOWER(COALESCE(u.name, '')) LIKE LOWER($2)
+           OR LOWER(COALESCE(u.username, '')) LIKE LOWER($2)
+           OR (c.type = 'group' AND LOWER(COALESCE(c.name, '')) LIKE LOWER($2))
+         )`
+      : "";
+
+    const countQueuedParamIdx = cleanedSearch ? "$3" : "$2";
+
+    const buildVisibilityClause = (queuedParamExpr: string | null) => `
+      AND NOT (
+        c.type = 'private'
+        AND COALESCE(ur.status, c.request_status) = 'pending'
+        AND COALESCE(ur.initiator_id, c.request_initiator_id) IS NOT NULL
+        AND COALESCE(ur.initiator_id, c.request_initiator_id) != $1
+        AND NOT (
+          EXISTS (
+            SELECT 1
+            FROM messages m_vis
+            WHERE m_vis.conversation_id = c.id
+              AND (cp_self.history_cleared_at IS NULL OR m_vis.created_at > cp_self.history_cleared_at)
+          )
+          ${queuedParamExpr ? `OR c.id = ANY(${queuedParamExpr}::uuid[])` : ""}
+        )
       )
-    )
-    AND NOT (
-      c.type = 'private'
-      AND ur.accepted_at IS NULL
-      AND COALESCE(ur.status, CASE WHEN c.request_status = 'rejected' THEN 'blocked' ELSE c.request_status END) = 'blocked'
-      AND COALESCE(ur.initiator_id, c.request_initiator_id) IS NOT NULL
-      AND COALESCE(ur.initiator_id, c.request_initiator_id) != $1
-    )
-  `;
+      AND NOT (
+        c.type = 'private'
+        AND ur.accepted_at IS NULL
+        AND COALESCE(ur.status, CASE WHEN c.request_status = 'rejected' THEN 'blocked' ELSE c.request_status END) = 'blocked'
+        AND COALESCE(ur.initiator_id, c.request_initiator_id) IS NOT NULL
+        AND COALESCE(ur.initiator_id, c.request_initiator_id) != $1
+      )
+    `;
 
-  const countParams: unknown[] = cleanedSearch
-    ? [currentUserId, `%${cleanedSearch}%`]
-    : [currentUserId];
+    const countVisibilityClause = buildVisibilityClause(
+      queuedConvIds.length > 0 ? countQueuedParamIdx : null
+    );
 
-  const countResult = await query<{ total: string }>(
-    `SELECT COUNT(DISTINCT c.id) AS total
-     FROM conversations c
-     JOIN conversation_participants cp_self
-       ON cp_self.conversation_id = c.id AND cp_self.user_id = $1
-     LEFT JOIN user_relationships ur
-       ON ur.id = c.relationship_id
-     LEFT JOIN conversation_participants cp_other
-       ON c.type = 'private' AND cp_other.conversation_id = c.id AND cp_other.user_id != $1
-     LEFT JOIN users u ON u.id = cp_other.user_id
-     WHERE cp_self.is_hidden = FALSE ${visibilityClause} ${whereSearch}`,
-    countParams
-  );
+    const countParams: unknown[] = cleanedSearch
+      ? [currentUserId, `%${cleanedSearch}%`]
+      : [currentUserId];
+    if (queuedConvIds.length > 0) {
+      countParams.push(queuedConvIds);
+    }
 
-  const total = Number(countResult.rows[0]?.total || 0);
+    const countResult = await query<{ total: string }>(
+      `SELECT COUNT(DISTINCT c.id) AS total
+       FROM conversations c
+       JOIN conversation_participants cp_self
+         ON cp_self.conversation_id = c.id AND cp_self.user_id = $1
+       LEFT JOIN user_relationships ur
+         ON ur.id = c.relationship_id
+       LEFT JOIN conversation_participants cp_other
+         ON c.type = 'private' AND cp_other.conversation_id = c.id AND cp_other.user_id != $1
+       LEFT JOIN users u ON u.id = cp_other.user_id
+       WHERE cp_self.is_hidden = FALSE ${countVisibilityClause} ${whereSearch}`,
+      countParams
+    );
 
-  const listParams: unknown[] = cleanedSearch
-    ? [currentUserId, `%${cleanedSearch}%`, limit, offset]
-    : [currentUserId, limit, offset];
+    const total = Number(countResult.rows[0]?.total || 0);
 
-  const limitParamIdx = cleanedSearch ? "$3" : "$2";
-  const offsetParamIdx = cleanedSearch ? "$4" : "$3";
+    const listParams: unknown[] = cleanedSearch
+      ? [currentUserId, `%${cleanedSearch}%`, limit, offset]
+      : [currentUserId, limit, offset];
 
-  const result = await query<ConversationRow>(
-    `SELECT
-       c.id,
-       c.type,
-       c.name,
-       c.description,
-       c.avatar_url AS group_avatar_url,
-       c.created_by,
-       cp_self.role AS current_user_role,
-       COALESCE(
-         ur.status,
-         CASE WHEN c.request_status = 'rejected' THEN 'blocked' ELSE c.request_status END
-       ) AS relationship_status,
-       ur.blocked_by,
-       c.request_status,
-       COALESCE(ur.initiator_id, c.request_initiator_id) AS request_initiator_id,
-       COALESCE(ur.pending_message_count, req_stats.message_count, 0) AS request_message_count,
-       COALESCE(ur.pending_char_count, req_stats.char_count, 0) AS request_char_count,
-       (
-         SELECT COUNT(*)
-         FROM conversation_participants cp_cnt
-         WHERE cp_cnt.conversation_id = c.id
-       ) AS member_count,
-       cp_self.is_pinned,
-       cp_self.is_muted,
-       cp_self.is_archived,
-       c.disappearing_ttl_seconds,
-       c.created_at,
-       c.updated_at,
-       u.id AS other_user_id,
-       u.name AS other_user_name,
-       u.username AS other_user_username,
-       u.avatar_url AS other_user_avatar,
-       u.last_seen AS other_user_last_seen,
-       lm.content AS last_message_content,
-       lm.deleted_at AS last_message_deleted_at,
-       lm.created_at AS last_message_created_at,
-       (
-         SELECT COUNT(*)
-         FROM message_statuses ms
-         JOIN messages m2 ON m2.id = ms.message_id
-         WHERE m2.conversation_id = c.id
-           AND m2.deleted_at IS NULL
-           AND (cp_self.history_cleared_at IS NULL OR m2.created_at > cp_self.history_cleared_at)
-           AND ms.user_id = $1
-           AND ms.status != 'read'
-       ) AS unread_count
-     FROM conversations c
-     JOIN conversation_participants cp_self
-       ON cp_self.conversation_id = c.id AND cp_self.user_id = $1
-     LEFT JOIN user_relationships ur
-       ON ur.id = c.relationship_id
-     LEFT JOIN conversation_participants cp_other
-       ON c.type = 'private' AND cp_other.conversation_id = c.id AND cp_other.user_id != $1
-     LEFT JOIN users u ON u.id = cp_other.user_id
-     LEFT JOIN LATERAL (
-       SELECT m.content, m.deleted_at, m.created_at
-       FROM messages m
-       WHERE m.conversation_id = c.id
-         AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
-       ORDER BY m.created_at DESC
-       LIMIT 1
-     ) lm ON TRUE
-     LEFT JOIN LATERAL (
-       SELECT
-         COUNT(*)::int AS message_count,
-         COALESCE(SUM(CHAR_LENGTH(m_req.content)), 0)::int AS char_count
-       FROM messages m_req
-       WHERE m_req.conversation_id = c.id
-         AND c.request_initiator_id IS NOT NULL
-         AND m_req.sender_id = c.request_initiator_id
-     ) req_stats ON c.type = 'private' AND ur.id IS NULL AND c.request_status = 'pending'
-     WHERE cp_self.is_hidden = FALSE ${visibilityClause} ${whereSearch}
-     ORDER BY cp_self.is_pinned DESC, COALESCE(lm.created_at, c.updated_at) DESC
-     LIMIT ${limitParamIdx} OFFSET ${offsetParamIdx}`,
-    listParams
-  );
+    const limitParamIdx = cleanedSearch ? "$3" : "$2";
+    const offsetParamIdx = cleanedSearch ? "$4" : "$3";
+    let listQueuedParamIdx: string | null = null;
+    if (queuedConvIds.length > 0) {
+      listParams.push(queuedConvIds);
+      listQueuedParamIdx = `$${listParams.length}`;
+    }
+    const listVisibilityClause = buildVisibilityClause(listQueuedParamIdx);
+
+    const result = await query<ConversationRow>(
+      `SELECT
+         c.id,
+         c.type,
+         c.name,
+         c.description,
+         c.avatar_url AS group_avatar_url,
+         c.created_by,
+         cp_self.role AS current_user_role,
+         COALESCE(
+           ur.status,
+           CASE WHEN c.request_status = 'rejected' THEN 'blocked' ELSE c.request_status END
+         ) AS relationship_status,
+         ur.blocked_by,
+         c.request_status,
+         COALESCE(ur.initiator_id, c.request_initiator_id) AS request_initiator_id,
+         COALESCE(ur.pending_message_count, req_stats.message_count, 0) AS request_message_count,
+         COALESCE(ur.pending_char_count, req_stats.char_count, 0) AS request_char_count,
+         (
+           SELECT COUNT(*)
+           FROM conversation_participants cp_cnt
+           WHERE cp_cnt.conversation_id = c.id
+         ) AS member_count,
+         cp_self.is_pinned,
+         cp_self.is_muted,
+         cp_self.is_archived,
+         cp_self.history_cleared_at,
+         c.disappearing_ttl_seconds,
+         c.created_at,
+         c.updated_at,
+         u.id AS other_user_id,
+         u.name AS other_user_name,
+         u.username AS other_user_username,
+         u.avatar_url AS other_user_avatar,
+         u.last_seen AS other_user_last_seen,
+         lm.content AS last_message_content,
+         lm.deleted_at AS last_message_deleted_at,
+         lm.created_at AS last_message_created_at,
+         (
+           SELECT COUNT(*)
+           FROM message_statuses ms
+           JOIN messages m2 ON m2.id = ms.message_id
+           WHERE m2.conversation_id = c.id
+             AND m2.deleted_at IS NULL
+             AND (cp_self.history_cleared_at IS NULL OR m2.created_at > cp_self.history_cleared_at)
+             AND ms.user_id = $1
+             AND ms.status != 'read'
+         ) AS unread_count
+       FROM conversations c
+       JOIN conversation_participants cp_self
+         ON cp_self.conversation_id = c.id AND cp_self.user_id = $1
+       LEFT JOIN user_relationships ur
+         ON ur.id = c.relationship_id
+       LEFT JOIN conversation_participants cp_other
+         ON c.type = 'private' AND cp_other.conversation_id = c.id AND cp_other.user_id != $1
+       LEFT JOIN users u ON u.id = cp_other.user_id
+       LEFT JOIN LATERAL (
+         SELECT m.content, m.deleted_at, m.created_at
+         FROM messages m
+         WHERE m.conversation_id = c.id
+           AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
+         ORDER BY m.created_at DESC
+         LIMIT 1
+       ) lm ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT
+           COUNT(*)::int AS message_count,
+           COALESCE(SUM(CHAR_LENGTH(m_req.content)), 0)::int AS char_count
+         FROM messages m_req
+         WHERE m_req.conversation_id = c.id
+           AND c.request_initiator_id IS NOT NULL
+           AND m_req.sender_id = c.request_initiator_id
+       ) req_stats ON c.type = 'private' AND ur.id IS NULL AND c.request_status = 'pending'
+       WHERE cp_self.is_hidden = FALSE ${listVisibilityClause} ${whereSearch}
+       ORDER BY cp_self.is_pinned DESC, COALESCE(lm.created_at, c.updated_at) DESC
+       LIMIT ${limitParamIdx} OFFSET ${offsetParamIdx}`,
+      listParams
+    );
+
+    if (attempt === 0 && messageBatcher.getFlushEpoch() !== epochBefore) {
+      continue;
+    }
+
+    const items = result.rows.map((row) => {
+      const summary = mapConversationRow(row);
+      return applyQueuedSummaryOverlay(
+        summary,
+        queuedByConv.get(row.id),
+        currentUserId,
+        row.history_cleared_at ?? null
+      );
+    });
+
+    if (queuedByConv.size > 0) {
+      items.sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        const aTime = Date.parse(a.lastMessageAt ?? a.updatedAt);
+        const bTime = Date.parse(b.lastMessageAt ?? b.updatedAt);
+        return bTime - aTime;
+      });
+    }
+
+    return {
+      items,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+    };
+  }
 
   return {
-    items: result.rows.map(mapConversationRow),
-    pagination: {
-      page,
-      limit,
-      total,
-      totalPages: Math.max(1, Math.ceil(total / limit)),
-    },
+    items: [],
+    pagination: { page, limit, total: 0, totalPages: 1 },
   };
 }
 
@@ -1324,6 +1468,8 @@ export async function deleteConversationForUser(
 
   if (fullyCleaned) {
     runConversationCleanupHooks(conversationId);
+  } else {
+    messageBatcher.clearUserHistoryInConversation(conversationId, userId);
   }
 
   const io = getSocketIO();

@@ -184,6 +184,23 @@ export async function enqueuePushJobs(jobs: EnqueueJob[]): Promise<number> {
   return res.rowCount ?? 0;
 }
 
+/**
+ * Removes still-pending push delivery jobs for batched messages that were
+ * deleted, expired, or discarded before being persisted to PostgreSQL.
+ */
+export async function cancelPendingMessagePushJobs(
+  messageIds: string[]
+): Promise<void> {
+  if (messageIds.length === 0) return;
+  const dedupeKeys = messageIds.map((id) => `message:${id}`);
+  await query(
+    `DELETE FROM push_delivery_jobs
+     WHERE status = 'pending'
+       AND dedupe_key = ANY($1::text[])`,
+    [dedupeKeys]
+  ).catch(() => {});
+}
+
 async function claimDueJobs(limit: number): Promise<PushJobRow[]> {
   // Recover claims orphaned by a crashed worker process.
   await query(
@@ -560,6 +577,7 @@ export async function sendMessagePushNotification(input: {
   messageType: string;
   content: string;
   isEncrypted?: boolean;
+  deferMessageFk?: boolean;
 }): Promise<void> {
   try {
     const [senderRes, convRes, recipientsRes] = await Promise.all([
@@ -624,7 +642,8 @@ export async function sendMessagePushNotification(input: {
       return {
         userId: row.user_id,
         token: row.token,
-        messageId: input.messageId,
+        messageId: input.deferMessageFk ? null : input.messageId,
+        dedupeKey: input.deferMessageFk ? `message:${input.messageId}` : null,
         payload: {
           ...(prefs.soundsEnabled ? { sound: "default" } : {}),
           title,

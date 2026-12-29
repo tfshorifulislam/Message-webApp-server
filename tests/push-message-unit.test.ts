@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  cancelPendingMessagePushJobs,
   processPushDeliveryJobs,
   resolvePushPreferences,
   sendMessagePushNotification,
@@ -125,6 +126,7 @@ vi.mock("../src/config/database", () => ({
     }
 
     if (normalized.startsWith("DELETE FROM push_delivery_jobs")) {
+      jobUpdates.push({ sql: normalized, params });
       return { rows: [], rowCount: 0 };
     }
 
@@ -197,6 +199,31 @@ describe("sendMessagePushNotification enqueue (privacy_settings regression)", ()
     expect(insertedJobs[0].payload.sound).toBe("default");
     expect(insertedJobs[0].payload.body).toBe("hello there");
     expect(insertedJobs[0].payload.ttl).toBe(86400);
+  });
+
+  it("defers message_id FK using dedupe_key when deferMessageFk=true and cancels pending jobs cleanly", async () => {
+    recipientRows = [
+      {
+        token: "ExponentPushToken[abc]",
+        user_id: "user-a",
+        privacy_settings: null,
+      },
+    ];
+
+    await sendText({ deferMessageFk: true });
+    expect(insertedJobs).toHaveLength(1);
+    expect(insertedJobs[0].messageId).toBeNull();
+    expect(insertedJobs[0].dedupeKey).toBe(`message:${MSG}`);
+
+    await cancelPendingMessagePushJobs([MSG]);
+    expect(
+      jobUpdates.some(
+        (u) =>
+          u.sql.includes("DELETE FROM push_delivery_jobs") &&
+          Array.isArray(u.params[0]) &&
+          u.params[0].includes(`message:${MSG}`)
+      )
+    ).toBe(true);
   });
 
   it("missing/null privacy_settings does not crash and keeps defaults", async () => {

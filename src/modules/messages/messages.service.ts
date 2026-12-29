@@ -19,7 +19,10 @@ import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import { assertConversationParticipant } from "../conversations/conversations.service";
-import { sendMessagePushNotification } from "../notifications/push.service";
+import {
+  cancelPendingMessagePushJobs,
+  sendMessagePushNotification,
+} from "../notifications/push.service";
 import type {
   ConversationRole,
   MessageRequestStatus,
@@ -38,6 +41,25 @@ import {
   PaginatedMessages,
   VoiceMessageMetadata,
 } from "./messages.types";
+import {
+  computeAggregatedStatus,
+  estimateQueuedMessageBytes,
+  InFlightSendOperation,
+  mapQueuedMessageToResponse,
+  messageBatcher,
+  QueueCapacityReservation,
+  QueuedMessageInput,
+  QueuedMessageRecord,
+} from "./message-batcher";
+
+function safeCancelPendingPushJobs(messageIds: string[]): void {
+  if (messageIds.length === 0) return;
+  if (typeof cancelPendingMessagePushJobs === "function") {
+    void cancelPendingMessagePushJobs(messageIds);
+  }
+}
+
+messageBatcher.setOnMessagesDiscarded(safeCancelPendingPushJobs);
 
 export const MESSAGE_REQUEST_MAX_MESSAGES = 3;
 export const MESSAGE_REQUEST_MAX_CHARS = 50;
@@ -400,6 +422,12 @@ async function enforceRequestQuota(
     );
     messageCount = Number(statsRes.rows[0]?.message_count || 0);
     totalChars = Number(statsRes.rows[0]?.total_chars || 0);
+    for (const qm of messageBatcher.getForConversation(conversationId)) {
+      if (qm.senderId === userId) {
+        messageCount += 1;
+        totalChars += countChars(qm.content);
+      }
+    }
   }
 
   if (
@@ -752,6 +780,7 @@ function mapMessageRow(row: MessageRow): MessageResponse {
     encryptedEnvelopes: Array.isArray(row.encrypted_envelopes)
       ? (row.encrypted_envelopes as EncryptedEnvelope[])
       : null,
+    persisted: true,
     status: row.aggregated_status || "sent",
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -778,85 +807,150 @@ async function attachReplyPreviews(
   );
   if (replyIds.length === 0) return items;
 
-  const res = await query<{
-    id: string;
-    sender_id: string;
-    sender_name: string | null;
-    message_type: MessageContentType;
-    content: string;
-    is_encrypted: boolean | null;
-    deleted_at: Date | null;
-    is_expired: boolean | null;
-    before_clear: boolean | null;
-    voice_id: string | null;
-    voice_mime_type: string | null;
-    voice_duration_ms: number | string | null;
-    attachment_id: string | null;
-    attachment_file_name: string | null;
-    attachment_mime_type: string | null;
-    attachment_byte_size: number | string | null;
-  }>(
-    `SELECT
-       rm.id,
-       rm.sender_id,
-       ru.name AS sender_name,
-       rm.message_type,
-       rm.content,
-       COALESCE(rm.is_encrypted, FALSE) AS is_encrypted,
-       rm.deleted_at,
-       (rm.expires_at IS NOT NULL AND rm.expires_at <= NOW()) AS is_expired,
-       (cp.history_cleared_at IS NOT NULL AND rm.created_at <= cp.history_cleared_at) AS before_clear,
-       vm.id AS voice_id,
-       vm.mime_type AS voice_mime_type,
-       vm.duration_ms AS voice_duration_ms,
-       ma.id AS attachment_id,
-       ma.file_name AS attachment_file_name,
-       ma.mime_type AS attachment_mime_type,
-       ma.byte_size AS attachment_byte_size
-     FROM messages rm
-     LEFT JOIN users ru ON ru.id = rm.sender_id
-     LEFT JOIN conversation_participants cp
-       ON cp.conversation_id = rm.conversation_id AND cp.user_id = $2
-     LEFT JOIN voice_messages vm ON vm.message_id = rm.id
-     LEFT JOIN message_attachments ma ON ma.message_id = rm.id
-     WHERE rm.conversation_id = $1
-       AND rm.id = ANY($3::uuid[])`,
-    [conversationId, userId, replyIds]
-  );
-
   const previewById = new Map<string, MessageReplyPreview>();
-  for (const r of res.rows) {
-    const unavailable = Boolean(r.deleted_at || r.is_expired || r.before_clear);
-    previewById.set(r.id, {
-      id: r.id,
-      senderId: r.sender_id,
-      senderName: r.sender_name ?? null,
-      messageType: r.message_type,
-      content: unavailable ? "" : r.content,
-      isEncrypted: Boolean(r.is_encrypted),
-      attachment:
-        !unavailable &&
-        r.attachment_id &&
-        r.attachment_file_name &&
-        r.attachment_mime_type
-          ? {
-              id: r.attachment_id,
-              fileName: r.attachment_file_name,
-              mimeType: r.attachment_mime_type,
-              byteSize: Math.max(0, Number(r.attachment_byte_size || 0)),
-            }
-          : null,
-      voice:
-        !unavailable && r.voice_id && r.voice_mime_type
-          ? {
-              id: r.voice_id,
-              durationMs: Math.max(0, Number(r.voice_duration_ms || 0)),
-              mimeType: r.voice_mime_type,
-            }
-          : null,
-      deletedAt: r.deleted_at ? r.deleted_at.toISOString() : null,
-      isUnavailable: unavailable,
-    });
+  const dbReplyIds: string[] = [];
+  const ramReplies: QueuedMessageRecord[] = [];
+
+  for (const replyId of replyIds) {
+    const queued = messageBatcher.getById(replyId);
+    if (queued && queued.conversationId === conversationId) {
+      ramReplies.push(queued);
+    } else {
+      dbReplyIds.push(replyId);
+    }
+  }
+
+  if (ramReplies.length > 0) {
+    const senderIds = Array.from(new Set(ramReplies.map((r) => r.senderId)));
+    const metaRes = await query<{
+      sender_id: string;
+      sender_name: string | null;
+      history_cleared_at: Date | null;
+    }>(
+      `SELECT u.id AS sender_id, u.name AS sender_name, cp.history_cleared_at
+       FROM users u
+       LEFT JOIN conversation_participants cp
+         ON cp.conversation_id = $1 AND cp.user_id = $2
+       WHERE u.id = ANY($3::uuid[])`,
+      [conversationId, userId, senderIds]
+    );
+    const nameBySender = new Map<string, string | null>();
+    let historyClearedAt: Date | null = null;
+    for (const row of metaRes.rows) {
+      nameBySender.set(row.sender_id, row.sender_name ?? null);
+      if (row.history_cleared_at) {
+        historyClearedAt = row.history_cleared_at;
+      }
+    }
+
+    const nowMs = messageBatcher.nowAligned().getTime();
+    for (const rm of ramReplies) {
+      const isExpired = Boolean(rm.expiresAt && rm.expiresAt.getTime() <= nowMs);
+      const beforeClear = Boolean(historyClearedAt && rm.createdAt <= historyClearedAt);
+      const unavailable = Boolean(rm.deletedAt || isExpired || beforeClear);
+      previewById.set(rm.id, {
+        id: rm.id,
+        senderId: rm.senderId,
+        senderName: nameBySender.get(rm.senderId) ?? null,
+        messageType: rm.messageType,
+        content: unavailable ? "" : rm.content,
+        isEncrypted: rm.isEncrypted,
+        attachment:
+          !unavailable && rm.attachment
+            ? {
+                id: rm.attachment.id,
+                fileName: rm.attachment.fileName,
+                mimeType: rm.attachment.mimeType,
+                byteSize: Math.max(0, Number(rm.attachment.byteSize || 0)),
+              }
+            : null,
+        voice: null,
+        deletedAt: rm.deletedAt ? rm.deletedAt.toISOString() : null,
+        isUnavailable: unavailable,
+      });
+    }
+  }
+
+  if (dbReplyIds.length > 0) {
+    const res = await query<{
+      id: string;
+      sender_id: string;
+      sender_name: string | null;
+      message_type: MessageContentType;
+      content: string;
+      is_encrypted: boolean | null;
+      deleted_at: Date | null;
+      is_expired: boolean | null;
+      before_clear: boolean | null;
+      voice_id: string | null;
+      voice_mime_type: string | null;
+      voice_duration_ms: number | string | null;
+      attachment_id: string | null;
+      attachment_file_name: string | null;
+      attachment_mime_type: string | null;
+      attachment_byte_size: number | string | null;
+    }>(
+      `SELECT
+         rm.id,
+         rm.sender_id,
+         ru.name AS sender_name,
+         rm.message_type,
+         rm.content,
+         COALESCE(rm.is_encrypted, FALSE) AS is_encrypted,
+         rm.deleted_at,
+         (rm.expires_at IS NOT NULL AND rm.expires_at <= NOW()) AS is_expired,
+         (cp.history_cleared_at IS NOT NULL AND rm.created_at <= cp.history_cleared_at) AS before_clear,
+         vm.id AS voice_id,
+         vm.mime_type AS voice_mime_type,
+         vm.duration_ms AS voice_duration_ms,
+         ma.id AS attachment_id,
+         ma.file_name AS attachment_file_name,
+         ma.mime_type AS attachment_mime_type,
+         ma.byte_size AS attachment_byte_size
+       FROM messages rm
+       LEFT JOIN users ru ON ru.id = rm.sender_id
+       LEFT JOIN conversation_participants cp
+         ON cp.conversation_id = rm.conversation_id AND cp.user_id = $2
+       LEFT JOIN voice_messages vm ON vm.message_id = rm.id
+       LEFT JOIN message_attachments ma ON ma.message_id = rm.id
+       WHERE rm.conversation_id = $1
+         AND rm.id = ANY($3::uuid[])`,
+      [conversationId, userId, dbReplyIds]
+    );
+
+    for (const r of res.rows) {
+      const unavailable = Boolean(r.deleted_at || r.is_expired || r.before_clear);
+      previewById.set(r.id, {
+        id: r.id,
+        senderId: r.sender_id,
+        senderName: r.sender_name ?? null,
+        messageType: r.message_type,
+        content: unavailable ? "" : r.content,
+        isEncrypted: Boolean(r.is_encrypted),
+        attachment:
+          !unavailable &&
+          r.attachment_id &&
+          r.attachment_file_name &&
+          r.attachment_mime_type
+            ? {
+                id: r.attachment_id,
+                fileName: r.attachment_file_name,
+                mimeType: r.attachment_mime_type,
+                byteSize: Math.max(0, Number(r.attachment_byte_size || 0)),
+              }
+            : null,
+        voice:
+          !unavailable && r.voice_id && r.voice_mime_type
+            ? {
+                id: r.voice_id,
+                durationMs: Math.max(0, Number(r.voice_duration_ms || 0)),
+                mimeType: r.voice_mime_type,
+              }
+            : null,
+        deletedAt: r.deleted_at ? r.deleted_at.toISOString() : null,
+        isUnavailable: unavailable,
+      });
+    }
   }
 
   return items.map((item) => {
@@ -925,189 +1019,355 @@ export async function getConversationMessages(
   beforeCursor?: string | null,
   viewerDeviceId?: number | null
 ): Promise<PaginatedMessages> {
-  await assertConversationParticipant(conversationId, currentUserId);
+  const participantAuth = await assertConversationParticipant(
+    conversationId,
+    currentUserId
+  );
 
   const cursor = beforeCursor ? decodeMessageCursor(beforeCursor) : null;
 
-  let total: number | null = null;
-  if (!cursor) {
-    const countResult = await query<{ total: string }>(
-      `SELECT COUNT(*) AS total
-       FROM messages m
-       JOIN conversation_participants cp_self
-         ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
-       WHERE m.conversation_id = $1
-         AND cp_self.is_hidden = FALSE
-         AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
-         AND (m.expires_at IS NULL OR m.expires_at > NOW())`,
-      [conversationId, currentUserId]
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      await messageBatcher.waitForActiveFlush();
+    }
+
+    const epochBefore = messageBatcher.getFlushEpoch();
+    const queuedForConv = messageBatcher.getForConversation(conversationId);
+    const hasQueuedOverlay = queuedForConv.length > 0;
+
+    let matchingQueued: QueuedMessageRecord[] = [];
+    if (hasQueuedOverlay) {
+      let metaRow:
+        | { is_hidden: boolean; history_cleared_at: Date | null }
+        | undefined;
+      if (attempt === 0 && typeof participantAuth.is_hidden === "boolean") {
+        metaRow = {
+          is_hidden: participantAuth.is_hidden,
+          history_cleared_at: participantAuth.history_cleared_at ?? null,
+        };
+      } else {
+        const participantMeta = await query<{
+          is_hidden: boolean;
+          history_cleared_at: Date | null;
+        }>(
+          `SELECT is_hidden, history_cleared_at
+           FROM conversation_participants
+           WHERE conversation_id = $1 AND user_id = $2`,
+          [conversationId, currentUserId]
+        );
+        metaRow = participantMeta.rows[0];
+      }
+      if (!metaRow || metaRow.is_hidden) {
+        return {
+          items: [],
+          pagination: {
+            page,
+            limit,
+            total: cursor ? null : 0,
+            totalPages: cursor ? null : 1,
+            hasMore: false,
+            nextCursor: null,
+          },
+        };
+      }
+
+      const nowMs = messageBatcher.nowAligned().getTime();
+      const clearedAtMs = metaRow.history_cleared_at
+        ? metaRow.history_cleared_at.getTime()
+        : null;
+      const cursorMs = cursor ? Date.parse(cursor.createdAt) : null;
+
+      matchingQueued = queuedForConv.filter((m) => {
+        if (clearedAtMs !== null && m.createdAt.getTime() <= clearedAtMs) {
+          return false;
+        }
+        if (m.expiresAt && m.expiresAt.getTime() <= nowMs) {
+          return false;
+        }
+        if (cursor && cursorMs !== null) {
+          const msgMs = m.createdAt.getTime();
+          if (msgMs > cursorMs) return false;
+          if (msgMs === cursorMs && m.id >= cursor.id) return false;
+        }
+        return true;
+      });
+    }
+
+    let total: number | null = null;
+    if (!cursor) {
+      const countResult = await query<{ total: string }>(
+        `SELECT COUNT(*) AS total
+         FROM messages m
+         JOIN conversation_participants cp_self
+           ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
+         WHERE m.conversation_id = $1
+           AND cp_self.is_hidden = FALSE
+           AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
+           AND (m.expires_at IS NULL OR m.expires_at > NOW())`,
+        [conversationId, currentUserId]
+      );
+      total = Number(countResult.rows[0]?.total || 0);
+    }
+
+    const pageOffset = cursor ? 0 : (page - 1) * limit;
+    const offset = matchingQueued.length > 0 ? 0 : pageOffset;
+    const fetchLimit =
+      matchingQueued.length > 0
+        ? cursor
+          ? limit + 1
+          : pageOffset + limit
+        : cursor
+          ? limit + 1
+          : limit;
+    const params: unknown[] = [conversationId, currentUserId, fetchLimit, offset];
+    const cursorClause = cursor
+      ? "AND (m.created_at, m.id) < ($5::timestamptz, $6::uuid)"
+      : "";
+    if (cursor) params.push(cursor.createdAt, cursor.id);
+
+    const result = await query<MessageRow>(
+      `SELECT *
+       FROM (
+         SELECT
+           m.id,
+           m.conversation_id,
+           m.sender_id,
+           m.reply_to_id,
+           m.content,
+           m.message_type,
+           m.is_pinned,
+           m.pinned_by,
+           m.pinned_at,
+            m.forwarded_from_id,
+            m.expires_at,
+            m.client_message_id,
+            m.disappearing_ttl_seconds,
+            m.first_read_at,
+            m.read_completed_at,
+            m.is_encrypted,
+           m.encryption_version,
+           m.sender_device_id,
+           CASE
+             WHEN m.is_encrypted AND m.encrypted_envelopes IS NOT NULL THEN (
+               SELECT COALESCE(jsonb_agg(env), '[]'::jsonb)
+               FROM jsonb_array_elements(m.encrypted_envelopes) AS env
+          WHERE env->>'recipientUserId' = ($2::uuid)::text
+             )
+             ELSE NULL
+           END AS encrypted_envelopes,
+           m.created_at,
+           m.updated_at,
+           m.deleted_at,
+           EXISTS (
+             SELECT 1 FROM starred_messages sm
+             WHERE sm.message_id = m.id AND sm.user_id = $2
+           ) AS is_starred,
+           COALESCE((
+             SELECT json_agg(
+               json_build_object(
+                 'emoji', r_agg.emoji,
+                 'count', r_agg.cnt,
+                 'userIds', r_agg.user_ids,
+                 'reactedByMe', ($2::uuid = ANY(r_agg.user_ids))
+               )
+               ORDER BY r_agg.first_at ASC
+             )
+             FROM (
+               SELECT
+                 mr.emoji,
+                 COUNT(*)::int AS cnt,
+                 ARRAY_AGG(mr.user_id ORDER BY mr.created_at ASC) AS user_ids,
+                 MIN(mr.created_at) AS first_at
+               FROM message_reactions mr
+               WHERE mr.message_id = m.id
+               GROUP BY mr.emoji
+             ) r_agg
+           ), '[]'::json) AS reactions_json,
+           vm.id AS voice_id,
+           vm.mime_type AS voice_mime_type,
+           vm.duration_ms AS voice_duration_ms,
+           vm.byte_size AS voice_byte_size,
+           vm.waveform AS voice_waveform,
+           ma.id AS attachment_id,
+           ma.file_name AS attachment_file_name,
+           ma.mime_type AS attachment_mime_type,
+           ma.byte_size AS attachment_byte_size,
+           CASE
+             WHEN m.sender_id = $2 THEN (
+               SELECT
+                 CASE
+                   WHEN BOOL_AND(ms.status = 'read') THEN 'read'
+                   WHEN BOOL_OR(ms.status IN ('delivered', 'read')) THEN 'delivered'
+                   ELSE 'sent'
+                 END
+               FROM message_statuses ms
+               WHERE ms.message_id = m.id
+             )
+             ELSE (
+               SELECT ms.status
+               FROM message_statuses ms
+               WHERE ms.message_id = m.id AND ms.user_id = $2
+               LIMIT 1
+             )
+           END AS aggregated_status
+         FROM messages m
+         LEFT JOIN voice_messages vm ON vm.message_id = m.id
+         LEFT JOIN message_attachments ma ON ma.message_id = m.id
+         JOIN conversation_participants cp_self
+           ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
+          WHERE m.conversation_id = $1
+            AND cp_self.is_hidden = FALSE
+            AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
+            AND (m.expires_at IS NULL OR m.expires_at > NOW())
+            ${cursorClause}
+          ORDER BY m.created_at DESC, m.id DESC
+          LIMIT $3 OFFSET $4
+        ) sub
+        ORDER BY sub.created_at ASC, sub.id ASC`,
+      params
     );
-    total = Number(countResult.rows[0]?.total || 0);
+
+    if (attempt === 0 && messageBatcher.getFlushEpoch() !== epochBefore) {
+      continue;
+    }
+
+    if (matchingQueued.length === 0) {
+      // Rows come back oldest→newest within the page (outer ORDER BY ASC).
+      // In cursor mode we fetched limit+1: the extra oldest row proves
+      // hasMore and is dropped from the presented page.
+      const hasMore = cursor
+        ? result.rows.length > limit
+        : total !== null && page * limit < total;
+      const pageRows =
+        cursor && result.rows.length > limit
+          ? result.rows.slice(1)
+          : result.rows;
+      const mapped = pageRows.map((row) => {
+        const item = mapMessageRow(row);
+        if (
+          viewerDeviceId &&
+          item.isEncrypted &&
+          Array.isArray(item.encryptedEnvelopes)
+        ) {
+          item.encryptedEnvelopes = item.encryptedEnvelopes.filter(
+            (env) =>
+              env.recipientUserId === currentUserId &&
+              env.recipientDeviceId === viewerDeviceId
+          );
+        }
+        return item;
+      });
+      const items = await attachReplyPreviews(
+        conversationId,
+        currentUserId,
+        mapped
+      );
+      const nextCursor =
+        hasMore && items.length > 0
+          ? encodeMessageCursor({ createdAt: items[0].createdAt, id: items[0].id })
+          : null;
+
+      return {
+        items,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages:
+            total === null ? null : Math.max(1, Math.ceil(total / limit)),
+          hasMore,
+          nextCursor,
+        },
+      };
+    }
+
+    const byId = new Map<string, MessageResponse>();
+    for (const row of result.rows) {
+      const item = mapMessageRow(row);
+      if (
+        viewerDeviceId &&
+        item.isEncrypted &&
+        Array.isArray(item.encryptedEnvelopes)
+      ) {
+        item.encryptedEnvelopes = item.encryptedEnvelopes.filter(
+          (env) =>
+            env.recipientUserId === currentUserId &&
+            env.recipientDeviceId === viewerDeviceId
+        );
+      }
+      byId.set(item.id, item);
+    }
+
+    let unseenQueuedCount = 0;
+    for (const qm of matchingQueued) {
+      if (!byId.has(qm.id)) {
+        unseenQueuedCount += 1;
+        const item = mapQueuedMessageToResponse(qm, currentUserId);
+        if (
+          viewerDeviceId &&
+          item.isEncrypted &&
+          Array.isArray(item.encryptedEnvelopes)
+        ) {
+          item.encryptedEnvelopes = item.encryptedEnvelopes.filter(
+            (env) =>
+              env.recipientUserId === currentUserId &&
+              env.recipientDeviceId === viewerDeviceId
+          );
+        }
+        byId.set(item.id, item);
+      }
+    }
+
+    const mergedDesc = Array.from(byId.values()).sort((a, b) => {
+      const diff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+      if (diff !== 0) return diff;
+      return b.id.localeCompare(a.id);
+    });
+
+    if (total !== null) {
+      total += unseenQueuedCount;
+    }
+
+    const hasMore = cursor
+      ? mergedDesc.length > limit
+      : total !== null && page * limit < total;
+    const pageDesc = cursor
+      ? mergedDesc.slice(0, limit)
+      : mergedDesc.slice(pageOffset, pageOffset + limit);
+    const pageAsc = pageDesc.reverse();
+
+    const items = await attachReplyPreviews(
+      conversationId,
+      currentUserId,
+      pageAsc
+    );
+    const nextCursor =
+      hasMore && items.length > 0
+        ? encodeMessageCursor({ createdAt: items[0].createdAt, id: items[0].id })
+        : null;
+
+    return {
+      items,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages:
+          total === null ? null : Math.max(1, Math.ceil(total / limit)),
+        hasMore,
+        nextCursor,
+      },
+    };
   }
 
-  const offset = cursor ? 0 : (page - 1) * limit;
-  const fetchLimit = cursor ? limit + 1 : limit;
-  const params: unknown[] = [conversationId, currentUserId, fetchLimit, offset];
-  const cursorClause = cursor
-    ? "AND (m.created_at, m.id) < ($5::timestamptz, $6::uuid)"
-    : "";
-  if (cursor) params.push(cursor.createdAt, cursor.id);
-
-  const result = await query<MessageRow>(
-    `SELECT *
-     FROM (
-       SELECT
-         m.id,
-         m.conversation_id,
-         m.sender_id,
-         m.reply_to_id,
-         m.content,
-         m.message_type,
-         m.is_pinned,
-         m.pinned_by,
-         m.pinned_at,
-          m.forwarded_from_id,
-          m.expires_at,
-          m.client_message_id,
-          m.disappearing_ttl_seconds,
-          m.first_read_at,
-          m.read_completed_at,
-          m.is_encrypted,
-         m.encryption_version,
-         m.sender_device_id,
-         CASE
-           WHEN m.is_encrypted AND m.encrypted_envelopes IS NOT NULL THEN (
-             SELECT COALESCE(jsonb_agg(env), '[]'::jsonb)
-             FROM jsonb_array_elements(m.encrypted_envelopes) AS env
-        WHERE env->>'recipientUserId' = ($2::uuid)::text
-           )
-           ELSE NULL
-         END AS encrypted_envelopes,
-         m.created_at,
-         m.updated_at,
-         m.deleted_at,
-         EXISTS (
-           SELECT 1 FROM starred_messages sm
-           WHERE sm.message_id = m.id AND sm.user_id = $2
-         ) AS is_starred,
-         COALESCE((
-           SELECT json_agg(
-             json_build_object(
-               'emoji', r_agg.emoji,
-               'count', r_agg.cnt,
-               'userIds', r_agg.user_ids,
-               'reactedByMe', ($2::uuid = ANY(r_agg.user_ids))
-             )
-             ORDER BY r_agg.first_at ASC
-           )
-           FROM (
-             SELECT
-               mr.emoji,
-               COUNT(*)::int AS cnt,
-               ARRAY_AGG(mr.user_id ORDER BY mr.created_at ASC) AS user_ids,
-               MIN(mr.created_at) AS first_at
-             FROM message_reactions mr
-             WHERE mr.message_id = m.id
-             GROUP BY mr.emoji
-           ) r_agg
-         ), '[]'::json) AS reactions_json,
-         vm.id AS voice_id,
-         vm.mime_type AS voice_mime_type,
-         vm.duration_ms AS voice_duration_ms,
-         vm.byte_size AS voice_byte_size,
-         vm.waveform AS voice_waveform,
-         ma.id AS attachment_id,
-         ma.file_name AS attachment_file_name,
-         ma.mime_type AS attachment_mime_type,
-         ma.byte_size AS attachment_byte_size,
-         CASE
-           WHEN m.sender_id = $2 THEN (
-             SELECT
-               CASE
-                 WHEN BOOL_AND(ms.status = 'read') THEN 'read'
-                 WHEN BOOL_OR(ms.status IN ('delivered', 'read')) THEN 'delivered'
-                 ELSE 'sent'
-               END
-             FROM message_statuses ms
-             WHERE ms.message_id = m.id
-           )
-           ELSE (
-             SELECT ms.status
-             FROM message_statuses ms
-             WHERE ms.message_id = m.id AND ms.user_id = $2
-             LIMIT 1
-           )
-         END AS aggregated_status
-       FROM messages m
-       LEFT JOIN voice_messages vm ON vm.message_id = m.id
-       LEFT JOIN message_attachments ma ON ma.message_id = m.id
-       JOIN conversation_participants cp_self
-         ON cp_self.conversation_id = m.conversation_id AND cp_self.user_id = $2
-        WHERE m.conversation_id = $1
-          AND cp_self.is_hidden = FALSE
-          AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
-          AND (m.expires_at IS NULL OR m.expires_at > NOW())
-          ${cursorClause}
-        ORDER BY m.created_at DESC, m.id DESC
-        LIMIT $3 OFFSET $4
-      ) sub
-      ORDER BY sub.created_at ASC, sub.id ASC`,
-    params
-  );
-
-  // Rows come back oldest→newest within the page (outer ORDER BY ASC).
-  // In cursor mode we fetched limit+1: the extra oldest row proves
-  // hasMore and is dropped from the presented page.
-  const hasMore = cursor
-    ? result.rows.length > limit
-    : total !== null && page * limit < total;
-  const pageRows =
-    cursor && result.rows.length > limit
-      ? result.rows.slice(1)
-      : result.rows;
-  const mapped = pageRows.map((row) => {
-    const item = mapMessageRow(row);
-    if (
-      viewerDeviceId &&
-      item.isEncrypted &&
-      Array.isArray(item.encryptedEnvelopes)
-    ) {
-      item.encryptedEnvelopes = item.encryptedEnvelopes.filter(
-        (env) =>
-          env.recipientUserId === currentUserId &&
-          env.recipientDeviceId === viewerDeviceId
-      );
-    }
-    return item;
-  });
-  const items = await attachReplyPreviews(
-    conversationId,
-    currentUserId,
-    mapped
-  );
-  const nextCursor =
-    hasMore && items.length > 0
-      ? encodeMessageCursor({ createdAt: items[0].createdAt, id: items[0].id })
-      : null;
-
-  return {
-    items,
-    pagination: {
-      page,
-      limit,
-      total,
-      totalPages:
-        total === null ? null : Math.max(1, Math.ceil(total / limit)),
-      hasMore,
-      nextCursor,
-    },
-  };
+  throw new AppError("Failed to load conversation messages", 500, "MESSAGE_READ_FAILED");
 }
 
 async function emitMessageEventScoped(
   conversationId: string,
   eventName: "message:new" | "message:updated",
-  message: MessageResponse
+  message: MessageResponse,
+  knownParticipantIds?: string[]
 ): Promise<void> {
   const io = getSocketIO();
   if (!io) return;
@@ -1115,15 +1375,19 @@ async function emitMessageEventScoped(
   // Collect sockets from both the conversation room and every active
   // participant's user:<id> room so newly connected sockets (or sockets
   // that have not yet completed async room joins) never miss message:new.
-  const participantsRes = await query<{ user_id: string }>(
-    `SELECT user_id
-     FROM conversation_participants
-     WHERE conversation_id = $1 AND is_hidden = FALSE`,
-    [conversationId]
-  );
+  let participantIds = knownParticipantIds;
+  if (!participantIds) {
+    const participantsRes = await query<{ user_id: string }>(
+      `SELECT user_id
+       FROM conversation_participants
+       WHERE conversation_id = $1 AND is_hidden = FALSE`,
+      [conversationId]
+    );
+    participantIds = participantsRes.rows.map((r) => r.user_id);
+  }
   const rooms = [
     `conversation:${conversationId}`,
-    ...participantsRes.rows.map((r) => `user:${r.user_id}`),
+    ...participantIds.map((uid) => `user:${uid}`),
   ];
   const roomOperator = io.in(rooms) as {
     fetchSockets?: () => Promise<
@@ -1186,6 +1450,37 @@ export async function sendMessage(
     clientMessageId?: string;
   }
 ): Promise<MessageResponse> {
+  if (messageBatcher.isShuttingDown()) {
+    throw new AppError(
+      "Server is shutting down; message cannot be queued",
+      503,
+      "SERVER_SHUTTING_DOWN"
+    );
+  }
+
+  return messageBatcher.runWithClientMessageIdCoalescing(
+    conversationId,
+    senderId,
+    input.clientMessageId,
+    async () => sendMessageInternal(conversationId, senderId, input)
+  );
+}
+
+async function sendMessageInternal(
+  conversationId: string,
+  senderId: string,
+  input: {
+    content: string;
+    messageType?: MessageContentType;
+    replyToId?: string;
+    isEncrypted?: boolean;
+    encryptionVersion?: number;
+    senderDeviceId?: number;
+    encryptedEnvelopes?: EncryptedEnvelope[];
+    attachmentToken?: string;
+    clientMessageId?: string;
+  }
+): Promise<MessageResponse> {
   const timingStartedAt = Date.now();
 
   const verifiedAttachment = input.attachmentToken
@@ -1199,8 +1494,54 @@ export async function sendMessage(
       : "[Encrypted message]"
     : input.content.trim();
 
-  const { message, unhiddenRecipientIds, recipientIds, deduped } =
-    await withTransaction(async (client) => {
+  const preliminaryAttachment = verifiedAttachment
+    ? {
+        id: "00000000-0000-0000-0000-000000000000",
+        fileName: verifiedAttachment.fileName,
+        mimeType: verifiedAttachment.mimeType,
+        byteSize: verifiedAttachment.byteSize,
+        cloudinaryPublicId: verifiedAttachment.cloudinaryPublicId,
+        cloudinaryUrl: verifiedAttachment.cloudinaryUrl,
+        cloudinaryResourceType: verifiedAttachment.cloudinaryResourceType,
+      }
+    : null;
+
+  const preliminaryBytes = estimateQueuedMessageBytes({
+    conversationId,
+    senderId,
+    replyToId: input.replyToId || null,
+    content: trimmedContent,
+    messageType: input.messageType || "text",
+    expiresAt: null,
+    isEncrypted,
+    encryptionVersion: isEncrypted ? (input.encryptionVersion ?? 1) : null,
+    senderDeviceId: isEncrypted ? (input.senderDeviceId ?? null) : null,
+    encryptedEnvelopes:
+      isEncrypted && input.encryptedEnvelopes
+        ? input.encryptedEnvelopes
+        : null,
+    clientMessageId: input.clientMessageId ?? null,
+    disappearingTtlSeconds: null,
+    attachment: preliminaryAttachment,
+    recipientStatuses: [],
+  });
+
+  const sendOp: InFlightSendOperation = messageBatcher.beginSendOperation();
+  let reservation: QueueCapacityReservation | null = null;
+  let queuedRecord!: QueuedMessageRecord;
+  let unhiddenRecipientIds: string[] = [];
+  let recipientIds: string[] = [];
+
+  try {
+    // For sends without clientMessageId, reserve queue capacity before opening
+    // a PostgreSQL pool connection so overloaded bursts fail immediately at 503.
+    if (!input.clientMessageId) {
+      reservation = messageBatcher.reserveCapacity(preliminaryBytes, {
+        operation: sendOp,
+      });
+    }
+
+    const txResult = await withTransaction(async (client) => {
       const authz = await authorizeConversation(client, conversationId, senderId);
       logMessageTiming("authz_done", timingStartedAt, {
         conversationId,
@@ -1211,6 +1552,21 @@ export async function sendMessage(
       // authorizeConversation, so a retry reconciles to the original
       // without a duplicate or quota change.
       if (input.clientMessageId) {
+        const queuedExisting = messageBatcher.findByClientMessageId(
+          conversationId,
+          senderId,
+          input.clientMessageId
+        );
+        if (queuedExisting) {
+          return {
+            queuedInput: null as QueuedMessageInput | null,
+            existingMessage: mapQueuedMessageToResponse(queuedExisting, senderId),
+            unhiddenRecipientIds: [] as string[],
+            recipientIds: [] as string[],
+            deduped: true,
+          };
+        }
+
         const existing = await findMessageByClientId(
           client,
           conversationId,
@@ -1219,12 +1575,19 @@ export async function sendMessage(
         );
         if (existing) {
           return {
-            message: mapMessageRow(existing),
+            queuedInput: null as QueuedMessageInput | null,
+            existingMessage: mapMessageRow(existing),
             unhiddenRecipientIds: [] as string[],
             recipientIds: [] as string[],
             deduped: true,
           };
         }
+      }
+
+      if (!reservation) {
+        reservation = messageBatcher.reserveCapacity(preliminaryBytes, {
+          operation: sendOp,
+        });
       }
 
       const disappearingTtlSeconds = await enforceRequestQuota(
@@ -1239,7 +1602,10 @@ export async function sendMessage(
       );
       logMessageTiming("quota_checked", timingStartedAt, { conversationId });
 
-      if (input.replyToId) {
+      if (
+        input.replyToId &&
+        !messageBatcher.hasMessageInConversation(input.replyToId, conversationId)
+      ) {
         const replyCheck = await client.query<{ id: string }>(
           "SELECT id FROM messages WHERE id = $1 AND conversation_id = $2",
           [input.replyToId, conversationId]
@@ -1253,119 +1619,132 @@ export async function sendMessage(
         }
       }
 
-    const inserted = await client.query<MessageRow>(
-      `INSERT INTO messages (
-         conversation_id, sender_id, reply_to_id, content, message_type, expires_at,
-         is_encrypted, encryption_version, sender_device_id, encrypted_envelopes,
-         client_message_id, disappearing_ttl_seconds
-       )
-       VALUES ($1, $2, $3, $4, $5, NULL, $6, $7, $8, $9::jsonb, $10, $11)
-       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at,
-                 client_message_id, disappearing_ttl_seconds, first_read_at, read_completed_at,
-                 is_encrypted, encryption_version, sender_device_id, encrypted_envelopes,
-                 created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
-      [
+      const {
+        recipientIds: sendRecipientIds,
+        unhiddenRecipientIds: sendUnhiddenRecipientIds,
+      } = await unhideRecipientsAndTouchConversation(client, conversationId, senderId);
+
+      const recipientStatuses = sendRecipientIds.map((userId) => ({
+        userId,
+        status: (isUserOnline(userId) ? "delivered" : "sent") as MessageStatusType,
+      }));
+
+      const messageId = crypto.randomUUID();
+      const createdAt = messageBatcher.nextMonotonicTimestamp();
+
+      const attachment = verifiedAttachment
+        ? {
+            id: crypto.randomUUID(),
+            fileName: verifiedAttachment.fileName,
+            mimeType: verifiedAttachment.mimeType,
+            byteSize: verifiedAttachment.byteSize,
+            cloudinaryPublicId: verifiedAttachment.cloudinaryPublicId,
+            cloudinaryUrl: verifiedAttachment.cloudinaryUrl,
+            cloudinaryResourceType: verifiedAttachment.cloudinaryResourceType,
+          }
+        : null;
+
+      const prepared: QueuedMessageInput = {
+        id: messageId,
         conversationId,
         senderId,
-        input.replyToId || null,
-        trimmedContent,
-        input.messageType || "text",
+        replyToId: input.replyToId || null,
+        content: trimmedContent,
+        messageType: input.messageType || "text",
+        expiresAt: null,
         isEncrypted,
-        isEncrypted ? (input.encryptionVersion ?? 1) : null,
-        isEncrypted ? (input.senderDeviceId ?? null) : null,
-        isEncrypted && input.encryptedEnvelopes
-          ? JSON.stringify(input.encryptedEnvelopes)
-          : null,
-        input.clientMessageId ?? null,
+        encryptionVersion: isEncrypted ? (input.encryptionVersion ?? 1) : null,
+        senderDeviceId: isEncrypted ? (input.senderDeviceId ?? null) : null,
+        encryptedEnvelopes:
+          isEncrypted && input.encryptedEnvelopes
+            ? input.encryptedEnvelopes
+            : null,
+        clientMessageId: input.clientMessageId ?? null,
         disappearingTtlSeconds,
-      ]
-    );
+        createdAt,
+        updatedAt: createdAt,
+        attachment,
+        recipientStatuses,
+      };
 
-    const createdMessage = inserted.rows[0];
+      messageBatcher.adjustReservation(reservation, prepared);
 
-    if (verifiedAttachment) {
-      const attInserted = await client.query<{
-        id: string;
-        file_name: string;
-        mime_type: string;
-        byte_size: number;
-      }>(
-        `INSERT INTO message_attachments (
-           message_id,
-           conversation_id,
-           sender_id,
-           file_name,
-           mime_type,
-           byte_size,
-           attachment_data,
-           cloudinary_public_id,
-           cloudinary_url,
-           cloudinary_resource_type
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9)
-         RETURNING id, file_name, mime_type, byte_size`,
-        [
-          createdMessage.id,
-          conversationId,
-          senderId,
-          verifiedAttachment.fileName,
-          verifiedAttachment.mimeType,
-          verifiedAttachment.byteSize,
-          verifiedAttachment.cloudinaryPublicId,
-          verifiedAttachment.cloudinaryUrl,
-          verifiedAttachment.cloudinaryResourceType,
-        ]
-      );
-      const attRow = attInserted.rows[0];
-      createdMessage.attachment_id = attRow.id;
-      createdMessage.attachment_file_name = attRow.file_name;
-      createdMessage.attachment_mime_type = attRow.mime_type;
-      createdMessage.attachment_byte_size = attRow.byte_size;
+      return {
+        queuedInput: prepared,
+        existingMessage: null as MessageResponse | null,
+        unhiddenRecipientIds: sendUnhiddenRecipientIds,
+        recipientIds: sendRecipientIds,
+        deduped: false,
+      };
+    });
+
+    if (txResult.deduped && txResult.existingMessage) {
+      reservation?.release();
+      logMessageTiming("persisted", timingStartedAt, {
+        conversationId,
+        messageId: txResult.existingMessage.id,
+        clientMessageId: input.clientMessageId ?? null,
+        deduped: true,
+      });
+      const hydratedDeduped = txResult.existingMessage.replyToId
+        ? (
+            await attachReplyPreviews(conversationId, senderId, [
+              txResult.existingMessage,
+            ])
+          )[0]
+        : txResult.existingMessage;
+      return { ...hydratedDeduped, deduped: true };
     }
-    logMessageTiming("inserted", timingStartedAt, { conversationId });
 
-    const {
-      recipientIds: sendRecipientIds,
-      unhiddenRecipientIds: sendUnhiddenRecipientIds,
-    } = await unhideRecipientsAndTouchConversation(client, conversationId, senderId);
-
-    const overallStatus = await insertRecipientStatuses(
-      client,
-      createdMessage.id,
-      sendRecipientIds
+    queuedRecord = messageBatcher.enqueue(
+      txResult.queuedInput!,
+      reservation ?? undefined,
+      { operation: sendOp }
     );
+    unhiddenRecipientIds = txResult.unhiddenRecipientIds;
+    recipientIds = txResult.recipientIds;
+  } finally {
+    reservation?.release();
+    sendOp.finish();
+  }
 
-    createdMessage.aggregated_status = overallStatus;
-    return {
-      message: mapMessageRow(createdMessage),
-      unhiddenRecipientIds: sendUnhiddenRecipientIds,
-      recipientIds: sendRecipientIds,
-      deduped: false,
-    };
-  });
+  const message = mapQueuedMessageToResponse(queuedRecord, senderId);
+  // Keep full envelopes on the event payload so emitMessageEventScoped
+  // can scope each connected socket to its own user/device envelopes.
+  const eventBaseMessage: MessageResponse =
+    queuedRecord.isEncrypted && Array.isArray(queuedRecord.encryptedEnvelopes)
+      ? { ...message, encryptedEnvelopes: queuedRecord.encryptedEnvelopes }
+      : message;
 
-  logMessageTiming("persisted", timingStartedAt, {
+  logMessageTiming("queued", timingStartedAt, {
     conversationId,
     messageId: message.id,
     clientMessageId: input.clientMessageId ?? null,
-    deduped,
+    queueLength: messageBatcher.getQueueLength(),
   });
 
   const hydratedMessage = message.replyToId
     ? (await attachReplyPreviews(conversationId, senderId, [message]))[0]
     : message;
 
-  if (deduped) {
-    // Retry of an already-delivered message: reconcile silently.
-    return { ...hydratedMessage, deduped: true };
-  }
+  const eventPayload =
+    hydratedMessage.replyTo && eventBaseMessage !== message
+      ? { ...eventBaseMessage, replyTo: hydratedMessage.replyTo }
+      : eventBaseMessage === message
+        ? hydratedMessage
+        : eventBaseMessage;
 
   const io = getSocketIO();
   if (io) {
     for (const uid of unhiddenRecipientIds) {
       io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
     }
-    await emitMessageEventScoped(conversationId, "message:new", hydratedMessage);
+    await emitMessageEventScoped(
+      conversationId,
+      "message:new",
+      eventPayload,
+      [senderId, ...recipientIds]
+    );
   }
   logMessageTiming("socket_emitted", timingStartedAt, {
     conversationId,
@@ -1379,6 +1758,7 @@ export async function sendMessage(
     messageType: hydratedMessage.messageType,
     content: hydratedMessage.content,
     isEncrypted: hydratedMessage.isEncrypted,
+    deferMessageFk: true,
   })
     .then(() => {
       logMessageTiming("push_done", timingStartedAt, { messageId: hydratedMessage.id });
@@ -1401,6 +1781,146 @@ export async function editMessage(
     encryptedEnvelopes?: EncryptedEnvelope[];
   }
 ): Promise<MessageResponse> {
+  if (messageBatcher.isFlushingMessage(messageId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
+
+  const queued = messageBatcher.getById(messageId);
+  if (queued) {
+    if (queued.senderId !== userId) {
+      throw new AppError(
+        "You can only edit your own messages",
+        403,
+        "FORBIDDEN_MESSAGE_EDIT"
+      );
+    }
+    if (queued.deletedAt) {
+      throw new AppError("Cannot edit a deleted message", 400, "MESSAGE_DELETED");
+    }
+    if (queued.messageType === "voice") {
+      throw new AppError(
+        "Voice messages cannot be edited",
+        400,
+        "VOICE_MESSAGE_NOT_EDITABLE"
+      );
+    }
+
+    const isEncrypted = Boolean(e2ee?.isEncrypted);
+    const trimmedContent = isEncrypted ? "[Encrypted message]" : content.trim();
+    const charDelta = countChars(trimmedContent) - countChars(queued.content);
+
+    const txResult = await withTransaction(async (client) => {
+      const authz = await authorizeConversation(client, queued.conversationId, userId);
+      await enforceRequestQuota(client, queued.conversationId, userId, authz, {
+        additionalMessages: 0,
+        charDelta,
+      });
+
+      // Mutate in RAM only if the message is not currently mid-flush;
+      // never call waitForActiveFlush() while holding a pool transaction.
+      if (!messageBatcher.isFlushingMessage(messageId)) {
+        const stillQueued = messageBatcher.getById(messageId);
+        if (stillQueued) {
+          stillQueued.content = trimmedContent;
+          if (isEncrypted) {
+            stillQueued.isEncrypted = true;
+            stillQueued.encryptionVersion = e2ee?.encryptionVersion ?? 1;
+            stillQueued.senderDeviceId = e2ee?.senderDeviceId ?? null;
+            stillQueued.encryptedEnvelopes = e2ee?.encryptedEnvelopes
+              ? e2ee.encryptedEnvelopes.map((env) => ({ ...env }))
+              : stillQueued.encryptedEnvelopes;
+          }
+          stillQueued.updatedAt = messageBatcher.nowAligned();
+          messageBatcher.refreshMessageBytes(messageId);
+          return {
+            response: mapQueuedMessageToResponse(stillQueued, userId),
+            needsDbFallback: false,
+          };
+        }
+      }
+
+      return { response: null as MessageResponse | null, needsDbFallback: true };
+    });
+
+    let updatedResult = txResult.response;
+    if (txResult.needsDbFallback || !updatedResult) {
+      if (messageBatcher.isFlushingMessage(messageId)) {
+        await messageBatcher.waitForActiveFlush();
+      }
+      const postFlushQueued = messageBatcher.getById(messageId);
+      if (postFlushQueued) {
+        postFlushQueued.content = trimmedContent;
+        if (isEncrypted) {
+          postFlushQueued.isEncrypted = true;
+          postFlushQueued.encryptionVersion = e2ee?.encryptionVersion ?? 1;
+          postFlushQueued.senderDeviceId = e2ee?.senderDeviceId ?? null;
+          postFlushQueued.encryptedEnvelopes = e2ee?.encryptedEnvelopes
+            ? e2ee.encryptedEnvelopes.map((env) => ({ ...env }))
+            : postFlushQueued.encryptedEnvelopes;
+        }
+        postFlushQueued.updatedAt = messageBatcher.nowAligned();
+        messageBatcher.refreshMessageBytes(messageId);
+        updatedResult = mapQueuedMessageToResponse(postFlushQueued, userId);
+      } else {
+        const updated = await query<MessageRow>(
+          `UPDATE messages
+           SET content = $1,
+               is_encrypted = COALESCE($3, is_encrypted),
+               encryption_version = COALESCE($4, encryption_version),
+               sender_device_id = COALESCE($5, sender_device_id),
+               encrypted_envelopes = COALESCE($6::jsonb, encrypted_envelopes),
+               updated_at = NOW()
+           WHERE id = $2
+           RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type,
+                     is_encrypted, encryption_version, sender_device_id, encrypted_envelopes,
+                     created_at, updated_at, deleted_at,
+             (
+               SELECT
+                 CASE
+                   WHEN BOOL_AND(ms.status = 'read') THEN 'read'
+                   WHEN BOOL_OR(ms.status IN ('delivered', 'read')) THEN 'delivered'
+                   ELSE 'sent'
+                 END
+               FROM message_statuses ms
+               WHERE ms.message_id = messages.id
+             ) AS aggregated_status`,
+          [
+            trimmedContent,
+            messageId,
+            isEncrypted ? true : null,
+            isEncrypted ? (e2ee?.encryptionVersion ?? 1) : null,
+            isEncrypted ? (e2ee?.senderDeviceId ?? null) : null,
+            isEncrypted && e2ee?.encryptedEnvelopes
+              ? JSON.stringify(e2ee.encryptedEnvelopes)
+              : null,
+          ]
+        );
+        if (!updated.rows[0]) {
+          throw new AppError("Message not found", 404, "MESSAGE_NOT_FOUND");
+        }
+        updatedResult = mapMessageRow(updated.rows[0]);
+      }
+    }
+
+    const hydrated = updatedResult.replyToId
+      ? (await attachReplyPreviews(updatedResult.conversationId, userId, [updatedResult]))[0]
+      : updatedResult;
+
+    const latestQueued = messageBatcher.getById(messageId);
+    const eventPayload =
+      latestQueued && latestQueued.isEncrypted && Array.isArray(latestQueued.encryptedEnvelopes)
+        ? { ...hydrated, encryptedEnvelopes: latestQueued.encryptedEnvelopes }
+        : hydrated;
+
+    await emitMessageEventScoped(
+      hydrated.conversationId,
+      "message:updated",
+      eventPayload
+    );
+
+    return hydrated;
+  }
+
   const existing = await query<{
     id: string;
     conversation_id: string;
@@ -1503,6 +2023,48 @@ export async function deleteMessage(
   messageId: string,
   userId: string
 ): Promise<MessageResponse> {
+  if (messageBatcher.isFlushingMessage(messageId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
+
+  const queued = messageBatcher.getById(messageId);
+  if (queued) {
+    await assertConversationParticipant(queued.conversationId, userId);
+
+    if (queued.senderId !== userId) {
+      throw new AppError(
+        "You can only delete your own messages",
+        403,
+        "FORBIDDEN_MESSAGE_DELETE"
+      );
+    }
+
+    if (messageBatcher.isFlushingMessage(messageId)) {
+      await messageBatcher.waitForActiveFlush();
+    }
+    const stillQueued = messageBatcher.getById(messageId);
+    if (stillQueued) {
+      const now = messageBatcher.nowAligned();
+      stillQueued.deletedAt = stillQueued.deletedAt ?? now;
+      stillQueued.updatedAt = now;
+      messageBatcher.refreshMessageBytes(messageId);
+      const mapped = mapQueuedMessageToResponse(stillQueued, userId);
+
+      safeCancelPendingPushJobs([messageId]);
+
+      const io = getSocketIO();
+      if (io) {
+        io.to(`conversation:${mapped.conversationId}`).emit("message:deleted", {
+          id: mapped.id,
+          conversationId: mapped.conversationId,
+          deletedAt: mapped.deletedAt,
+        });
+      }
+
+      return mapped;
+    }
+  }
+
   const existing = await query<{
     id: string;
     conversation_id: string;
@@ -1537,6 +2099,7 @@ export async function deleteMessage(
   );
 
   const mapped = mapMessageRow(updated.rows[0]);
+  safeCancelPendingPushJobs([messageId]);
 
   const io = getSocketIO();
   if (io) {
@@ -1559,6 +2122,71 @@ export async function markMessageAsRead(
   status: MessageStatusType;
   expiresAt: string | null;
 }> {
+  if (messageBatcher.isFlushingMessage(messageId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
+
+  const queued = messageBatcher.getById(messageId);
+  if (queued) {
+    await assertConversationParticipant(queued.conversationId, userId);
+
+    if (messageBatcher.isFlushingMessage(messageId)) {
+      await messageBatcher.waitForActiveFlush();
+    }
+    const stillQueued = messageBatcher.getById(messageId);
+    if (stillQueued) {
+      let expiresAt: Date | null = null;
+      if (stillQueued.senderId !== userId) {
+        const now = messageBatcher.nowAligned();
+        stillQueued.recipientStatuses.set(userId, "read");
+        stillQueued.statusUpdatedAt = now;
+
+        if (stillQueued.disappearingTtlSeconds) {
+          if (!stillQueued.firstReadAt) {
+            stillQueued.firstReadAt = now;
+          }
+          if (!stillQueued.readCompletedAt) {
+            const aggCheck = computeAggregatedStatus(stillQueued.recipientStatuses);
+            if (aggCheck === "read") {
+              stillQueued.readCompletedAt = now;
+              stillQueued.expiresAt = new Date(
+                now.getTime() + stillQueued.disappearingTtlSeconds * 1000
+              );
+              expiresAt = stillQueued.expiresAt;
+            }
+          }
+        }
+
+        const aggregatedStatus = computeAggregatedStatus(stillQueued.recipientStatuses);
+
+        await query(
+          `UPDATE conversation_participants
+           SET last_read_at = NOW()
+           WHERE conversation_id = $1 AND user_id = $2`,
+          [stillQueued.conversationId, userId]
+        );
+
+        const io = getSocketIO();
+        if (io) {
+          io.to(`conversation:${stillQueued.conversationId}`).emit("message:status", {
+            messageId,
+            conversationId: stillQueued.conversationId,
+            userId,
+            status: aggregatedStatus,
+            expiresAt: expiresAt ? expiresAt.toISOString() : null,
+          });
+        }
+      }
+
+      return {
+        messageId,
+        conversationId: stillQueued.conversationId,
+        status: "read",
+        expiresAt: expiresAt ? expiresAt.toISOString() : null,
+      };
+    }
+  }
+
   const existing = await query<{
     id: string;
     conversation_id: string;
@@ -1656,6 +2284,12 @@ export async function markConversationAsRead(
 }> {
   await assertConversationParticipant(conversationId, userId);
 
+  if (messageBatcher.isFlushingConversation(conversationId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
+
+  const preFlushRamIds = messageBatcher.getQueuedMessageIdsForConversation(conversationId);
+
   const { updatedIds, expirations } = await withTransaction(async (client) => {
     const result = await client.query<{ message_id: string }>(
       `UPDATE message_statuses ms
@@ -1713,31 +2347,99 @@ export async function markConversationAsRead(
     return { updatedIds: ids, expirations: completedExpirations };
   });
 
-  if (updatedIds.length > 0) {
-    const aggRes = await query<{
-      message_id: string;
-      aggregated_status: MessageStatusType;
-    }>(
-      `SELECT
-         message_id,
-         CASE
-           WHEN BOOL_AND(status = 'read') THEN 'read'
-           WHEN BOOL_OR(status IN ('delivered', 'read')) THEN 'delivered'
-           ELSE 'sent'
-         END AS aggregated_status
-       FROM message_statuses
-       WHERE message_id = ANY($1::uuid[])
-       GROUP BY message_id`,
-      [updatedIds]
-    );
+  if (messageBatcher.isFlushingConversation(conversationId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
 
-    const fullyReadIds: string[] = [];
-    const deliveredIds: string[] = [];
-    for (const row of aggRes.rows) {
-      if (row.aggregated_status === "read") {
-        fullyReadIds.push(row.message_id);
-      } else if (row.aggregated_status === "delivered") {
-        deliveredIds.push(row.message_id);
+  const ramRead = messageBatcher.markConversationRead(conversationId, userId);
+
+  const updatedIdSet = new Set(updatedIds);
+  const transitionedToDbIds = preFlushRamIds.filter(
+    (id) => !updatedIdSet.has(id) && !messageBatcher.getById(id)
+  );
+  if (transitionedToDbIds.length > 0) {
+    const catchUp = await withTransaction(async (client) => {
+      const res = await client.query<{ message_id: string }>(
+        `UPDATE message_statuses ms
+         SET status = 'read', updated_at = NOW()
+         FROM messages m
+         WHERE ms.message_id = m.id
+           AND m.id = ANY($1::uuid[])
+           AND ms.user_id = $2
+           AND ms.status != 'read'
+         RETURNING ms.message_id`,
+        [transitionedToDbIds, userId]
+      );
+      const catchUpIds = res.rows.map((r) => r.message_id);
+      const catchUpExpirations: Array<{ messageId: string; expiresAt: string | null }> = [];
+      if (catchUpIds.length > 0) {
+        await client.query(
+          `UPDATE messages
+           SET first_read_at = COALESCE(first_read_at, NOW())
+           WHERE id = ANY($1::uuid[]) AND sender_id <> $2
+             AND disappearing_ttl_seconds IS NOT NULL`,
+          [catchUpIds, userId]
+        );
+        const completed = await client.query<{ id: string; expires_at: Date | null }>(
+          `UPDATE messages m
+           SET read_completed_at = NOW(),
+               expires_at = NOW() + make_interval(secs => m.disappearing_ttl_seconds::double precision)
+           WHERE m.id = ANY($1::uuid[])
+             AND m.read_completed_at IS NULL
+             AND m.disappearing_ttl_seconds IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM message_statuses ms
+               WHERE ms.message_id = m.id
+                 AND ms.user_id <> m.sender_id
+                 AND ms.status <> 'read'
+             )
+           RETURNING m.id, m.expires_at`,
+          [catchUpIds]
+        );
+        for (const row of completed.rows) {
+          catchUpExpirations.push({
+            messageId: row.id,
+            expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
+          });
+        }
+      }
+      return { catchUpIds, catchUpExpirations };
+    });
+    updatedIds.push(...catchUp.catchUpIds);
+    expirations.push(...catchUp.catchUpExpirations);
+  }
+
+  const allUpdatedIds = [...updatedIds, ...ramRead.updatedIds];
+  const allExpirations = [...expirations, ...ramRead.expirations];
+
+  if (allUpdatedIds.length > 0) {
+    const fullyReadIds: string[] = [...ramRead.fullyReadIds];
+    const deliveredIds: string[] = [...ramRead.deliveredIds];
+
+    if (updatedIds.length > 0) {
+      const aggRes = await query<{
+        message_id: string;
+        aggregated_status: MessageStatusType;
+      }>(
+        `SELECT
+           message_id,
+           CASE
+             WHEN BOOL_AND(status = 'read') THEN 'read'
+             WHEN BOOL_OR(status IN ('delivered', 'read')) THEN 'delivered'
+             ELSE 'sent'
+           END AS aggregated_status
+         FROM message_statuses
+         WHERE message_id = ANY($1::uuid[])
+         GROUP BY message_id`,
+        [updatedIds]
+      );
+
+      for (const row of aggRes.rows) {
+        if (row.aggregated_status === "read") {
+          fullyReadIds.push(row.message_id);
+        } else if (row.aggregated_status === "delivered") {
+          deliveredIds.push(row.message_id);
+        }
       }
     }
 
@@ -1749,7 +2451,7 @@ export async function markConversationAsRead(
           userId,
           messageIds: fullyReadIds,
           status: "read",
-          expirations,
+          expirations: allExpirations,
         });
       }
       for (const msgId of deliveredIds) {
@@ -1765,12 +2467,18 @@ export async function markConversationAsRead(
 
   return {
     conversationId,
-    updatedMessageIds: updatedIds,
-    expirations,
+    updatedMessageIds: allUpdatedIds,
+    expirations: allExpirations,
   };
 }
 
 export async function markPendingMessagesDelivered(userId: string): Promise<void> {
+  if (messageBatcher.isFlushInProgress()) {
+    await messageBatcher.waitForActiveFlush();
+  }
+
+  const preFlushSentIds = messageBatcher.getQueuedPendingDeliveryIds(userId);
+
   const result = await query<{ message_id: string; conversation_id: string }>(
     `UPDATE message_statuses ms
      SET status = 'delivered', updated_at = NOW()
@@ -1782,12 +2490,45 @@ export async function markPendingMessagesDelivered(userId: string): Promise<void
     [userId]
   );
 
+  if (messageBatcher.isFlushInProgress()) {
+    await messageBatcher.waitForActiveFlush();
+  }
+
+  const ramDelivered = messageBatcher.markPendingDelivered(userId);
+
+  const dbDeliveredSet = new Set(result.rows.map((r) => r.message_id));
+  const transitionedToDbIds = preFlushSentIds.filter(
+    (id) => !dbDeliveredSet.has(id) && !messageBatcher.getById(id)
+  );
+  if (transitionedToDbIds.length > 0) {
+    const catchUp = await query<{ message_id: string; conversation_id: string }>(
+      `UPDATE message_statuses ms
+       SET status = 'delivered', updated_at = NOW()
+       FROM messages m
+       WHERE ms.message_id = m.id
+         AND m.id = ANY($1::uuid[])
+         AND ms.user_id = $2
+         AND ms.status = 'sent'
+       RETURNING ms.message_id, m.conversation_id`,
+      [transitionedToDbIds, userId]
+    );
+    result.rows.push(...catchUp.rows);
+  }
+
   const io = getSocketIO();
-  if (io && result.rows.length > 0) {
+  if (io) {
     for (const row of result.rows) {
       io.to(`conversation:${row.conversation_id}`).emit("message:status", {
         messageId: row.message_id,
         conversationId: row.conversation_id,
+        userId,
+        status: "delivered",
+      });
+    }
+    for (const item of ramDelivered) {
+      io.to(`conversation:${item.conversationId}`).emit("message:status", {
+        messageId: item.messageId,
+        conversationId: item.conversationId,
         userId,
         status: "delivered",
       });
@@ -2242,6 +2983,60 @@ export async function getAttachmentForUser(
   body: Readable;
   contentLength: number | null;
 }> {
+  const queuedMsg = messageBatcher.getByAttachmentId(attachmentId);
+  if (queuedMsg && queuedMsg.attachment) {
+    const accessRes = await query<{
+      is_hidden: boolean;
+      history_cleared_at: Date | null;
+    }>(
+      `SELECT is_hidden, history_cleared_at
+       FROM conversation_participants
+       WHERE conversation_id = $1 AND user_id = $2`,
+      [queuedMsg.conversationId, userId]
+    );
+    const cpRow = accessRes.rows[0];
+    if (
+      !cpRow ||
+      queuedMsg.deletedAt ||
+      cpRow.is_hidden ||
+      (cpRow.history_cleared_at && queuedMsg.createdAt <= cpRow.history_cleared_at)
+    ) {
+      throw new AppError("Attachment not found", 404, "ATTACHMENT_NOT_FOUND");
+    }
+
+    const att = queuedMsg.attachment;
+    const upstream = await openAttachmentFromCloudinary({
+      publicId: att.cloudinaryPublicId,
+      resourceType: att.cloudinaryResourceType,
+    });
+    if (!upstream.body) {
+      throw new AppError(
+        "Attachment data unavailable",
+        502,
+        "CLOUDINARY_DOWNLOAD_FAILED"
+      );
+    }
+    const body = Readable.fromWeb(
+      upstream.body as Parameters<typeof Readable.fromWeb>[0]
+    );
+    const upstreamLength = Number(upstream.headers.get("content-length"));
+    const contentLength =
+      Number.isFinite(upstreamLength) && upstreamLength > 0
+        ? upstreamLength
+        : Number(att.byteSize) > 0
+          ? Number(att.byteSize)
+          : null;
+
+    return {
+      id: att.id,
+      fileName: att.fileName,
+      mimeType: att.mimeType,
+      byteSize: Number(att.byteSize),
+      body,
+      contentLength,
+    };
+  }
+
   const result = await query<{
     id: string;
     file_name: string;
@@ -2333,6 +3128,42 @@ export async function getAttachmentForUser(
 
 
 async function getMessageAccessRow(messageId: string, userId: string) {
+  if (messageBatcher.isFlushingMessage(messageId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
+
+  const queued = messageBatcher.getById(messageId);
+  if (queued) {
+    const cpRes = await query<{
+      is_hidden: boolean;
+      history_cleared_at: Date | null;
+    }>(
+      `SELECT is_hidden, history_cleared_at
+       FROM conversation_participants
+       WHERE conversation_id = $1 AND user_id = $2`,
+      [queued.conversationId, userId]
+    );
+    const cp = cpRes.rows[0];
+    const isExpired = Boolean(
+      queued.expiresAt && queued.expiresAt.getTime() <= messageBatcher.nowAligned().getTime()
+    );
+    const beforeClear = Boolean(
+      cp?.history_cleared_at && queued.createdAt <= cp.history_cleared_at
+    );
+    if (!cp || cp.is_hidden || beforeClear || isExpired) {
+      throw new AppError("Message not found", 404, "MESSAGE_NOT_FOUND");
+    }
+    return {
+      id: queued.id,
+      conversation_id: queued.conversationId,
+      sender_id: queued.senderId,
+      content: queued.content,
+      message_type: queued.messageType,
+      deleted_at: queued.deletedAt,
+      expires_at: queued.expiresAt,
+    };
+  }
+
   const res = await query<{
     id: string;
     conversation_id: string;
@@ -2411,6 +3242,34 @@ export async function toggleMessageReaction(
     throw new AppError("Cannot react to a deleted message", 400, "MESSAGE_DELETED");
   }
 
+  if (messageBatcher.isFlushingMessage(messageId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
+  const queued = messageBatcher.getById(messageId);
+  if (queued) {
+    const current = queued.reactions.get(userId);
+    if (current && normalizeReactionEmoji(current) === emoji) {
+      queued.reactions.delete(userId);
+    } else {
+      queued.reactions.set(userId, emoji);
+    }
+    messageBatcher.refreshMessageBytes(messageId);
+    const reactions = mapQueuedMessageToResponse(queued, userId).reactions ?? [];
+    const io = getSocketIO();
+    if (io) {
+      io.to(`conversation:${msg.conversation_id}`).emit("message:reaction:updated", {
+        messageId,
+        conversationId: msg.conversation_id,
+        reactions: reactions.map(({ emoji: e, count, userIds }) => ({
+          emoji: e,
+          count,
+          userIds,
+        })),
+      });
+    }
+    return { messageId, conversationId: msg.conversation_id, reactions };
+  }
+
   await withTransaction(async (client) => {
     // Serialize this participant's toggles so concurrent taps on different
     // emojis never insert duplicate rows for the same (message_id, user_id).
@@ -2487,6 +3346,32 @@ export async function removeMessageReaction(
     );
   }
   const msg = await getMessageAccessRow(messageId, userId);
+  if (messageBatcher.isFlushingMessage(messageId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
+  const queued = messageBatcher.getById(messageId);
+  if (queued) {
+    const current = queued.reactions.get(userId);
+    if (current && normalizeReactionEmoji(current) === emoji) {
+      queued.reactions.delete(userId);
+      messageBatcher.refreshMessageBytes(messageId);
+    }
+    const reactions = mapQueuedMessageToResponse(queued, userId).reactions ?? [];
+    const io = getSocketIO();
+    if (io) {
+      io.to(`conversation:${msg.conversation_id}`).emit("message:reaction:updated", {
+        messageId,
+        conversationId: msg.conversation_id,
+        reactions: reactions.map(({ emoji: e, count, userIds }) => ({
+          emoji: e,
+          count,
+          userIds,
+        })),
+      });
+    }
+    return { messageId, conversationId: msg.conversation_id, reactions };
+  }
+
   await query(
     `DELETE FROM message_reactions
      WHERE message_id = $1 AND user_id = $2 AND emoji = $3`,
@@ -2526,6 +3411,30 @@ export async function setMessagePinned(
     throw new AppError("Cannot pin a deleted message", 400, "MESSAGE_DELETED");
   }
 
+  if (messageBatcher.isFlushingMessage(messageId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
+  const queued = messageBatcher.getById(messageId);
+  if (queued) {
+    const now = messageBatcher.nowAligned();
+    queued.isPinned = pinned;
+    queued.pinnedBy = pinned ? userId : null;
+    queued.pinnedAt = pinned ? now : null;
+    messageBatcher.refreshMessageBytes(messageId);
+    const payload = {
+      messageId,
+      conversationId: msg.conversation_id,
+      isPinned: queued.isPinned,
+      pinnedBy: queued.pinnedBy,
+      pinnedAt: queued.pinnedAt ? queued.pinnedAt.toISOString() : null,
+    };
+    const io = getSocketIO();
+    if (io) {
+      io.to(`conversation:${msg.conversation_id}`).emit("message:pin:updated", payload);
+    }
+    return payload;
+  }
+
   const updated = await query<{
     is_pinned: boolean;
     pinned_by: string | null;
@@ -2563,6 +3472,20 @@ export async function starMessage(
   starred: boolean
 ): Promise<{ messageId: string; isStarred: boolean }> {
   await getMessageAccessRow(messageId, userId);
+  if (messageBatcher.isFlushingMessage(messageId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
+  const queued = messageBatcher.getById(messageId);
+  if (queued) {
+    if (starred) {
+      queued.starredBy.add(userId);
+    } else {
+      queued.starredBy.delete(userId);
+    }
+    messageBatcher.refreshMessageBytes(messageId);
+    return { messageId, isStarred: starred };
+  }
+
   if (starred) {
     await query(
       `INSERT INTO starred_messages (user_id, message_id)
@@ -2580,51 +3503,82 @@ export async function starMessage(
 }
 
 export async function listStarredMessages(userId: string): Promise<MessageResponse[]> {
-  const result = await query<MessageRow>(
-    `SELECT
-       m.id,
-       m.conversation_id,
-       m.sender_id,
-       m.reply_to_id,
-       m.content,
-       m.message_type,
-       m.is_pinned,
-       m.pinned_by,
-       m.pinned_at,
-       m.forwarded_from_id,
-       m.expires_at,
-       m.created_at,
-       m.updated_at,
-       m.deleted_at,
-       TRUE AS is_starred,
-       '[]'::json AS reactions_json,
-       vm.id AS voice_id,
-       vm.mime_type AS voice_mime_type,
-       vm.duration_ms AS voice_duration_ms,
-       vm.byte_size AS voice_byte_size,
-       vm.waveform AS voice_waveform,
-       ma.id AS attachment_id,
-       ma.file_name AS attachment_file_name,
-       ma.mime_type AS attachment_mime_type,
-       ma.byte_size AS attachment_byte_size,
-       'read'::text AS aggregated_status
-     FROM starred_messages sm
-     JOIN messages m ON m.id = sm.message_id
-     JOIN conversation_participants cp
-       ON cp.conversation_id = m.conversation_id AND cp.user_id = $1
-     LEFT JOIN voice_messages vm ON vm.message_id = m.id
-     LEFT JOIN message_attachments ma ON ma.message_id = m.id
-     WHERE sm.user_id = $1
-       AND m.deleted_at IS NULL
-       AND cp.is_hidden = FALSE
-       AND (cp.history_cleared_at IS NULL OR m.created_at > cp.history_cleared_at)
-       AND (m.expires_at IS NULL OR m.expires_at > NOW())
-     ORDER BY sm.created_at DESC
-     LIMIT 100`,
-    [userId]
-  );
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      await messageBatcher.waitForActiveFlush();
+    }
 
-  return result.rows.map(mapMessageRow);
+    const epochBefore = messageBatcher.getFlushEpoch();
+    const queuedStarred = messageBatcher.getStarredForUser(userId);
+
+    const result = await query<MessageRow>(
+      `SELECT
+         m.id,
+         m.conversation_id,
+         m.sender_id,
+         m.reply_to_id,
+         m.content,
+         m.message_type,
+         m.is_pinned,
+         m.pinned_by,
+         m.pinned_at,
+         m.forwarded_from_id,
+         m.expires_at,
+         m.created_at,
+         m.updated_at,
+         m.deleted_at,
+         TRUE AS is_starred,
+         '[]'::json AS reactions_json,
+         vm.id AS voice_id,
+         vm.mime_type AS voice_mime_type,
+         vm.duration_ms AS voice_duration_ms,
+         vm.byte_size AS voice_byte_size,
+         vm.waveform AS voice_waveform,
+         ma.id AS attachment_id,
+         ma.file_name AS attachment_file_name,
+         ma.mime_type AS attachment_mime_type,
+         ma.byte_size AS attachment_byte_size,
+         'read'::text AS aggregated_status
+       FROM starred_messages sm
+       JOIN messages m ON m.id = sm.message_id
+       JOIN conversation_participants cp
+         ON cp.conversation_id = m.conversation_id AND cp.user_id = $1
+       LEFT JOIN voice_messages vm ON vm.message_id = m.id
+       LEFT JOIN message_attachments ma ON ma.message_id = m.id
+       WHERE sm.user_id = $1
+         AND m.deleted_at IS NULL
+         AND cp.is_hidden = FALSE
+         AND (cp.history_cleared_at IS NULL OR m.created_at > cp.history_cleared_at)
+         AND (m.expires_at IS NULL OR m.expires_at > NOW())
+       ORDER BY sm.created_at DESC
+       LIMIT 100`,
+      [userId]
+    );
+
+    if (attempt === 0 && messageBatcher.getFlushEpoch() !== epochBefore) {
+      continue;
+    }
+
+    if (queuedStarred.length === 0) {
+      return result.rows.map(mapMessageRow);
+    }
+
+    const byId = new Map<string, MessageResponse>();
+    for (const row of result.rows) {
+      const mapped = mapMessageRow(row);
+      byId.set(mapped.id, mapped);
+    }
+    for (const qm of queuedStarred) {
+      if (!byId.has(qm.id)) {
+        byId.set(qm.id, mapQueuedMessageToResponse(qm, userId));
+      }
+    }
+    return Array.from(byId.values())
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, 100);
+  }
+
+  return [];
 }
 
 export async function forwardMessage(
@@ -2652,22 +3606,39 @@ export async function forwardMessage(
         )
       : null;
 
-  const attachmentSource =
-    source.message_type === "image" || source.message_type === "file"
-      ? await query<{
-          file_name: string;
-          mime_type: string;
-          byte_size: number;
-          attachment_data: Buffer | null;
-          cloudinary_public_id: string | null;
-          cloudinary_url: string | null;
-          cloudinary_resource_type: string | null;
-        }>(
-          `SELECT file_name, mime_type, byte_size, attachment_data, cloudinary_public_id, cloudinary_url, cloudinary_resource_type
-           FROM message_attachments WHERE message_id = $1`,
-          [sourceMessageId]
-        )
+  const queuedSource = messageBatcher.getById(sourceMessageId);
+  const queuedAttachmentRow =
+    queuedSource?.attachment &&
+    (source.message_type === "image" || source.message_type === "file")
+      ? {
+          file_name: queuedSource.attachment.fileName,
+          mime_type: queuedSource.attachment.mimeType,
+          byte_size: queuedSource.attachment.byteSize,
+          attachment_data: null as Buffer | null,
+          cloudinary_public_id: queuedSource.attachment.cloudinaryPublicId,
+          cloudinary_url: queuedSource.attachment.cloudinaryUrl,
+          cloudinary_resource_type: queuedSource.attachment.cloudinaryResourceType,
+        }
       : null;
+
+  const attachmentSource =
+    queuedAttachmentRow
+      ? { rows: [queuedAttachmentRow] }
+      : source.message_type === "image" || source.message_type === "file"
+        ? await query<{
+            file_name: string;
+            mime_type: string;
+            byte_size: number;
+            attachment_data: Buffer | null;
+            cloudinary_public_id: string | null;
+            cloudinary_url: string | null;
+            cloudinary_resource_type: string | null;
+          }>(
+            `SELECT file_name, mime_type, byte_size, attachment_data, cloudinary_public_id, cloudinary_url, cloudinary_resource_type
+             FROM message_attachments WHERE message_id = $1`,
+            [sourceMessageId]
+          )
+        : null;
 
   const uniqueTargets = Array.from(new Set(targetConversationIds));
   const createdMessages: MessageResponse[] = [];
@@ -2832,7 +3803,16 @@ export async function deleteExpiredMessages(
   }>
 > {
   const batch = Math.max(1, Math.min(1000, Math.floor(limit) || 200));
-  return withTransaction(async (client) => {
+  const ramExpired = messageBatcher.deleteExpiredMessages(batch);
+  if (ramExpired.length > 0) {
+    safeCancelPendingPushJobs(ramExpired.map((e) => e.messageId));
+  }
+  const remainingLimit = Math.max(0, batch - ramExpired.length);
+  if (remainingLimit === 0) {
+    return ramExpired;
+  }
+
+  const dbExpired = await withTransaction(async (client) => {
     const res = await client.query<{
       id: string;
       conversation_id: string;
@@ -2865,7 +3845,7 @@ export async function deleteExpiredMessages(
               a.cloudinary_public_id, a.cloudinary_resource_type
        FROM deleted d
        LEFT JOIN assets a ON a.message_id = d.id`,
-      [batch]
+      [remainingLimit]
     );
 
     return res.rows.map((row) => ({
@@ -2875,6 +3855,12 @@ export async function deleteExpiredMessages(
       cloudinaryResourceType: row.cloudinary_resource_type,
     }));
   });
+
+  if (dbExpired.length > 0) {
+    messageBatcher.clearReplyToReferences(dbExpired.map((e) => e.messageId));
+  }
+
+  return [...ramExpired, ...dbExpired];
 }
 
 /** Best-effort Cloudinary cleanup for hard-deleted expired messages. */

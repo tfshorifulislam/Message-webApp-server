@@ -8,6 +8,7 @@ import config from "../src/config";
 import { closeDatabasePool, pool } from "../src/config/database";
 import { findOrCreateGoogleUser } from "../src/modules/auth/auth.service";
 import { runDisappearingCleanupOnce } from "../src/modules/messages/disappearing-cleanup";
+import { flushMessageBatch } from "../src/modules/messages/message-batcher";
 import {
   decodeMessageCursor,
   encodeMessageCursor,
@@ -103,6 +104,7 @@ describe("Disappearing messages, cursor pagination & idempotent send", () => {
   });
 
   afterAll(async () => {
+    await flushMessageBatch();
     await new Promise<void>((resolve) => ioServer.close(() => resolve()));
     await new Promise((resolve) => setTimeout(resolve, 150));
     if (createdUserIds.length > 0) {
@@ -179,6 +181,7 @@ describe("Disappearing messages, cursor pagination & idempotent send", () => {
   };
 
   const dbMessage = async (messageId: string) => {
+    await flushMessageBatch();
     const res = await pool.query<{
       id: string;
       expires_at: Date | null;
@@ -487,6 +490,7 @@ describe("Disappearing messages, cursor pagination & idempotent send", () => {
     expect(retry.body.data.id).toBe(first.body.data.id);
     expect(retry.body.data.clientMessageId).toBe(clientMessageId);
 
+    await flushMessageBatch();
     const count = await pool.query<{ count: string }>(
       "SELECT COUNT(*)::text AS count FROM messages WHERE conversation_id = $1 AND client_message_id = $2",
       [conversationId, clientMessageId]

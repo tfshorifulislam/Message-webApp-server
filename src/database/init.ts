@@ -1,7 +1,11 @@
 import fs from "fs";
 import path from "path";
 import { PoolClient } from "pg";
-import { closeDatabasePool, pool } from "../config/database";
+import {
+  closeDatabasePool,
+  pool,
+  syncDbClockOffsetFromDbNow,
+} from "../config/database";
 import { getOrderedMigrationFiles } from "./migrate";
 
 export const REQUIRED_TABLES = [
@@ -1139,6 +1143,8 @@ export async function initializeDatabaseSchema(options?: {
     }
 
     const beforeTables = await getExistingTablesInSchema(client, schema);
+    const clockRes = await client.query<{ db_now: Date }>("SELECT NOW() AS db_now");
+    syncDbClockOffsetFromDbNow(clockRes.rows[0]?.db_now);
     const existingTables: RequiredTableName[] = [];
     const createdTables: RequiredTableName[] = [];
 

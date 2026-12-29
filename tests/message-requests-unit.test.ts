@@ -149,32 +149,31 @@ const client = {
             return { rows: [] };
           }
           if (normalized.startsWith("INSERT INTO messages")) {
-            const [convId, senderId, replyToId, content, messageType] = params as [
-              string,
-              string,
-              string | null,
-              string,
-              "text",
-            ];
-            const id = `msg-${messages.length + 1}`;
-            messages.push({ id, conversation_id: convId, sender_id: senderId, content });
-            const now = new Date();
-            return {
-              rows: [
-                {
-                  id,
-                  conversation_id: convId,
-                  sender_id: senderId,
-                  reply_to_id: replyToId,
-                  content,
-                  message_type: messageType,
-                  created_at: now,
-                  updated_at: now,
-                  deleted_at: null,
-                  aggregated_status: "sent",
-                },
-              ],
-            };
+            const rows: unknown[] = [];
+            for (let i = 0; i < params.length; i += 22) {
+              const id = params[i] as string;
+              const convId = params[i + 1] as string;
+              const senderId = params[i + 2] as string;
+              const replyToId = params[i + 3] as string | null;
+              const content = params[i + 4] as string;
+              const messageType = params[i + 5] as "text";
+              const createdAt = (params[i + 19] as Date) ?? new Date();
+              const updatedAt = (params[i + 20] as Date) ?? createdAt;
+              messages.push({ id, conversation_id: convId, sender_id: senderId, content });
+              rows.push({
+                id,
+                conversation_id: convId,
+                sender_id: senderId,
+                reply_to_id: replyToId,
+                content,
+                message_type: messageType,
+                created_at: createdAt,
+                updated_at: updatedAt,
+                deleted_at: null,
+                aggregated_status: "sent",
+              });
+            }
+            return { rows, rowCount: rows.length };
           }
           if (normalized.startsWith("UPDATE messages") && normalized.includes("SET content = $1")) {
             const [content, msgId] = params as [string, string];
@@ -248,11 +247,13 @@ vi.mock("../src/sockets/presence", () => ({
   isUserOnline: () => false,
 }));
 
+import { flushMessageBatch, messageBatcher } from "../src/modules/messages/message-batcher";
 import { editMessage, sendMessage } from "../src/modules/messages/messages.service";
 import { rejectMessageRequest } from "../src/modules/conversations/conversations.service";
 
 describe("Persistent Relationship & Message Request Limits (unit)", () => {
   beforeEach(() => {
+    messageBatcher.resetForTests();
     relationships.clear();
     conversations.clear();
     participants.clear();
@@ -341,6 +342,7 @@ describe("Persistent Relationship & Message Request Limits (unit)", () => {
     for (let i = 0; i < 4; i++) {
       await sendMessage("conv-req", "user-a", { content: "y".repeat(80) });
     }
+    await flushMessageBatch();
     expect(messages.length).toBe(6);
   });
 

@@ -102,6 +102,11 @@ export interface MessageResponse {
   clientMessageId?: string | null;
   /** True when this send was an idempotent retry (no new message inserted). */
   deduped?: boolean;
+  /**
+   * False when the message has been accepted into the in-memory batch queue and
+   * delivered via Socket.IO, and true once confirmed persisted in PostgreSQL.
+   */
+  persisted?: boolean;
   /** Conversation TTL snapshot taken at send time (null = never expires). */
   disappearingTtlSeconds?: number | null;
   /** Server timestamp of the first recipient read, when known. */

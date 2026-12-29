@@ -50,6 +50,7 @@ import {
 } from "../modules/notifications/push.service";
 import { updateLastSeen } from "../modules/users/users.service";
 import { canAccessStatusRoom } from "../modules/statuses/statuses.service";
+import { AppError } from "../utils/app-error";
 import { addOnlineSocket, removeOnlineSocket } from "./presence";
 
 export const SOCKET_EVENTS = {
@@ -108,12 +109,60 @@ export const SOCKET_EVENTS = {
 
 const uuidSchema = z.string().uuid();
 
-type AckCallback = (response: { ok: boolean; data?: unknown; error?: string }) => void;
+type AckErrorPayload = {
+  ok: false;
+  error: string;
+  code?: string;
+  statusCode?: number;
+};
 
-function replyAck(ack: unknown, payload: { ok: boolean; data?: unknown; error?: string }): void {
+type AckCallback = (response: {
+  ok: boolean;
+  data?: unknown;
+  error?: string;
+  code?: string;
+  statusCode?: number;
+}) => void;
+
+function replyAck(
+  ack: unknown,
+  payload: {
+    ok: boolean;
+    data?: unknown;
+    error?: string;
+    code?: string;
+    statusCode?: number;
+  }
+): void {
   if (typeof ack === "function") {
     (ack as AckCallback)(payload);
   }
+}
+
+export function buildSocketErrorAck(
+  error: unknown,
+  fallbackMessage: string
+): AckErrorPayload {
+  if (error instanceof AppError) {
+    return {
+      ok: false,
+      error: error.message,
+      code: error.code,
+      statusCode: error.statusCode,
+    };
+  }
+  if (error instanceof z.ZodError) {
+    return {
+      ok: false,
+      error: error.issues[0]?.message || fallbackMessage,
+      code: "VALIDATION_ERROR",
+      statusCode: 400,
+    };
+  }
+  return {
+    ok: false,
+    error: error instanceof Error ? error.message : fallbackMessage,
+  };
 }
 
 // Typing indicators are ephemeral UI hints: they must not persist to
@@ -330,10 +379,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
         }
         replyAck(ack, { ok: true, data: message });
       } catch (error) {
-        replyAck(ack, {
-          ok: false,
-          error: error instanceof Error ? error.message : "Failed to send message",
-        });
+        replyAck(ack, buildSocketErrorAck(error, "Failed to send message"));
       }
     }
   );
@@ -344,10 +390,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
       const result = await markMessageAsRead(messageId, user.id);
       replyAck(ack, { ok: true, data: result });
     } catch (error) {
-      replyAck(ack, {
-        ok: false,
-        error: error instanceof Error ? error.message : "Failed to mark message read",
-      });
+      replyAck(ack, buildSocketErrorAck(error, "Failed to mark message read"));
     }
   });
 
@@ -359,10 +402,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
         const result = await markConversationAsRead(conversationId, user.id);
         replyAck(ack, { ok: true, data: result });
       } catch (error) {
-        replyAck(ack, {
-          ok: false,
-          error: error instanceof Error ? error.message : "Failed to mark conversation read",
-        });
+        replyAck(ack, buildSocketErrorAck(error, "Failed to mark conversation read"));
       }
     }
   );

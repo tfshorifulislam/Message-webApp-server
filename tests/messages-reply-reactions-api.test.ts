@@ -6,6 +6,7 @@ import { createApp } from "../src/app";
 import { config } from "../src/config";
 import { closeDatabasePool, pool } from "../src/config/database";
 import { initializeDatabaseSchema } from "../src/database/init";
+import { flushMessageBatch } from "../src/modules/messages/message-batcher";
 import { initializeSocketServer } from "../src/sockets";
 import { signAuthToken } from "../src/utils/jwt";
 import { ALLOWED_MESSAGE_REACTIONS } from "../src/modules/messages/messages.types";
@@ -103,6 +104,7 @@ describe("Message Replies & 7-Emoji Reactions API", () => {
   });
 
   afterAll(async () => {
+    await flushMessageBatch();
     if (httpServer) {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }

@@ -5,6 +5,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import app from "../src/app";
 import { closeDatabasePool, pool } from "../src/config/database";
 import { initializeDatabaseSchema } from "../src/database/init";
+import {
+  flushMessageBatch,
+  MESSAGE_BATCH_MAX_QUEUE_BYTES,
+  messageBatcher,
+} from "../src/modules/messages/message-batcher";
 import { sendMessage } from "../src/modules/messages/messages.service";
 import { initializeSocketServer } from "../src/sockets";
 import { signAuthToken, signSocketToken } from "../src/utils/jwt";
@@ -73,6 +78,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await flushMessageBatch();
   await new Promise<void>((resolve) => server.close(() => resolve()));
   if (createdConversationIds.length > 0) {
     await pool.query("DELETE FROM conversations WHERE id = ANY($1::uuid[])", [
@@ -292,5 +298,64 @@ describe("Message synchronization: real-time socket delivery and cursor paginati
     expect(page3.body.data.map((m: { id: string }) => m.id)).toEqual(
       sentIds.slice(0, 5)
     );
+  });
+
+  it("returns 503 MESSAGE_QUEUE_OVERLOADED and 400 VALIDATION_ERROR codes in Socket.IO message:send ACKs", async () => {
+    const userA = await createUser("ack503a");
+    const userB = await createUser("ack503b");
+
+    const convRes = await request(app)
+      .post("/api/conversations")
+      .set(auth(userA))
+      .send({ participantId: userB.id });
+    expect(convRes.status).toBe(201);
+    const convId = convRes.body.data.id;
+    createdConversationIds.push(convId);
+
+    const socketA = await connectSocket(userA);
+    try {
+      const remainingBytes = Math.max(
+        1,
+        MESSAGE_BATCH_MAX_QUEUE_BYTES - messageBatcher.getQueueBytes()
+      );
+      const saturation = messageBatcher.reserveCapacity(remainingBytes);
+      try {
+        const overloadAck = await new Promise<{
+          ok: boolean;
+          error?: string;
+          code?: string;
+          statusCode?: number;
+        }>((resolve) => {
+          socketA.emit(
+            "message:send",
+            { conversationId: convId, content: "should trigger 503", messageType: "text" },
+            resolve
+          );
+        });
+        expect(overloadAck.ok).toBe(false);
+        expect(overloadAck.code).toBe("MESSAGE_QUEUE_OVERLOADED");
+        expect(overloadAck.statusCode).toBe(503);
+      } finally {
+        saturation.release();
+      }
+
+      const invalidAck = await new Promise<{
+        ok: boolean;
+        error?: string;
+        code?: string;
+        statusCode?: number;
+      }>((resolve) => {
+        socketA.emit(
+          "message:send",
+          { conversationId: convId, content: "", messageType: "text" },
+          resolve
+        );
+      });
+      expect(invalidAck.ok).toBe(false);
+      expect(invalidAck.code).toBe("VALIDATION_ERROR");
+      expect(invalidAck.statusCode).toBe(400);
+    } finally {
+      socketA.disconnect();
+    }
   });
 });
