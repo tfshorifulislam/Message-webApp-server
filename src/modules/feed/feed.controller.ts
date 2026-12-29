@@ -32,6 +32,7 @@ export const getFeedHandler = asyncHandler(
           ? requestedType
           : undefined,
       seed: requestedSeed,
+      surface: "feed",
     });
     res.setHeader("Cache-Control", "no-store");
     res.status(200).json({ success: true, data: result });
@@ -47,6 +48,7 @@ export const getReelsHandler = asyncHandler(
       limit: query.limit,
       type: "video",
       seed: query.seed,
+      surface: "reels",
     });
     res.setHeader("Cache-Control", "no-store");
     res.status(200).json({ success: true, data: result });

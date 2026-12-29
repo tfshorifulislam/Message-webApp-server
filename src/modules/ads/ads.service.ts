@@ -669,6 +669,8 @@ const SPONSORED_SELECT_COLUMNS = `
   u.is_verified AS author_is_verified,
   u.verified_until AS author_verified_until,
   (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+  s.comment_count,
+  s.view_count,
   EXISTS (
     SELECT 1 FROM status_reactions sr2
     WHERE sr2.status_id = s.id AND sr2.user_id = $1
@@ -686,6 +688,7 @@ export async function fetchSponsoredCandidates(
   options: {
     type?: StatusType;
     excludeStatusIds?: string[];
+    excludeCampaignIds?: string[];
     limit?: number;
   }
 ): Promise<SponsoredCandidate[]> {
@@ -699,6 +702,10 @@ export async function fetchSponsoredCandidates(
   const excludeCondition =
     options.excludeStatusIds && options.excludeStatusIds.length > 0
       ? `AND s.id <> ALL($${params.push(options.excludeStatusIds)})`
+      : "";
+  const excludeCampaignCondition =
+    options.excludeCampaignIds && options.excludeCampaignIds.length > 0
+      ? `AND c.id <> ALL($${params.push(options.excludeCampaignIds)}::uuid[])`
       : "";
   const limit = Math.min(
     SPONSORED_CANDIDATE_LIMIT,
@@ -720,6 +727,7 @@ export async function fetchSponsoredCandidates(
        AND s.user_id <> $1
        AND s.deleted_at IS NULL
        AND s.visibility = 'public'
+       AND (s.type <> 'video' OR s.video_url IS NOT NULL)
        AND u.is_active = TRUE
        AND NOT EXISTS (
          SELECT 1 FROM user_relationships ur
@@ -740,6 +748,7 @@ export async function fetchSponsoredCandidates(
               AND ai2.impressed_at >= date_trunc('day', NOW())) < $2
        ${typeCondition}
        ${excludeCondition}
+       ${excludeCampaignCondition}
      ORDER BY c.created_at DESC
      LIMIT $${params.length}`,
     params
@@ -809,6 +818,7 @@ async function assertDeliverable(
      WHERE s.id = $1
        AND s.deleted_at IS NULL
        AND s.visibility = 'public'
+       AND (s.type <> 'video' OR s.video_url IS NOT NULL)
        AND u.is_active = TRUE
        AND NOT EXISTS (
          SELECT 1 FROM user_relationships ur

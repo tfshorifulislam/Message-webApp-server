@@ -257,23 +257,34 @@ export interface DiversifiableEntry {
  * the existing (score, createdAtMs, id) cursor: pagination order is the
  * adjusted-score order on every request.
  */
+export interface DiversifyOptions {
+  disableTypePenalty?: boolean;
+}
+
 export function diversifyRankedEntries<T extends DiversifiableEntry>(
-  entries: T[]
+  entries: T[],
+  options?: DiversifyOptions
 ): T[] {
   const w = FEED_RANKING_WEIGHTS;
   const sorted = [...entries].sort(compareRankedCandidates);
   const authorSeen = new Map<string, number>();
   const typeSeen = new Map<string, number>();
+  const disableTypePenalty = options?.disableTypePenalty ?? false;
 
   return sorted.map((entry) => {
     const authorRank = authorSeen.get(entry.authorId) ?? 0;
-    const typeRank = typeSeen.get(entry.type) ?? 0;
+    const typeRank = disableTypePenalty ? 0 : (typeSeen.get(entry.type) ?? 0);
     authorSeen.set(entry.authorId, authorRank + 1);
-    typeSeen.set(entry.type, typeRank + 1);
+    if (!disableTypePenalty) {
+      typeSeen.set(entry.type, typeRank + 1);
+    }
 
+    const typePenalty = disableTypePenalty
+      ? 0
+      : Math.min(w.sameTypePenaltyCap, w.sameTypePenaltyPerPost * typeRank);
     const penalty =
       Math.min(w.sameAuthorPenaltyCap, w.sameAuthorPenaltyPerPost * authorRank) +
-      Math.min(w.sameTypePenaltyCap, w.sameTypePenaltyPerPost * typeRank);
+      typePenalty;
     if (penalty === 0) return entry;
     return { ...entry, score: round6(entry.score - penalty) };
   });
@@ -303,6 +314,7 @@ export interface RefreshSessionRankingOptions {
   sessionSeed: string;
   variationWeight?: number;
   maxStreakBreakGap?: number;
+  disableTypePenalty?: boolean;
 }
 
 /**
@@ -327,7 +339,9 @@ export function applyRefreshSessionRanking<T extends DiversifiableEntry>(
     return { ...entry, score: round6(entry.score + jitter) };
   });
 
-  const diversified = diversifyRankedEntries(varied);
+  const diversified = diversifyRankedEntries(varied, {
+    disableTypePenalty: options.disableTypePenalty,
+  });
   diversified.sort(compareRankedCandidates);
 
   const remaining = [...diversified];

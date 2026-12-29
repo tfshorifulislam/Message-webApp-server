@@ -21,7 +21,6 @@ import {
   extractStatusTopics,
   findTopicMatches,
   FeedCandidateSignals,
-  isAfterCursor,
   learnedWeightedTerms,
   MAX_EXCLUDED_TOPICS,
   MAX_INTERESTS,
@@ -77,33 +76,28 @@ interface RankedEntry {
 }
 
 /* ------------------------------------------------------------------ */
-/* Cursor (opaque, HMAC-signed, tuple-comparison pagination)           */
+/* Cursor (opaque, HMAC-signed, session + tail keyset pagination)      */
 /* ------------------------------------------------------------------ */
 
-interface FeedCursorPayloadV1 {
-  v: 1;
-  s: number;
-  c: number;
-  i: string;
-}
-
-interface FeedCursorPayloadV2 {
-  v: 2;
-  s: number;
-  c: number;
-  i: string;
+interface FeedCursorPayloadV3 {
+  v: 3;
+  u: string;
+  m: string;
   r: string;
   t: number;
+  o: number;
+  tc?: number;
+  ti?: string;
 }
 
-type FeedCursorPayload = FeedCursorPayloadV1 | FeedCursorPayloadV2;
-
 interface DecodedFeedCursor {
-  score: number;
-  createdAtMs: number;
-  id: string;
-  sessionSeed?: string;
-  anchorMs?: number;
+  userId: string;
+  feedSurface: string;
+  sessionSeed: string;
+  anchorMs: number;
+  offset: number;
+  tailCreatedAtMs?: number;
+  tailId?: string;
 }
 
 function signCursorPayload(payload: string): string {
@@ -112,18 +106,25 @@ function signCursorPayload(payload: string): string {
     .digest("base64url");
 }
 
-function encodeFeedCursor(
-  entry: RankedEntry,
-  sessionSeed: string,
-  anchorMs: number
-): string {
-  const payload: FeedCursorPayloadV2 = {
-    v: 2,
-    s: entry.score,
-    c: entry.createdAtMs,
-    i: entry.id,
-    r: sessionSeed,
-    t: anchorMs,
+function encodeFeedCursor(args: {
+  userId: string;
+  feedSurface: string;
+  sessionSeed: string;
+  anchorMs: number;
+  offset: number;
+  tailCreatedAtMs?: number;
+  tailId?: string;
+}): string {
+  const payload: FeedCursorPayloadV3 = {
+    v: 3,
+    u: args.userId,
+    m: args.feedSurface,
+    r: args.sessionSeed,
+    t: args.anchorMs,
+    o: args.offset,
+    ...(args.tailCreatedAtMs !== undefined && args.tailId !== undefined
+      ? { tc: args.tailCreatedAtMs, ti: args.tailId }
+      : {}),
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString(
     "base64url"
@@ -131,7 +132,10 @@ function encodeFeedCursor(
   return `${encoded}.${signCursorPayload(encoded)}`;
 }
 
-function decodeFeedCursor(cursor: string): DecodedFeedCursor {
+function decodeFeedCursor(
+  cursor: string,
+  expected: { userId: string; feedSurface: string }
+): DecodedFeedCursor {
   const invalid = () =>
     new AppError("Invalid feed cursor", 400, "INVALID_FEED_CURSOR");
 
@@ -139,9 +143,9 @@ function decodeFeedCursor(cursor: string): DecodedFeedCursor {
   if (parts.length !== 2) throw invalid();
   const [encoded, signature] = parts;
 
-  const expected = signCursorPayload(encoded);
+  const expectedSig = signCursorPayload(encoded);
   const signatureBuffer = Buffer.from(signature);
-  const expectedBuffer = Buffer.from(expected);
+  const expectedBuffer = Buffer.from(expectedSig);
   if (
     signatureBuffer.length !== expectedBuffer.length ||
     !timingSafeEqual(signatureBuffer, expectedBuffer)
@@ -156,43 +160,53 @@ function decodeFeedCursor(cursor: string): DecodedFeedCursor {
     throw invalid();
   }
 
-  const candidate = payload as Partial<FeedCursorPayload>;
+  const candidate = payload as Partial<FeedCursorPayloadV3>;
   if (
     candidate === null ||
     typeof candidate !== "object" ||
-    typeof candidate.s !== "number" ||
-    !Number.isFinite(candidate.s) ||
-    typeof candidate.c !== "number" ||
-    !Number.isFinite(candidate.c) ||
-    typeof candidate.i !== "string" ||
-    candidate.i.length === 0
+    candidate.v !== 3 ||
+    typeof candidate.u !== "string" ||
+    candidate.u !== expected.userId ||
+    typeof candidate.m !== "string" ||
+    candidate.m !== expected.feedSurface ||
+    typeof candidate.r !== "string" ||
+    candidate.r.length === 0 ||
+    candidate.r.length > 128 ||
+    typeof candidate.t !== "number" ||
+    !Number.isFinite(candidate.t) ||
+    candidate.t <= 0 ||
+    typeof candidate.o !== "number" ||
+    !Number.isSafeInteger(candidate.o) ||
+    candidate.o < 0
   ) {
     throw invalid();
   }
 
-  if (candidate.v === 1) {
-    return { score: candidate.s, createdAtMs: candidate.c, id: candidate.i };
+  const hasTailCreated = candidate.tc !== undefined;
+  const hasTailId = candidate.ti !== undefined;
+  if (hasTailCreated !== hasTailId) {
+    throw invalid();
   }
-
   if (
-    candidate.v === 2 &&
-    typeof candidate.r === "string" &&
-    candidate.r.length > 0 &&
-    candidate.r.length <= 128 &&
-    typeof candidate.t === "number" &&
-    Number.isFinite(candidate.t) &&
-    candidate.t > 0
+    hasTailCreated &&
+    (typeof candidate.tc !== "number" ||
+      !Number.isFinite(candidate.tc) ||
+      typeof candidate.ti !== "string" ||
+      candidate.ti.length === 0)
   ) {
-    return {
-      score: candidate.s,
-      createdAtMs: candidate.c,
-      id: candidate.i,
-      sessionSeed: candidate.r,
-      anchorMs: candidate.t,
-    };
+    throw invalid();
   }
 
-  throw invalid();
+  return {
+    userId: candidate.u,
+    feedSurface: candidate.m,
+    sessionSeed: candidate.r,
+    anchorMs: candidate.t,
+    offset: candidate.o,
+    ...(hasTailCreated
+      ? { tailCreatedAtMs: candidate.tc, tailId: candidate.ti }
+      : {}),
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -296,6 +310,7 @@ const STATUS_SELECT_COLUMNS = `
 const FEED_ELIGIBILITY = `
   s.deleted_at IS NULL
   AND s.visibility = 'public'
+  AND (s.type <> 'video' OR s.video_url IS NOT NULL)
   AND u.is_active = TRUE
   AND NOT EXISTS (
     SELECT 1 FROM user_relationships ur
@@ -367,7 +382,7 @@ async function fetchFeedCandidates(
         JOIN users u ON u.id = s.user_id
         WHERE ${FEED_ELIGIBILITY}
           AND s.user_id <> $1
-          AND s.user_id NOT IN (SELECT author_id FROM mutual_authors)
+          AND NOT EXISTS (SELECT 1 FROM mutual_authors ma WHERE ma.author_id = s.user_id)
           ${FEED_NOT_HIDDEN}
           ${FEED_NOT_LIVE_CAMPAIGN}
           ${typeCondition}
@@ -379,6 +394,197 @@ async function fetchFeedCandidates(
     params
   );
   return res.rows;
+}
+
+async function fetchStatusesByIds(
+  userId: string,
+  ids: string[],
+  type?: StatusType
+): Promise<StatusRow[]> {
+  if (ids.length === 0) return [];
+  const params: Array<string | string[]> = [userId, ids];
+  const typeCondition = type ? `AND s.type = $${params.push(type)}` : "";
+  const res = await query<StatusRow>(
+    `SELECT ${STATUS_SELECT_COLUMNS}
+     FROM user_statuses s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.id = ANY($2::uuid[])
+       AND ${FEED_ELIGIBILITY}
+       AND s.user_id <> $1
+       ${FEED_NOT_HIDDEN}
+       ${FEED_NOT_LIVE_CAMPAIGN}
+       ${typeCondition}
+     ORDER BY array_position($2::uuid[], s.id)`,
+    params
+  );
+  return res?.rows ?? [];
+}
+
+async function fetchTailCandidates(
+  userId: string,
+  options: {
+    type?: StatusType;
+    anchorMs: number;
+    excludeIds: string[];
+    tailCreatedAtMs?: number;
+    tailId?: string;
+    limit: number;
+  }
+): Promise<StatusRow[]> {
+  const params: Array<string | number | Date | string[]> = [
+    userId,
+    new Date(options.anchorMs),
+  ];
+  const typeCondition = options.type
+    ? `AND s.type = $${params.push(options.type)}`
+    : "";
+  const excludeCondition =
+    options.excludeIds.length > 0
+      ? `AND s.id <> ALL($${params.push(options.excludeIds)}::uuid[])`
+      : "";
+  const keysetCondition =
+    options.tailCreatedAtMs !== undefined && options.tailId !== undefined
+      ? `AND (s.created_at, s.id) < ($${params.push(new Date(options.tailCreatedAtMs))}, $${params.push(options.tailId)}::uuid)`
+      : "";
+  const limitParam = params.push(options.limit);
+
+  const res = await query<StatusRow>(
+    `SELECT ${STATUS_SELECT_COLUMNS}
+     FROM user_statuses s
+     JOIN users u ON u.id = s.user_id
+     WHERE ${FEED_ELIGIBILITY}
+       AND s.user_id <> $1
+       AND s.created_at <= $2
+       ${typeCondition}
+       ${excludeCondition}
+       ${keysetCondition}
+       ${FEED_NOT_HIDDEN}
+       ${FEED_NOT_LIVE_CAMPAIGN}
+     ORDER BY s.created_at DESC, s.id DESC
+     LIMIT $${limitParam}`,
+    params
+  );
+  return res?.rows ?? [];
+}
+
+async function hasMoreTailCandidates(
+  userId: string,
+  options: {
+    type?: StatusType;
+    anchorMs: number;
+    excludeIds: string[];
+    tailCreatedAtMs?: number;
+    tailId?: string;
+  }
+): Promise<boolean> {
+  const rows = await fetchTailCandidates(userId, { ...options, limit: 1 });
+  return rows.length > 0;
+}
+
+interface StoredFeedSession {
+  anchorMs: number;
+  orderedIds: string[];
+  feedSources: FeedItem["feedSource"][];
+  recommendationReasons: string[];
+  servedSponsoredIds: string[];
+}
+
+async function loadFeedSession(
+  userId: string,
+  feedSurface: string,
+  sessionSeed: string
+): Promise<StoredFeedSession | null> {
+  try {
+    const res = await query<{
+      anchor_ms: string | number;
+      ordered_ids: string[];
+      feed_sources: string[];
+      recommendation_reasons: string[];
+      served_sponsored_ids: string[];
+    }>(
+      `SELECT anchor_ms, ordered_ids, feed_sources, recommendation_reasons, served_sponsored_ids
+       FROM feed_sessions
+       WHERE user_id = $1 AND feed_surface = $2 AND session_seed = $3
+         AND expires_at > NOW()`,
+      [userId, feedSurface, sessionSeed]
+    );
+    const row = res?.rows?.[0];
+    if (!row) return null;
+    return {
+      anchorMs: Number(row.anchor_ms),
+      orderedIds: row.ordered_ids ?? [],
+      feedSources: (row.feed_sources ?? []) as FeedItem["feedSource"][],
+      recommendationReasons: row.recommendation_reasons ?? [],
+      servedSponsoredIds: row.served_sponsored_ids ?? [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function saveFeedSession(args: {
+  userId: string;
+  feedSurface: string;
+  sessionSeed: string;
+  anchorMs: number;
+  orderedIds: string[];
+  feedSources: string[];
+  recommendationReasons: string[];
+  servedSponsoredIds: string[];
+}): Promise<void> {
+  try {
+    await query(
+      `INSERT INTO feed_sessions (
+         user_id, feed_surface, session_seed, anchor_ms,
+         ordered_ids, feed_sources, recommendation_reasons, served_sponsored_ids,
+         expires_at
+       )
+       VALUES ($1, $2, $3, $4, $5::uuid[], $6::text[], $7::text[], $8::uuid[], NOW() + INTERVAL '2 hours')
+       ON CONFLICT (user_id, feed_surface, session_seed) DO UPDATE SET
+         anchor_ms = EXCLUDED.anchor_ms,
+         ordered_ids = EXCLUDED.ordered_ids,
+         feed_sources = EXCLUDED.feed_sources,
+         recommendation_reasons = EXCLUDED.recommendation_reasons,
+         served_sponsored_ids = EXCLUDED.served_sponsored_ids,
+         expires_at = NOW() + INTERVAL '2 hours'`,
+      [
+        args.userId,
+        args.feedSurface,
+        args.sessionSeed,
+        args.anchorMs,
+        args.orderedIds,
+        args.feedSources,
+        args.recommendationReasons,
+        args.servedSponsoredIds,
+      ]
+    );
+    if (Math.random() < 0.01) {
+      await query(`DELETE FROM feed_sessions WHERE expires_at <= NOW()`);
+    }
+  } catch {
+    // Non-fatal in mocked unit tests or transient DB hiccups.
+  }
+}
+
+async function appendServedSponsoredIds(
+  userId: string,
+  feedSurface: string,
+  sessionSeed: string,
+  campaignIds: string[]
+): Promise<void> {
+  if (campaignIds.length === 0) return;
+  try {
+    await query(
+      `UPDATE feed_sessions
+       SET served_sponsored_ids = ARRAY(
+         SELECT DISTINCT unnest(array_cat(served_sponsored_ids, $4::uuid[]))
+       )
+       WHERE user_id = $1 AND feed_surface = $2 AND session_seed = $3`,
+      [userId, feedSurface, sessionSeed, campaignIds]
+    );
+  } catch {
+    // Non-fatal
+  }
 }
 
 interface ViewerHistoryRow {
@@ -555,87 +761,94 @@ async function fetchReportedAuthorIds(userId: string): Promise<Set<string>> {
 /* ------------------------------------------------------------------ */
 
 /**
- * Inserts eligible sponsored posts into one organic page at random
- * positions (never first, never replacing organic items). Candidates
- * come from the ads delivery service (approved campaigns, budget and
- * per-viewer frequency caps, block/hide exclusions); relevance here
- * reuses the same preference/history signals as organic ranking.
- * Sponsored items are excluded from cursor math entirely.
+ * Selects up to `maxSponsored` eligible sponsored posts for one feed page,
+ * excluding organic candidates and campaigns already served in this session.
  */
-async function insertSponsoredItems(args: {
+async function pickSponsoredItems(args: {
   userId: string;
   type?: StatusType;
   preferences: FeedPreferences;
-  history: Awaited<ReturnType<typeof fetchViewerHistory>>;
+  history: ViewerHistory | null;
   organicCandidateIds: string[];
-  organicItems: FeedItem[];
+  excludeCampaignIds: string[];
+  maxSponsored: number;
 }): Promise<FeedItem[]> {
-  return runWithLoveReadConsistency(async () => {
-    const candidates = await fetchSponsoredCandidates(args.userId, {
-      type: args.type,
-      excludeStatusIds: args.organicCandidateIds,
-      limit: 20,
-    });
-    if (candidates.length === 0) return args.organicItems;
-
-    const scored: Array<{
-      relevance: number;
-      createdAtMs: number;
-      row: StatusRow;
-      campaignId: string;
-    }> = [];
-    for (const candidate of candidates) {
-      const row = candidate.row;
-      const topics = extractStatusTopics({
-        type: row.type,
-        textContent: row.text_content,
-      });
-      const isExcluded = args.preferences.excludedTopics.some((topic) =>
-        topicMatchesInterest(topics, topic)
-      );
-      if (isExcluded) continue;
-
-      const explicitMatch =
-        findTopicMatches(topics, args.preferences.interests).length > 0;
-      const learnedMatch = topicsIntersectTerms(
-        topics,
-        args.history.learnedTerms,
-        args.history.learnedMultiWordTerms
-      );
-      const authorAffinity = args.history.authorAffinity.get(row.user_id) ?? 0;
-      const relevance =
-        (explicitMatch ? 2 : 0) + (learnedMatch ? 1 : 0) + authorAffinity * 0.25;
-
-      scored.push({
-        relevance,
-        createdAtMs: new Date(row.created_at).getTime(),
-        row,
-        campaignId: candidate.campaignId,
-      });
-    }
-
-    scored.sort(
-      (a, b) => b.relevance - a.relevance || b.createdAtMs - a.createdAtMs
-    );
-
-    const pickedCandidates = scored.slice(0, SPONSORED_PER_PAGE);
-    const signedPicked = await Promise.all(
-      pickedCandidates.map(async (picked) => ({
-        ...(await mapAndSignStatusRow(picked.row)),
-        feedSource: "sponsored" as const,
-        sponsoredCampaignId: picked.campaignId,
-      }))
-    );
-    const overlaidPicked = await applyPendingLoveOverlay(signedPicked, args.userId);
-
-    const items = [...args.organicItems];
-    for (const sponsoredItem of overlaidPicked) {
-      // Random varying position, never displacing the first organic post.
-      const position = 1 + Math.floor(Math.random() * items.length);
-      items.splice(position, 0, sponsoredItem);
-    }
-    return items;
+  if (args.maxSponsored <= 0) return [];
+  const candidates = await fetchSponsoredCandidates(args.userId, {
+    type: args.type,
+    excludeStatusIds: args.organicCandidateIds,
+    excludeCampaignIds: args.excludeCampaignIds,
+    limit: 20,
   });
+  if (candidates.length === 0) return [];
+
+  const scored: Array<{
+    relevance: number;
+    createdAtMs: number;
+    row: StatusRow;
+    campaignId: string;
+  }> = [];
+  for (const candidate of candidates) {
+    const row = candidate.row;
+    const topics = extractStatusTopics({
+      type: row.type,
+      textContent: row.text_content,
+    });
+    const isExcluded = args.preferences.excludedTopics.some((topic) =>
+      topicMatchesInterest(topics, topic)
+    );
+    if (isExcluded) continue;
+
+    const explicitMatch =
+      findTopicMatches(topics, args.preferences.interests).length > 0;
+    const learnedMatch = args.history
+      ? topicsIntersectTerms(
+          topics,
+          args.history.learnedTerms,
+          args.history.learnedMultiWordTerms
+        )
+      : false;
+    const authorAffinity =
+      args.history?.authorAffinity.get(row.user_id) ?? 0;
+    const relevance =
+      (explicitMatch ? 2 : 0) + (learnedMatch ? 1 : 0) + authorAffinity * 0.25;
+
+    scored.push({
+      relevance,
+      createdAtMs: new Date(row.created_at).getTime(),
+      row,
+      campaignId: candidate.campaignId,
+    });
+  }
+
+  scored.sort(
+    (a, b) => b.relevance - a.relevance || b.createdAtMs - a.createdAtMs
+  );
+
+  const pickedCandidates = scored.slice(0, Math.min(SPONSORED_PER_PAGE, args.maxSponsored));
+  if (pickedCandidates.length === 0) return [];
+
+  const signedPicked = await Promise.all(
+    pickedCandidates.map(async (picked) => ({
+      ...(await mapAndSignStatusRow(picked.row)),
+      feedSource: "sponsored" as const,
+      sponsoredCampaignId: picked.campaignId,
+    }))
+  );
+  return applyPendingLoveOverlay(signedPicked, args.userId);
+}
+
+function mergeSponsoredIntoOrganic(
+  organicItems: FeedItem[],
+  sponsoredItems: FeedItem[]
+): FeedItem[] {
+  const items = [...organicItems];
+  for (const sponsoredItem of sponsoredItems) {
+    // Random varying position, never displacing the first organic post.
+    const position = 1 + Math.floor(Math.random() * items.length);
+    items.splice(position, 0, sponsoredItem);
+  }
+  return items;
 }
 
 export async function getPersonalizedFeed(
@@ -645,31 +858,215 @@ export async function getPersonalizedFeed(
     limit: number;
     type?: StatusType;
     seed?: string;
+    surface?: "feed" | "reels";
   }
 ): Promise<FeedPage> {
   const { limit } = options;
+  const feedSurface =
+    options.surface === "reels"
+      ? "reels"
+      : options.type
+        ? `feed:${options.type}`
+        : "feed:all";
   const cursorPosition = options.cursor
-    ? decodeFeedCursor(options.cursor)
+    ? decodeFeedCursor(options.cursor, { userId, feedSurface })
     : null;
   const sessionAnchorMs = cursorPosition?.anchorMs ?? Date.now();
   const sessionSeed =
     cursorPosition?.sessionSeed ??
-    (cursorPosition ? "v1-default" : options.seed?.trim() || randomBytes(8).toString("hex"));
+    (options.seed?.trim() || randomBytes(8).toString("hex"));
 
   const [preferences, reportedAuthorIds] = await Promise.all([
     getFeedPreferences(userId),
     fetchReportedAuthorIds(userId),
   ]);
 
-  const {
-    organicItems,
-    organicCandidateIds,
-    history,
-    nextCursor,
-    hasMore,
-  } = await runWithLoveReadConsistency(async () => {
+  return runWithLoveReadConsistency(async () => {
+    const maxSponsored = limit > 1 ? SPONSORED_PER_PAGE : 0;
+
+    // ----------------------------------------------------------------
+    // Paginated request (cursor present): use frozen session + tail
+    // ----------------------------------------------------------------
+    if (cursorPosition) {
+      const session = await loadFeedSession(userId, feedSurface, sessionSeed);
+      if (!session) {
+        throw new AppError("Invalid feed cursor", 400, "INVALID_FEED_CURSOR");
+      }
+
+      let selectedEntries: Array<{
+        row: StatusRow;
+        feedSource: FeedItem["feedSource"];
+        recommendationReason?: string;
+        consumedOffset?: number;
+      }> = [];
+      let nextOffset = cursorPosition.offset;
+      let nextTailCreatedAtMs = cursorPosition.tailCreatedAtMs;
+      let nextTailId = cursorPosition.tailId;
+      let hasMoreOrganic = false;
+      let inTailMode = cursorPosition.tailCreatedAtMs !== undefined;
+
+      // Phase 1: Serve remaining items from frozen ranked head
+      if (!inTailMode && cursorPosition.offset < session.orderedIds.length) {
+        const fetchWindow = Math.min(
+          session.orderedIds.length - cursorPosition.offset,
+          limit + 20
+        );
+        const sliceIds = session.orderedIds.slice(
+          cursorPosition.offset,
+          cursorPosition.offset + fetchWindow
+        );
+        const rows = await fetchStatusesByIds(userId, sliceIds, options.type);
+        const rowById = new Map(rows.map((r) => [r.id, r]));
+
+        for (let i = 0; i < sliceIds.length; i += 1) {
+          const id = sliceIds[i];
+          const row = rowById.get(id);
+          const idxInSession = cursorPosition.offset + i;
+          nextOffset = idxInSession + 1;
+          if (!row) continue;
+          const reason = session.recommendationReasons[idxInSession];
+          selectedEntries.push({
+            row,
+            feedSource: session.feedSources[idxInSession] ?? "public",
+            ...(reason ? { recommendationReason: reason } : {}),
+            consumedOffset: idxInSession + 1,
+          });
+          if (selectedEntries.length >= limit + 1) break;
+        }
+
+        if (selectedEntries.length > limit) {
+          hasMoreOrganic = true;
+          selectedEntries = selectedEntries.slice(0, limit);
+          nextOffset =
+            selectedEntries[selectedEntries.length - 1].consumedOffset ??
+            nextOffset;
+        } else if (nextOffset < session.orderedIds.length) {
+          hasMoreOrganic = true;
+        }
+      }
+
+      // Phase 2: Transition to keyset-paginated tail beyond ranked head
+      if (selectedEntries.length < limit) {
+        inTailMode = true;
+        const needed = limit - selectedEntries.length + 1;
+        const tailRows = await fetchTailCandidates(userId, {
+          type: options.type,
+          anchorMs: session.anchorMs,
+          excludeIds: session.orderedIds,
+          tailCreatedAtMs: nextTailCreatedAtMs,
+          tailId: nextTailId,
+          limit: needed,
+        });
+        if (tailRows.length > limit - selectedEntries.length) {
+          hasMoreOrganic = true;
+        }
+        const takeCount = Math.min(
+          tailRows.length,
+          limit - selectedEntries.length
+        );
+        for (let i = 0; i < takeCount; i += 1) {
+          const row = tailRows[i];
+          selectedEntries.push({ row, feedSource: "public" });
+          nextTailCreatedAtMs = new Date(row.created_at).getTime();
+          nextTailId = row.id;
+        }
+        nextOffset = session.orderedIds.length;
+      }
+
+      const sponsoredItems =
+        selectedEntries.length > 0 && maxSponsored > 0
+          ? await pickSponsoredItems({
+              userId,
+              type: options.type,
+              preferences,
+              history: null,
+              organicCandidateIds: session.orderedIds.concat(
+                selectedEntries.map((e) => e.row.id)
+              ),
+              excludeCampaignIds: session.servedSponsoredIds,
+              maxSponsored: Math.min(maxSponsored, limit - 1),
+            })
+          : [];
+
+      const organicTake = Math.max(
+        selectedEntries.length > 0 ? 1 : 0,
+        limit - sponsoredItems.length
+      );
+      if (selectedEntries.length > organicTake) {
+        hasMoreOrganic = true;
+        selectedEntries = selectedEntries.slice(0, organicTake);
+        const last = selectedEntries[selectedEntries.length - 1];
+        if (last?.consumedOffset !== undefined) {
+          nextOffset = last.consumedOffset;
+          nextTailCreatedAtMs = undefined;
+          nextTailId = undefined;
+        } else if (last) {
+          nextTailCreatedAtMs = new Date(last.row.created_at).getTime();
+          nextTailId = last.row.id;
+        }
+      } else if (!hasMoreOrganic && selectedEntries.length > 0) {
+        hasMoreOrganic = await hasMoreTailCandidates(userId, {
+          type: options.type,
+          anchorMs: session.anchorMs,
+          excludeIds: session.orderedIds,
+          tailCreatedAtMs: nextTailCreatedAtMs,
+          tailId: nextTailId,
+        });
+      }
+
+      const mapped = await Promise.all(
+        selectedEntries.map(async (entry) => ({
+          ...(await mapAndSignStatusRow(entry.row)),
+          feedSource: entry.feedSource,
+          ...(entry.recommendationReason
+            ? { recommendationReason: entry.recommendationReason }
+            : {}),
+        }))
+      );
+      const organicItems = await applyPendingLoveOverlay(mapped, userId);
+
+      if (sponsoredItems.length > 0) {
+        const newlyServed = sponsoredItems
+          .map((s) => s.sponsoredCampaignId)
+          .filter((id): id is string => Boolean(id));
+        await appendServedSponsoredIds(
+          userId,
+          feedSurface,
+          sessionSeed,
+          newlyServed
+        );
+      }
+
+      const items =
+        organicItems.length > 0 && sponsoredItems.length > 0
+          ? mergeSponsoredIntoOrganic(organicItems, sponsoredItems)
+          : organicItems;
+
+      const nextCursor =
+        hasMoreOrganic && selectedEntries.length > 0
+          ? encodeFeedCursor({
+              userId,
+              feedSurface,
+              sessionSeed,
+              anchorMs: session.anchorMs,
+              offset: nextOffset,
+              ...(nextTailCreatedAtMs !== undefined && nextTailId !== undefined
+                ? {
+                    tailCreatedAtMs: nextTailCreatedAtMs,
+                    tailId: nextTailId,
+                  }
+                : {}),
+            })
+          : null;
+
+      return { items, nextCursor, hasMore: hasMoreOrganic };
+    }
+
+    // ----------------------------------------------------------------
+    // Initial request (no cursor): rank head and persist frozen session
+    // ----------------------------------------------------------------
     const [candidates, viewerHistory] = await Promise.all([
-      fetchFeedCandidates(userId, options.type, cursorPosition?.anchorMs),
+      fetchFeedCandidates(userId, options.type),
       fetchViewerHistory(userId),
     ]);
     const mutualEngagement = await fetchMutualEngagement(
@@ -703,9 +1100,12 @@ export async function getPersonalizedFeed(
         explicitInterestMatchCount: explicitMatches.length,
         hasLearnedTopicMatch: learnedTopicMatchStrength > 0,
         learnedTopicMatchStrength,
-        authorInteractionCount: viewerHistory.authorLikeAffinity.get(row.user_id) ?? 0,
-        authorCommentCount: viewerHistory.authorCommentAffinity.get(row.user_id) ?? 0,
-        authorViewCount: viewerHistory.authorViewAffinity.get(row.user_id) ?? 0,
+        authorInteractionCount:
+          viewerHistory.authorLikeAffinity.get(row.user_id) ?? 0,
+        authorCommentCount:
+          viewerHistory.authorCommentAffinity.get(row.user_id) ?? 0,
+        authorViewCount:
+          viewerHistory.authorViewAffinity.get(row.user_id) ?? 0,
         mutualEngagementCount: mutualEngagement.get(row.id) ?? 0,
         isReportedAuthor: reportedAuthorIds.has(row.user_id),
         reactionCount: Number(row.reaction_count ?? 0),
@@ -730,20 +1130,51 @@ export async function getPersonalizedFeed(
       });
     }
 
-    // Session-seeded jitter, author/type diversity, and streak spreading all
-    // bake cleanly into strictly monotonic descending scores so the signed
-    // cursor paginates one ranking session consistently with zero duplicates.
-    const ranked = applyRefreshSessionRanking(entries, { sessionSeed });
+    const ranked = applyRefreshSessionRanking(entries, {
+      sessionSeed,
+      disableTypePenalty: options.type !== undefined,
+    });
     ranked.sort(compareRankedCandidates);
 
-    const visible = cursorPosition
-      ? ranked.filter(
-          (entry) =>
-            entry.id !== cursorPosition.id && isAfterCursor(entry, cursorPosition)
-        )
-      : ranked;
-    const page = visible.slice(0, limit);
-    const pageHasMore = visible.length > limit;
+    const effectiveAnchorMs = entries.reduce(
+      (maxMs, entry) => Math.max(maxMs, entry.createdAtMs),
+      sessionAnchorMs
+    );
+
+    const orderedIds = ranked.map((e) => e.id);
+    const initialPool = ranked.slice(0, limit);
+
+    const sponsoredItems =
+      initialPool.length > 0 && maxSponsored > 0
+        ? await pickSponsoredItems({
+            userId,
+            type: options.type,
+            preferences,
+            history: viewerHistory,
+            organicCandidateIds: orderedIds,
+            excludeCampaignIds: [],
+            maxSponsored: Math.min(maxSponsored, limit - 1),
+          })
+        : [];
+
+    const organicTake =
+      initialPool.length > 0
+        ? Math.max(1, limit - sponsoredItems.length)
+        : 0;
+    const page = initialPool.slice(0, organicTake);
+
+    let hasMoreOrganic = ranked.length > page.length;
+    if (
+      !hasMoreOrganic &&
+      page.length > 0 &&
+      candidates.length >= MUTUAL_CANDIDATE_LIMIT
+    ) {
+      hasMoreOrganic = await hasMoreTailCandidates(userId, {
+        type: options.type,
+        anchorMs: effectiveAnchorMs,
+        excludeIds: orderedIds,
+      });
+    }
 
     const mapped = await Promise.all(
       page.map(async (entry) => ({
@@ -754,36 +1185,49 @@ export async function getPersonalizedFeed(
           : {}),
       }))
     );
-    const overlaid = await applyPendingLoveOverlay(mapped, userId);
+    const organicItems = await applyPendingLoveOverlay(mapped, userId);
+
+    const newlyServedSponsored = sponsoredItems
+      .map((s) => s.sponsoredCampaignId)
+      .filter((id): id is string => Boolean(id));
+
+    if (hasMoreOrganic) {
+      await saveFeedSession({
+        userId,
+        feedSurface,
+        sessionSeed,
+        anchorMs: effectiveAnchorMs,
+        orderedIds,
+        feedSources: ranked.map((e) => e.feedSource),
+        recommendationReasons: ranked.map(
+          (e) => e.recommendationReason ?? ""
+        ),
+        servedSponsoredIds: newlyServedSponsored,
+      });
+    }
+
+    const items =
+      organicItems.length > 0 && sponsoredItems.length > 0
+        ? mergeSponsoredIntoOrganic(organicItems, sponsoredItems)
+        : organicItems;
+
+    const nextCursor =
+      hasMoreOrganic && page.length > 0
+        ? encodeFeedCursor({
+            userId,
+            feedSurface,
+            sessionSeed,
+            anchorMs: effectiveAnchorMs,
+            offset: page.length,
+          })
+        : null;
 
     return {
-      organicItems: overlaid,
-      organicCandidateIds: ranked.map((entry) => entry.id),
-      history: viewerHistory,
-      nextCursor: pageHasMore
-        ? encodeFeedCursor(page[page.length - 1], sessionSeed, sessionAnchorMs)
-        : null,
-      hasMore: pageHasMore,
+      items,
+      nextCursor,
+      hasMore: hasMoreOrganic,
     };
   });
-
-  const items =
-    organicItems.length > 0
-      ? await insertSponsoredItems({
-          userId,
-          type: options.type,
-          preferences,
-          history,
-          organicCandidateIds,
-          organicItems,
-        })
-      : organicItems;
-
-  return {
-    items,
-    nextCursor,
-    hasMore,
-  };
 }
 
 /* ------------------------------------------------------------------ */

@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { authenticate } from "../../middleware/auth.middleware";
+import { feedReadRateLimiter } from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   getFeedHandler,
@@ -16,7 +17,12 @@ import {
 const router = Router();
 router.use(authenticate);
 
-router.get("/", validate({ query: feedQuerySchema }), getFeedHandler);
+router.get(
+  "/",
+  feedReadRateLimiter,
+  validate({ query: feedQuerySchema }),
+  getFeedHandler
+);
 
 router.get("/preferences", getFeedPreferencesHandler);
 

@@ -38,6 +38,7 @@ export const REQUIRED_TABLES = [
   "feed_preferences",
   "feed_impressions",
   "feed_hidden_posts",
+  "feed_sessions",
   "ad_campaigns",
   "ad_impressions",
   "ad_clicks",
@@ -178,6 +179,8 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       CREATE INDEX IF NOT EXISTS idx_user_relationships_status ON user_relationships (status);
       CREATE INDEX IF NOT EXISTS idx_user_relationships_user_one ON user_relationships (user_one_id);
       CREATE INDEX IF NOT EXISTS idx_user_relationships_user_two ON user_relationships (user_two_id);
+      CREATE INDEX IF NOT EXISTS idx_user_relationships_blocked_one ON user_relationships (user_one_id, user_two_id) WHERE status = 'blocked';
+      CREATE INDEX IF NOT EXISTS idx_user_relationships_blocked_two ON user_relationships (user_two_id, user_one_id) WHERE status = 'blocked';
     `,
   },
   {
@@ -581,6 +584,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS audio_waveform JSONB;
       CREATE INDEX IF NOT EXISTS idx_user_statuses_video_quota ON user_statuses (user_id, created_at DESC) WHERE type = 'video';
       CREATE INDEX IF NOT EXISTS idx_user_statuses_audio_type ON user_statuses (user_id, created_at DESC) WHERE type = 'audio';
+      CREATE INDEX IF NOT EXISTS idx_user_statuses_public_type_created ON user_statuses (type, created_at DESC, id DESC) WHERE deleted_at IS NULL AND visibility = 'public';
       ALTER TABLE user_statuses
         ADD COLUMN IF NOT EXISTS comment_count INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE user_statuses DROP CONSTRAINT IF EXISTS user_statuses_comment_count_nonneg;
@@ -615,6 +619,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         PRIMARY KEY (status_id, user_id)
       );
       CREATE INDEX IF NOT EXISTS idx_status_views_user_id ON status_views (user_id);
+      CREATE INDEX IF NOT EXISTS idx_status_views_user_viewed ON status_views (user_id, viewed_at DESC);
     `,
   },
   {
@@ -791,6 +796,27 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
     `,
   },
   {
+    table: "feed_sessions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS feed_sessions (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        feed_surface VARCHAR(32) NOT NULL,
+        session_seed VARCHAR(128) NOT NULL,
+        anchor_ms BIGINT NOT NULL,
+        ordered_ids UUID[] NOT NULL DEFAULT '{}',
+        feed_sources TEXT[] NOT NULL DEFAULT '{}',
+        recommendation_reasons TEXT[] NOT NULL DEFAULT '{}',
+        served_sponsored_ids UUID[] NOT NULL DEFAULT '{}',
+        expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW() + INTERVAL '2 hours',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, feed_surface, session_seed)
+      );
+      CREATE INDEX IF NOT EXISTS idx_feed_sessions_expires_at
+        ON feed_sessions (expires_at);
+    `,
+  },
+  {
     table: "ad_campaigns",
     sql: `
       CREATE TABLE IF NOT EXISTS ad_campaigns (
@@ -816,6 +842,9 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ON ad_campaigns (advertiser_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_ad_campaigns_delivery
         ON ad_campaigns (status, start_at, end_at);
+      CREATE INDEX IF NOT EXISTS idx_ad_campaigns_post_active
+        ON ad_campaigns (post_id, start_at, end_at)
+        WHERE status = 'active';
     `,
   },
   {

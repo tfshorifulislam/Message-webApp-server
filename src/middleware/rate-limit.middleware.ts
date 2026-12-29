@@ -165,3 +165,11 @@ export const mediaUploadRateLimiter = createUserRateLimiter({
   message: "Too many media upload requests, please try again later",
 });
 
+export const feedReadRateLimiter = createUserRateLimiter({
+  keyPrefix: "rl:user:feed-read:",
+  windowMs: ONE_MINUTE_MS,
+  max: 60,
+  code: "FEED_RATE_LIMIT_EXCEEDED",
+  message: "Too many feed requests, please slow down",
+});
+
