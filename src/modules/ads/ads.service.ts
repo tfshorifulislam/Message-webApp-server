@@ -588,7 +588,7 @@ export async function listMyEligiblePosts(
            s.video_mime_type, s.video_byte_size, s.video_duration_seconds,
            s.video_width, s.video_height, s.audio_public_id, s.audio_url,
            s.audio_mime_type, s.audio_byte_size, s.audio_duration_seconds,
-           s.audio_waveform, s.visibility, s.view_count, s.created_at,
+           s.audio_waveform, s.visibility, s.created_at,
            u.name AS author_name, u.username AS author_username,
            u.avatar_url AS author_avatar_url,
            (SELECT COUNT(*)::int FROM status_reactions sr
@@ -670,7 +670,6 @@ const SPONSORED_SELECT_COLUMNS = `
   u.verified_until AS author_verified_until,
   (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
   s.comment_count,
-  s.view_count,
   EXISTS (
     SELECT 1 FROM status_reactions sr2
     WHERE sr2.status_id = s.id AND sr2.user_id = $1

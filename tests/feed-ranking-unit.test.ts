@@ -158,23 +158,6 @@ describe("comment / view / mutual-engagement affinity", () => {
     );
   });
 
-  it("rewards Day views weakly, capped", () => {
-    const oneView = scoreFeedCandidate({
-      ...baseSignals,
-      authorViewCount: 1,
-    });
-    expect(oneView).toBeGreaterThan(scoreFeedCandidate(baseSignals));
-    expect(oneView).toBeLessThan(
-      scoreFeedCandidate({ ...baseSignals, authorInteractionCount: 1 })
-    );
-    expect(scoreFeedCandidate({ ...baseSignals, authorViewCount: 99 })).toBe(
-      scoreFeedCandidate({
-        ...baseSignals,
-        authorViewCount: FEED_RANKING_WEIGHTS.authorViewInteractionCap,
-      })
-    );
-  });
-
   it("rewards distinct mutual-friend engagers, capped", () => {
     const two = scoreFeedCandidate({
       ...baseSignals,

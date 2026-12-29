@@ -3,13 +3,11 @@ import { authenticate } from "../../middleware/auth.middleware";
 import {
   mediaUploadRateLimiter,
   postCreateRateLimiter,
-  statusViewsBatchRateLimiter,
 } from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   authorizeAudioStatusHandler,
   authorizeVideoStatusHandler,
-  batchRecordStatusViewsHandler,
   createAudioStatusHandler,
   createImageStatusHandler,
   createTextStatusHandler,
@@ -26,7 +24,6 @@ import {
 import {
   authorizeAudioStatusSchema,
   authorizeVideoStatusSchema,
-  batchRecordStatusViewsSchema,
   createAudioStatusSchema,
   createTextStatusSchema,
   createVideoStatusSchema,
@@ -52,13 +49,6 @@ router.get(
   "/me",
   validate({ query: listMyStatusesQuerySchema }),
   listMyStatusesHandler
-);
-
-router.post(
-  "/views/batch",
-  statusViewsBatchRateLimiter,
-  validate({ body: batchRecordStatusViewsSchema }),
-  batchRecordStatusViewsHandler
 );
 
 router.post(

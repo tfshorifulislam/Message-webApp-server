@@ -554,13 +554,6 @@ describe("Feed personalization from comments, mutual engagement and reports", ()
         [posts.PA3, extraUsers.commenter.id, `thoughtful comment ${i}`]
       );
     }
-    // One Day view so the status_views history slice is exercised too.
-    await pool.query(
-      `INSERT INTO status_views (status_id, user_id) VALUES ($1, $2)
-       ON CONFLICT DO NOTHING`,
-      [posts.H1, extraUsers.commenter.id]
-    );
-
     // viewerA gains a second mutual friend; both mutual friends reacted
     // to publicAuthor's PA2.
     const [mfOne, mfTwo] = [users.viewerA.id, secondMutual.id].sort();

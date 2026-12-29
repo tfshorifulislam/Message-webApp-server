@@ -162,6 +162,7 @@ export async function sendFriendshipRequest(
       const checkRes = await client.query<{
         already_friends: boolean;
         has_pending: boolean;
+        is_blocked: boolean;
       }>(
         `SELECT
            EXISTS (
@@ -175,9 +176,21 @@ export async function sendFriendshipRequest(
                  (sender_id = $1 AND recipient_id = $2)
                  OR (sender_id = $2 AND recipient_id = $1)
                )
-           ) AS has_pending`,
+           ) AS has_pending,
+           EXISTS (
+             SELECT 1 FROM user_relationships
+             WHERE user_one_id = $3 AND user_two_id = $4
+               AND status = 'blocked'
+           ) AS is_blocked`,
         [senderId, recipientId, userOneId, userTwoId]
       );
+      if (checkRes.rows[0].is_blocked) {
+        throw new AppError(
+          "Cannot send mutual request because this user is blocked",
+          403,
+          "RELATIONSHIP_BLOCKED"
+        );
+      }
       if (checkRes.rows[0].already_friends) {
         throw new AppError(
           "You are already mutual friends with this user",
@@ -744,7 +757,7 @@ export async function getFriendshipStatus(
   // The three lookups are independent; run them concurrently instead of
   // paying three sequential round trips. Error precedence is unchanged:
   // the target-existence check still runs before any result is returned.
-  const [targetRes, friendshipRes, pendingRes] = await Promise.all([
+  const [targetRes, friendshipRes, pendingRes, blockRes] = await Promise.all([
     query<{ id: string; is_active: boolean }>(
       "SELECT id, is_active FROM users WHERE id = $1",
       [targetUserId]
@@ -766,10 +779,18 @@ export async function getFriendshipStatus(
        LIMIT 1`,
       [actorId, targetUserId]
     ),
+    query<{ id: string }>(
+      `SELECT id
+       FROM user_relationships
+       WHERE user_one_id = $1 AND user_two_id = $2
+         AND status = 'blocked'
+       LIMIT 1`,
+      [userOneId, userTwoId]
+    ),
   ]);
 
   const target = targetRes.rows[0];
-  if (!target || !target.is_active) {
+  if (!target || !target.is_active || blockRes.rows[0]) {
     throw new AppError("Target user not found", 404, "USER_NOT_FOUND");
   }
 

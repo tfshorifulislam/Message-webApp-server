@@ -41,7 +41,7 @@ import {
 } from "../src/modules/feed/feed.ranking";
 import { getPersonalizedFeed } from "../src/modules/feed/feed.service";
 
-function makeVideoRow(id: string, userId: string, ageMinutes: number, opts?: { videoUrl?: string | null; commentCount?: number; viewCount?: number }) {
+function makeVideoRow(id: string, userId: string, ageMinutes: number, opts?: { videoUrl?: string | null; commentCount?: number }) {
   return {
     id,
     user_id: userId,
@@ -76,7 +76,6 @@ function makeVideoRow(id: string, userId: string, ageMinutes: number, opts?: { v
     author_verified_until: null,
     reaction_count: 1,
     comment_count: opts?.commentCount ?? 2,
-    view_count: opts?.viewCount ?? 10,
     reacted_by_me: false,
     is_mutual: false,
   };
@@ -265,7 +264,7 @@ describe("Reels Audit Fixes", () => {
       "00000000-0000-4000-8000-000000000099",
       "advertiser-1",
       5,
-      { commentCount: 7, viewCount: 42 }
+      { commentCount: 7 }
     );
 
     const sessionStore = new Map<string, {
@@ -327,7 +326,6 @@ describe("Reels Audit Fixes", () => {
     const sponsoredItem = p1.items.find((i) => i.feedSource === "sponsored");
     expect(sponsoredItem).toBeDefined();
     expect(sponsoredItem?.commentCount).toBe(7);
-    expect(sponsoredItem?.viewCount).toBe(42);
 
     // Page 2 gets the remaining 2 organic items and NO repeated sponsored item
     const p2 = await getPersonalizedFeed("viewer-1", { cursor: p1.nextCursor!, limit: 2, type: "video", surface: "reels" });
@@ -342,7 +340,6 @@ describe("Reels Audit Fixes", () => {
       "utf8"
     );
     expect(migrationSql).toContain("idx_user_statuses_public_type_created");
-    expect(migrationSql).toContain("idx_status_views_user_viewed");
     expect(migrationSql).toContain("CREATE TABLE IF NOT EXISTS feed_sessions");
 
     const feedServiceSql = fs.readFileSync(
@@ -356,7 +353,6 @@ describe("Reels Audit Fixes", () => {
       "utf8"
     );
     expect(adsServiceSql).toContain("s.comment_count");
-    expect(adsServiceSql).toContain("s.view_count");
     expect(adsServiceSql).toContain("s.type <> 'video' OR s.video_url IS NOT NULL");
   });
 });

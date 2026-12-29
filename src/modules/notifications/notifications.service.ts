@@ -202,9 +202,9 @@ export async function createCommentNotification(
   input: {
     recipientId: string;
     actorId: string;
-    type: "post_comment" | "comment_reply" | "comment_mention";
+    type: "post_comment" | "comment_reply" | "comment_mention" | "post_mention";
     statusId: string;
-    commentId: string;
+    commentId: string | null;
   }
 ): Promise<{ id: string; createdAt: Date } | null> {
   if (input.recipientId === input.actorId) {

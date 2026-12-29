@@ -28,12 +28,12 @@ export const REQUIRED_TABLES = [
   "call_participants",
   "user_statuses",
   "status_reactions",
-  "status_views",
   "friendship_requests",
   "mutual_friendships",
   "rate_limit_counters",
   "post_comments",
   "post_comment_mentions",
+  "post_mentions",
   "notifications",
   "feed_preferences",
   "feed_impressions",
@@ -607,22 +607,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
     `,
   },
   {
-    // Per-user viewed state for Status posts (`POST /statuses/views/batch`).
-    // One row per (status, viewer); tracks unique views for view_count and
-    // feed affinity across devices.
-    table: "status_views",
-    sql: `
-      CREATE TABLE IF NOT EXISTS status_views (
-        status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
-        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        viewed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        PRIMARY KEY (status_id, user_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_status_views_user_id ON status_views (user_id);
-      CREATE INDEX IF NOT EXISTS idx_status_views_user_viewed ON status_views (user_id, viewed_at DESC);
-    `,
-  },
-  {
     table: "friendship_requests",
     sql: `
       CREATE TABLE IF NOT EXISTS friendship_requests (
@@ -722,6 +706,19 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
     `,
   },
   {
+    table: "post_mentions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS post_mentions (
+        status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (status_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_post_mentions_user
+        ON post_mentions (user_id, created_at DESC);
+    `,
+  },
+  {
     table: "notifications",
     sql: `
       CREATE TABLE IF NOT EXISTS notifications (
@@ -729,7 +726,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         recipient_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         actor_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         type VARCHAR(40) NOT NULL DEFAULT 'status_like'
-          CHECK (type IN ('status_like', 'post_comment', 'comment_reply', 'comment_mention')),
+          CHECK (type IN ('status_like', 'post_comment', 'comment_reply', 'comment_mention', 'post_mention')),
         status_id UUID REFERENCES user_statuses(id) ON DELETE CASCADE,
         comment_id UUID REFERENCES post_comments(id) ON DELETE CASCADE,
         read_at TIMESTAMPTZ,
@@ -739,7 +736,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       );
       ALTER TABLE notifications DROP CONSTRAINT IF EXISTS notifications_type_check;
       ALTER TABLE notifications ADD CONSTRAINT notifications_type_check
-        CHECK (type IN ('status_like', 'post_comment', 'comment_reply', 'comment_mention'));
+        CHECK (type IN ('status_like', 'post_comment', 'comment_reply', 'comment_mention', 'post_mention'));
       ALTER TABLE notifications
         ADD COLUMN IF NOT EXISTS comment_id UUID REFERENCES post_comments(id) ON DELETE CASCADE;
       CREATE INDEX IF NOT EXISTS idx_notifications_recipient_unread_created
@@ -1232,7 +1229,6 @@ export const REQUIRED_CRITICAL_COLUMNS: ReadonlyArray<{
   { table: "users", column: "role" },
   { table: "user_statuses", column: "audio_public_id" },
   { table: "user_statuses", column: "video_public_id" },
-  { table: "user_statuses", column: "view_count" },
   { table: "user_statuses", column: "comment_count" },
   { table: "user_statuses", column: "expires_at" },
   { table: "user_statuses", column: "deleted_at" },

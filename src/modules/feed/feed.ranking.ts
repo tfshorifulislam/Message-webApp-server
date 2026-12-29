@@ -23,9 +23,6 @@ export const FEED_RANKING_WEIGHTS = {
   /** Points per past comment on the author's posts (capped). */
   authorCommentInteraction: 9,
   authorCommentInteractionCap: 4,
-  /** Points per past view of the author's posts (capped). */
-  authorViewInteraction: 2,
-  authorViewInteractionCap: 5,
   /** Points per distinct mutual friend who reacted to / commented on the post (capped). */
   mutualEngagement: 8,
   mutualEngagementCap: 3,
@@ -75,8 +72,6 @@ export interface FeedCandidateSignals {
   authorInteractionCount: number;
   /** How many statuses by this author the viewer commented on (decayed). */
   authorCommentCount?: number;
-  /** How many statuses by this author the viewer viewed (decayed). */
-  authorViewCount?: number;
   /** Distinct mutual friends who reacted to or commented on this post. */
   mutualEngagementCount?: number;
   /** True when the viewer has reported this author. */
@@ -120,16 +115,12 @@ export function scoreFeedCandidate(signals: FeedCandidateSignals): number {
   }
 
   const authorComments = signals.authorCommentCount ?? 0;
-  const authorViews = signals.authorViewCount ?? 0;
   score +=
     w.authorInteraction *
     Math.min(signals.authorInteractionCount, w.authorInteractionCap);
   score +=
     w.authorCommentInteraction *
     Math.min(authorComments, w.authorCommentInteractionCap);
-  score +=
-    w.authorViewInteraction *
-    Math.min(authorViews, w.authorViewInteractionCap);
 
   score +=
     w.mutualEngagement *
@@ -140,8 +131,7 @@ export function scoreFeedCandidate(signals: FeedCandidateSignals): number {
   if (
     (signals.explicitInterestMatchCount > 0 || learnedMatches > 0) &&
     signals.authorInteractionCount === 0 &&
-    authorComments === 0 &&
-    authorViews === 0
+    authorComments === 0
   ) {
     score += w.discoveryRelevance;
   }

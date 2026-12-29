@@ -2,7 +2,8 @@ export type NotificationType =
   | "status_like"
   | "post_comment"
   | "comment_reply"
-  | "comment_mention";
+  | "comment_mention"
+  | "post_mention";
 
 export interface NotificationActor {
   id: string;

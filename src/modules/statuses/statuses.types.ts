@@ -12,6 +12,11 @@ export interface StatusAuthor {
   verifiedUntil?: string | null;
 }
 
+export interface PostMention {
+  id: string;
+  username: string;
+}
+
 export interface StatusItem {
   id: string;
   userId: string;
@@ -38,9 +43,9 @@ export interface StatusItem {
   createdAt: string;
   reactionCount: number;
   commentCount: number;
-  viewCount: number;
   reactedByMe: boolean;
   author: StatusAuthor;
+  mentionedUsers?: PostMention[];
 }
 
 export const MAX_DAILY_POST_EDITS = 5;

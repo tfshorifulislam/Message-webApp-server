@@ -18,7 +18,10 @@ import {
 import { getSocketIO } from "../../sockets/io";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
-import { assertConversationParticipant } from "../conversations/conversations.service";
+import {
+  assertConversationParticipant,
+  isPrivateConversationBlocked,
+} from "../conversations/conversations.service";
 import {
   cancelPendingMessagePushJobs,
   sendMessagePushNotification,
@@ -2781,6 +2784,13 @@ export async function uploadAttachmentForMessage(
   byteSize: number;
 }> {
   await assertConversationParticipant(conversationId, senderId);
+  if (await isPrivateConversationBlocked(conversationId)) {
+    throw new AppError(
+      "Messaging is disabled because this conversation is blocked",
+      403,
+      "RELATIONSHIP_BLOCKED"
+    );
+  }
 
   if (!Buffer.isBuffer(input.fileBuffer) || input.fileBuffer.length === 0) {
     throw new AppError("Attachment file cannot be empty", 400, "EMPTY_ATTACHMENT");
@@ -2841,6 +2851,13 @@ export async function authorizeDirectAttachmentUpload(
   }
 ): Promise<SignedDirectAttachmentUploadAuth> {
   await assertConversationParticipant(conversationId, senderId);
+  if (await isPrivateConversationBlocked(conversationId)) {
+    throw new AppError(
+      "Messaging is disabled because this conversation is blocked",
+      403,
+      "RELATIONSHIP_BLOCKED"
+    );
+  }
 
   if (input.byteSize <= 0 || input.byteSize > MAX_DIRECT_ATTACHMENT_BYTES) {
     throw new AppError(
@@ -2884,6 +2901,13 @@ export async function finalizeDirectAttachmentUpload(
   byteSize: number;
 }> {
   await assertConversationParticipant(conversationId, senderId);
+  if (await isPrivateConversationBlocked(conversationId)) {
+    throw new AppError(
+      "Messaging is disabled because this conversation is blocked",
+      403,
+      "RELATIONSHIP_BLOCKED"
+    );
+  }
 
   const token = verifySignedDirectAttachmentToken(
     input.uploadToken,

@@ -9,6 +9,7 @@ import {
   runWithLoveReadConsistency,
   type StatusRow,
 } from "../statuses/statuses.service";
+import { attachMentionsToStatuses } from "../statuses/mentions.helper";
 import type { StatusItem } from "../statuses/statuses.types";
 
 export type SearchTabType = "top" | "people" | "posts" | "hashtags";
@@ -121,7 +122,6 @@ const STATUS_PROJECTION = `
   u.verified_until AS author_verified_until,
   (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
   s.comment_count,
-  s.view_count,
   EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me
 `;
 
@@ -246,7 +246,8 @@ async function searchPosts(
     ]);
 
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
-    const items = await applyPendingLoveOverlay(mapped, viewerUserId);
+    const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
+    const items = await attachMentionsToStatuses(withLove);
     return {
       items,
       total: Number(countRes.rows[0]?.count ?? 0),
@@ -377,7 +378,8 @@ export async function getPostsByHashtag(
 
     const total = Number(countRes.rows[0]?.count ?? 0);
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
-    const items = await applyPendingLoveOverlay(mapped, viewerUserId);
+    const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
+    const items = await attachMentionsToStatuses(withLove);
     return {
       hashtag: tag,
       items,

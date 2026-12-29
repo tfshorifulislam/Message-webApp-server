@@ -37,6 +37,11 @@ import {
 } from "../subscription/verified-status";
 import { syncStatusHashtags } from "./hashtags.helper";
 import {
+  attachMentionsToStatuses,
+  emitPostMentionNotifications,
+  syncPostMentions,
+} from "./mentions.helper";
+import {
     MAX_STATUS_AUDIO_BYTES,
     MAX_STATUS_AUDIO_DURATION_SECONDS,
     MAX_STATUS_CAPTION_LENGTH,
@@ -246,7 +251,6 @@ export interface StatusRow {
   author_verified_until?: Date | null;
   reaction_count?: number | string;
   comment_count?: number | string;
-  view_count?: number | string;
   reacted_by_me?: boolean;
 }
 
@@ -372,7 +376,6 @@ export function mapStatusRow(row: StatusRow): StatusItem {
     createdAt: row.created_at.toISOString(),
     reactionCount: Number(row.reaction_count ?? 0),
     commentCount: Number(row.comment_count ?? 0),
-    viewCount: Number(row.view_count ?? 0),
     reactedByMe: Boolean(row.reacted_by_me),
     author: {
       id: row.user_id,
@@ -535,7 +538,7 @@ export async function createTextStatus(
     );
   }
 
-  const inserted = await withTransaction(async (client) => {
+  const { statusId, mentionNotifications } = await withTransaction(async (client) => {
     await assertDailyPostLimitNotReached(client, userId);
     const res = await client.query<{ id: string }>(
       `INSERT INTO user_statuses (
@@ -550,10 +553,23 @@ export async function createTextStatus(
       ]
     );
     await syncStatusHashtags(client, res.rows[0].id, trimmed);
-    return res;
+    const createdMentions = await syncPostMentions(
+      client,
+      res.rows[0].id,
+      trimmed,
+      userId,
+      { notify: true }
+    );
+    return { statusId: res.rows[0].id, mentionNotifications: createdMentions };
   });
 
-  return getStatusById(inserted.rows[0].id, userId);
+  const status = await getStatusById(statusId, userId);
+  emitPostMentionNotifications(mentionNotifications, {
+    actorId: userId,
+    actorName: status.author.name,
+    statusId: status.id,
+  });
+  return status;
 }
 
 export async function createImageStatus(
@@ -633,9 +649,12 @@ export async function createImageStatus(
     fileName: safeFileName,
   });
 
-  let inserted: { rows: Array<{ id: string }> };
+  let createdResult: {
+    statusId: string;
+    mentionNotifications: Awaited<ReturnType<typeof syncPostMentions>>;
+  };
   try {
-    inserted = await withTransaction(async (client) => {
+    createdResult = await withTransaction(async (client) => {
       await assertDailyPostLimitNotReached(client, userId);
       const res = await client.query<{ id: string }>(
         `INSERT INTO user_statuses (
@@ -661,14 +680,27 @@ export async function createImageStatus(
         ]
       );
       await syncStatusHashtags(client, res.rows[0].id, caption);
-      return res;
+      const createdMentions = await syncPostMentions(
+        client,
+        res.rows[0].id,
+        caption,
+        userId,
+        { notify: true }
+      );
+      return { statusId: res.rows[0].id, mentionNotifications: createdMentions };
     });
   } catch (error) {
     await deleteB2File(b2Upload.key).catch(() => {});
     throw error;
   }
 
-  return getStatusById(inserted.rows[0].id, userId);
+  const status = await getStatusById(createdResult.statusId, userId);
+  emitPostMentionNotifications(createdResult.mentionNotifications, {
+    actorId: userId,
+    actorName: status.author.name,
+    statusId: status.id,
+  });
+  return status;
 }
 
 export async function listPublicStatuses(options: {
@@ -761,7 +793,6 @@ export async function listPublicStatuses(options: {
          u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
          (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
          s.comment_count,
-         s.view_count,
          ${reactedExpr} AS reacted_by_me
        FROM user_statuses s
        JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
@@ -772,7 +803,8 @@ export async function listPublicStatuses(options: {
     );
 
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
-    const items = await applyPendingLoveOverlay(mapped, viewerUserId);
+    const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
+    const items = await attachMentionsToStatuses(withLove);
 
     return {
       items,
@@ -834,7 +866,6 @@ export async function listMyStatuses(
          u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
          (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
          s.comment_count,
-         s.view_count,
          EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me,
          COUNT(*) OVER()::int AS total_count
        FROM user_statuses s
@@ -849,7 +880,8 @@ export async function listMyStatuses(
     const total = Number(rowsRes.rows[0]?.total_count ?? 0);
     const totalPages = Math.max(1, Math.ceil(total / limit));
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
-    const items = await applyPendingLoveOverlay(mapped, userId);
+    const withLove = await applyPendingLoveOverlay(mapped, userId);
+    const items = await attachMentionsToStatuses(withLove);
 
     return {
       items,
@@ -906,7 +938,6 @@ export async function getStatusById(
          u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
          (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
          s.comment_count,
-         s.view_count,
          ${reactedExpr} AS reacted_by_me
         FROM user_statuses s
         JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
@@ -930,7 +961,8 @@ export async function getStatusById(
 
     const mapped = await mapAndSignStatusRow(res.rows[0]);
     const overlaid = await applyPendingLoveOverlay([mapped], viewerUserId);
-    return overlaid[0];
+    const [withMentions] = await attachMentionsToStatuses(overlaid);
+    return withMentions;
   });
 }
 
@@ -1169,6 +1201,10 @@ export async function editOwnStatusCaption(
       [nextTextContent, statusId, userId]
     );
     await syncStatusHashtags(client, statusId, nextTextContent);
+    await syncPostMentions(client, statusId, nextTextContent, userId, {
+      isEdit: true,
+      notify: false,
+    });
 
     const quotaUpdateRes = await client.query<{
       post_edit_date: string;
@@ -1403,9 +1439,12 @@ export async function createVideoStatus(
     expectedPreviewPublicId = derivedPreviewKey;
   }
 
-  let insertedId: string;
+  let videoCreateResult: {
+    statusId: string;
+    mentionNotifications: Awaited<ReturnType<typeof syncPostMentions>>;
+  };
   try {
-    insertedId = await withTransaction(async (client) => {
+    videoCreateResult = await withTransaction(async (client) => {
       await assertDailyPostLimitNotReached(client, userId);
       const inserted = await client.query<{ id: string }>(
         `INSERT INTO user_statuses (
@@ -1440,7 +1479,17 @@ export async function createVideoStatus(
       );
 
       await syncStatusHashtags(client, inserted.rows[0].id, caption);
-      return inserted.rows[0].id;
+      const createdMentions = await syncPostMentions(
+        client,
+        inserted.rows[0].id,
+        caption,
+        userId,
+        { notify: true }
+      );
+      return {
+        statusId: inserted.rows[0].id,
+        mentionNotifications: createdMentions,
+      };
     });
   } catch (error) {
     if (isB2Configured()) {
@@ -1452,7 +1501,12 @@ export async function createVideoStatus(
     throw error;
   }
 
-  const status = await getStatusById(insertedId, userId);
+  const status = await getStatusById(videoCreateResult.statusId, userId);
+  emitPostMentionNotifications(videoCreateResult.mentionNotifications, {
+    actorId: userId,
+    actorName: status.author.name,
+    statusId: status.id,
+  });
   return status;
 }
 
@@ -1608,9 +1662,12 @@ export async function createAudioStatus(
     ? getPublicFileUrl(expectedB2PublicId)
     : input.secureUrl;
 
-  let insertedId: string;
+  let audioCreateResult: {
+    statusId: string;
+    mentionNotifications: Awaited<ReturnType<typeof syncPostMentions>>;
+  };
   try {
-    insertedId = await withTransaction(async (client) => {
+    audioCreateResult = await withTransaction(async (client) => {
       await assertDailyPostLimitNotReached(client, userId);
       const inserted = await client.query<{ id: string }>(
         `INSERT INTO user_statuses (
@@ -1641,7 +1698,17 @@ export async function createAudioStatus(
       );
 
       await syncStatusHashtags(client, inserted.rows[0].id, caption);
-      return inserted.rows[0].id;
+      const createdMentions = await syncPostMentions(
+        client,
+        inserted.rows[0].id,
+        caption,
+        userId,
+        { notify: true }
+      );
+      return {
+        statusId: inserted.rows[0].id,
+        mentionNotifications: createdMentions,
+      };
     });
   } catch (error) {
     if (isB2Configured()) {
@@ -1650,7 +1717,13 @@ export async function createAudioStatus(
     throw error;
   }
 
-  return getStatusById(insertedId, userId);
+  const status = await getStatusById(audioCreateResult.statusId, userId);
+  emitPostMentionNotifications(audioCreateResult.mentionNotifications, {
+    actorId: userId,
+    actorName: status.author.name,
+    statusId: status.id,
+  });
+  return status;
 }
 
 export async function sharePublicStatus(
@@ -1801,72 +1874,4 @@ export async function toggleStatusLoveReaction(
   } finally {
     loveOp.finish();
   }
-}
-
-
-export interface BatchRecordViewsResult {
-  newlyCountedIds: string[];
-  updatedCounts: Record<string, number>;
-}
-
-/**
- * Records unique post views in bulk for a single authenticated viewer.
- * Excludes the viewer's own posts, deleted/private/expired posts, and
- * repeated views from the same user via INSERT ... ON CONFLICT DO NOTHING,
- * incrementing user_statuses.view_count only for newly inserted views.
- */
-export async function recordStatusViewsBatch(
-  postIds: string[],
-  userId: string
-): Promise<BatchRecordViewsResult> {
-  const uniquePostIds = Array.from(new Set(postIds));
-  if (uniquePostIds.length === 0) {
-    return { newlyCountedIds: [], updatedCounts: {} };
-  }
-
-  return withTransaction(async (client) => {
-    const res = await client.query<{
-      newly_viewed_ids: string[] | null;
-      updated_counts: Array<{ postId: string; viewCount: number }> | null;
-    }>(
-      `WITH target_posts AS (
-         SELECT s.id
-         FROM user_statuses s
-         JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
-         WHERE s.id = ANY($1::uuid[])
-           AND s.deleted_at IS NULL
-           AND s.visibility = 'public'
-           AND s.user_id <> $2
-       ),
-       inserted AS (
-         INSERT INTO status_views (status_id, user_id)
-         SELECT id, $2 FROM target_posts
-         ON CONFLICT (status_id, user_id) DO NOTHING
-         RETURNING status_id
-       ),
-       updated AS (
-         UPDATE user_statuses s
-         SET view_count = s.view_count + 1
-         FROM inserted i
-         WHERE s.id = i.status_id
-         RETURNING s.id, s.view_count
-       )
-       SELECT
-         COALESCE(ARRAY(SELECT status_id FROM inserted), ARRAY[]::uuid[]) AS newly_viewed_ids,
-         COALESCE(
-           (SELECT json_agg(json_build_object('postId', id, 'viewCount', view_count)) FROM updated),
-           '[]'::json
-         ) AS updated_counts`,
-      [uniquePostIds, userId]
-    );
-
-    const row = res.rows[0];
-    const newlyCountedIds = row?.newly_viewed_ids ?? [];
-    const updatedCounts: Record<string, number> = {};
-    for (const entry of row?.updated_counts ?? []) {
-      updatedCounts[entry.postId] = Number(entry.viewCount ?? 0);
-    }
-
-    return { newlyCountedIds, updatedCounts };
-  });
 }

@@ -12,6 +12,7 @@ import {
   runWithLoveReadConsistency,
   StatusRow,
 } from "../statuses/statuses.service";
+import { attachMentionsToStatuses } from "../statuses/mentions.helper";
 import type { StatusType } from "../statuses/statuses.types";
 import {
   applyRefreshSessionRanking,
@@ -59,7 +60,7 @@ export const VIEW_HISTORY_LIMIT = 250;
 /** Half-life (days) for recency decay of like/comment/view affinity. */
 const AFFINITY_HALF_LIFE_DAYS = 30;
 /** Relative weight of each interaction kind when learning interests. */
-const HISTORY_KIND_WEIGHTS = { like: 1, comment: 1.5, view: 0.4 } as const;
+const HISTORY_KIND_WEIGHTS = { like: 1, comment: 1.5 } as const;
 
 type FeedCandidateRow = StatusRow & { is_mutual: boolean };
 
@@ -300,7 +301,6 @@ const STATUS_SELECT_COLUMNS = `
   u.verified_until AS author_verified_until,
   (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
   s.comment_count,
-  s.view_count,
   EXISTS (
     SELECT 1 FROM status_reactions sr2
     WHERE sr2.status_id = s.id AND sr2.user_id = $1
@@ -589,18 +589,17 @@ async function appendServedSponsoredIds(
 
 interface ViewerHistoryRow {
   author_id: string;
-  kind: "like" | "comment" | "view";
+  kind: "like" | "comment";
   interacted_at: Date;
   type: string;
   text_content: string | null;
 }
 
 interface ViewerHistory {
-  /** Combined decayed affinity (likes + 1.5×comments + 0.4×views); used for sponsored relevance. */
+  /** Combined decayed affinity (likes + 1.5×comments); used for sponsored relevance. */
   authorAffinity: Map<string, number>;
   authorLikeAffinity: Map<string, number>;
   authorCommentAffinity: Map<string, number>;
-  authorViewAffinity: Map<string, number>;
   learnedTerms: Set<string>;
   learnedMultiWordTerms: string[];
   learnedTermWeights: Map<string, number>;
@@ -608,8 +607,7 @@ interface ViewerHistory {
 
 /**
  * Bounded slices of the viewer's existing interaction history: recent
- * reactions, comments (deleted comments excluded) and Status views from
- * `status_views` (recorded via batch view tracking). Each interaction decays with a 30-day half-life so
+ * reactions and comments (deleted comments excluded). Each interaction decays with a 30-day half-life so
  * recent behavior gradually outweighs old behavior, and contributes
  * kind-weighted terms (hashtags, music phrases, content words) to the
  * learned interest profile. Interactions the viewer merely did not have
@@ -634,24 +632,15 @@ async function fetchViewerHistory(userId: string): Promise<ViewerHistory> {
         WHERE pc.user_id = $1 AND pc.deleted_at IS NULL
         ORDER BY pc.created_at DESC
         LIMIT $3)
-       UNION ALL
-       (SELECT s.user_id, 'view', sv.viewed_at,
-               s.type, s.text_content
-        FROM status_views sv
-        JOIN user_statuses s ON s.id = sv.status_id
-        WHERE sv.user_id = $1
-        ORDER BY sv.viewed_at DESC
-        LIMIT $4)
      )
      SELECT author_id, kind, interacted_at, type, text_content
      FROM interactions`,
-    [userId, VIEWER_HISTORY_LIMIT, COMMENT_HISTORY_LIMIT, VIEW_HISTORY_LIMIT]
+    [userId, VIEWER_HISTORY_LIMIT, COMMENT_HISTORY_LIMIT]
   );
 
   const authorAffinity = new Map<string, number>();
   const authorLikeAffinity = new Map<string, number>();
   const authorCommentAffinity = new Map<string, number>();
-  const authorViewAffinity = new Map<string, number>();
   const learnedTermWeights = new Map<string, number>();
   const nowMs = Date.now();
 
@@ -668,9 +657,7 @@ async function fetchViewerHistory(userId: string): Promise<ViewerHistory> {
     const kindWeight = HISTORY_KIND_WEIGHTS[row.kind];
 
     if (row.kind === "like") addAffinity(authorLikeAffinity, row.author_id, decay);
-    else if (row.kind === "comment")
-      addAffinity(authorCommentAffinity, row.author_id, decay);
-    else addAffinity(authorViewAffinity, row.author_id, decay);
+    else addAffinity(authorCommentAffinity, row.author_id, decay);
     addAffinity(authorAffinity, row.author_id, decay * kindWeight);
 
     const topics = extractStatusTopics({
@@ -694,7 +681,6 @@ async function fetchViewerHistory(userId: string): Promise<ViewerHistory> {
     authorAffinity,
     authorLikeAffinity,
     authorCommentAffinity,
-    authorViewAffinity,
     learnedTerms,
     learnedMultiWordTerms,
     learnedTermWeights,
@@ -835,7 +821,8 @@ async function pickSponsoredItems(args: {
       sponsoredCampaignId: picked.campaignId,
     }))
   );
-  return applyPendingLoveOverlay(signedPicked, args.userId);
+  const signedWithLove = await applyPendingLoveOverlay(signedPicked, args.userId);
+  return attachMentionsToStatuses(signedWithLove);
 }
 
 function mergeSponsoredIntoOrganic(
@@ -1023,7 +1010,8 @@ export async function getPersonalizedFeed(
             : {}),
         }))
       );
-      const organicItems = await applyPendingLoveOverlay(mapped, userId);
+      const organicWithLove = await applyPendingLoveOverlay(mapped, userId);
+      const organicItems = await attachMentionsToStatuses(organicWithLove);
 
       if (sponsoredItems.length > 0) {
         const newlyServed = sponsoredItems
@@ -1104,8 +1092,6 @@ export async function getPersonalizedFeed(
           viewerHistory.authorLikeAffinity.get(row.user_id) ?? 0,
         authorCommentCount:
           viewerHistory.authorCommentAffinity.get(row.user_id) ?? 0,
-        authorViewCount:
-          viewerHistory.authorViewAffinity.get(row.user_id) ?? 0,
         mutualEngagementCount: mutualEngagement.get(row.id) ?? 0,
         isReportedAuthor: reportedAuthorIds.has(row.user_id),
         reactionCount: Number(row.reaction_count ?? 0),
@@ -1185,7 +1171,8 @@ export async function getPersonalizedFeed(
           : {}),
       }))
     );
-    const organicItems = await applyPendingLoveOverlay(mapped, userId);
+    const organicWithLove = await applyPendingLoveOverlay(mapped, userId);
+    const organicItems = await attachMentionsToStatuses(organicWithLove);
 
     const newlyServedSponsored = sponsoredItems
       .map((s) => s.sponsoredCampaignId)

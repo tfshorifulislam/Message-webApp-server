@@ -118,13 +118,6 @@ export const adEventRateLimiter = createUserRateLimiter({
   message: "Too many ad event requests, please slow down",
 });
 
-export const statusViewsBatchRateLimiter = createUserRateLimiter({
-  keyPrefix: "rl:user:status-views:",
-  windowMs: ONE_MINUTE_MS,
-  max: 60,
-  message: "Too many view tracking requests, please slow down",
-});
-
 export const profileUpdateRateLimiter = createUserRateLimiter({
   keyPrefix: "rl:user:profile-update:",
   windowMs: FIFTEEN_MINUTES_MS,

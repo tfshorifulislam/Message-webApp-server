@@ -235,25 +235,9 @@ CREATE TABLE IF NOT EXISTS user_statuses (
   visibility VARCHAR(20) NOT NULL DEFAULT 'public' CHECK (visibility = 'public'),
   expires_at TIMESTAMPTZ,
   comment_count INTEGER NOT NULL DEFAULT 0 CHECK (comment_count >= 0),
-  view_count INTEGER NOT NULL DEFAULT 0 CHECK (view_count >= 0),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   deleted_at TIMESTAMPTZ
 );
-
--- Unique per-viewer view rows backing user_statuses.view_count
--- (see migration 050; one row per status/viewer).
-CREATE TABLE IF NOT EXISTS status_views (
-  status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  viewed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (status_id, user_id)
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_status_views_user_status_unique
-  ON status_views (user_id, status_id);
-
-CREATE INDEX IF NOT EXISTS idx_status_views_user_id
-  ON status_views (user_id);
 
 CREATE INDEX IF NOT EXISTS idx_user_statuses_active_feed
   ON user_statuses (created_at DESC)

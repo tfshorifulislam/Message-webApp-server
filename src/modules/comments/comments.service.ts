@@ -148,7 +148,7 @@ export function parseMentionUsernames(content: string): string[] {
  * mentioned user IDs; unknown/inactive usernames are ignored and the
  * actor is excluded (users never mention-notify themselves).
  */
-async function resolveMentionUsers(
+export async function resolveMentionUsers(
   client: PoolClient,
   content: string,
   actorUserId: string

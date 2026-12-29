@@ -242,6 +242,29 @@ vi.mock("../src/config/database", () => ({
       };
     }
 
+    if (
+      normalized.startsWith("SELECT c.type, ur.status AS relationship_status, c.request_status FROM conversations c")
+    ) {
+      const conv = conversations.get(String(params[0]));
+      if (!conv) return { rows: [] };
+      const rel = conv.relationship_id ? relationships.get(conv.relationship_id) : undefined;
+      return {
+        rows: [{
+          type: conv.type,
+          relationship_status: rel?.status ?? null,
+          request_status: conv.request_status,
+        }],
+      };
+    }
+
+    if (
+      normalized.startsWith("SELECT id FROM user_relationships WHERE user_one_id = $1 AND user_two_id = $2 AND status = 'blocked'")
+    ) {
+      const pairKey = `${String(params[0])}:${String(params[1])}`;
+      const rel = findRelByPairKey(pairKey);
+      return { rows: rel && rel.status === "blocked" ? [{ id: rel.id }] : [] };
+    }
+
     return { rows: [], rowCount: 0 };
   }),
   withTransaction: vi.fn(
@@ -397,7 +420,11 @@ import {
   getPresenceAudienceUserIds,
   isPrivateConversationBlocked,
 } from "../src/modules/conversations/conversations.service";
-import { sendMessage } from "../src/modules/messages/messages.service";
+import {
+  authorizeDirectAttachmentUpload,
+  sendMessage,
+} from "../src/modules/messages/messages.service";
+import { getFriendshipStatus } from "../src/modules/friendships/friendships.service";
 import {
   blockUser,
   listBlockedUsers,
@@ -631,5 +658,82 @@ describe("Bidirectional User Blocking System (unit)", () => {
     expect(accepted.call.status).toBe("accepted");
 
     clearActiveCallSession(initiated.call.id);
+  });
+
+  it("enforces mutual profile, friendship, chat, and attachment restrictions regardless of blocker and lifts them on unblock", async () => {
+    // Reverse direction: User B blocks User A
+    const blockResult = await blockUser(USER_B, USER_A);
+    expect(blockResult.relationshipStatus).toBe("blocked");
+    expect(blockResult.blockedBy).toBe(USER_B);
+    expect(blockResult.conversationIds).toEqual(["conv-ab"]);
+
+    // Both users cannot view each other's profiles or friendship status
+    await expect(getUserByUsername("alice", USER_B)).rejects.toMatchObject({
+      statusCode: 404,
+      code: "USER_NOT_FOUND",
+    });
+    await expect(getUserByUsername("bob", USER_A)).rejects.toMatchObject({
+      statusCode: 404,
+      code: "USER_NOT_FOUND",
+    });
+    await expect(getFriendshipStatus(USER_A, USER_B)).rejects.toMatchObject({
+      statusCode: 404,
+      code: "USER_NOT_FOUND",
+    });
+    await expect(getFriendshipStatus(USER_B, USER_A)).rejects.toMatchObject({
+      statusCode: 404,
+      code: "USER_NOT_FOUND",
+    });
+
+    // Existing conversation remains present, but both users are prevented from sending messages or attachments
+    expect(conversations.has("conv-ab")).toBe(true);
+    await expect(
+      sendMessage("conv-ab", USER_A, { content: "hi" })
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: "RELATIONSHIP_BLOCKED",
+    });
+    await expect(
+      sendMessage("conv-ab", USER_B, { content: "hi" })
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: "RELATIONSHIP_BLOCKED",
+    });
+    await expect(
+      authorizeDirectAttachmentUpload("conv-ab", USER_A, {
+        fileName: "photo.jpg",
+        mimeType: "image/jpeg",
+        byteSize: 1024,
+      })
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: "RELATIONSHIP_BLOCKED",
+    });
+    await expect(
+      authorizeDirectAttachmentUpload("conv-ab", USER_B, {
+        fileName: "audio.mp3",
+        mimeType: "audio/mpeg",
+        byteSize: 1024,
+      })
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      code: "RELATIONSHIP_BLOCKED",
+    });
+
+    // Only User B can unblock; once lifted, profile & friendship access are restored
+    await expect(unblockUser(USER_A, USER_B)).rejects.toMatchObject({
+      statusCode: 403,
+      code: "FORBIDDEN_UNBLOCK",
+    });
+    const unblockResult = await unblockUser(USER_B, USER_A);
+    expect(unblockResult.relationshipStatus).toBe("accepted");
+    expect(unblockResult.blockedBy).toBeNull();
+
+    const aliceFromB = await getUserByUsername("alice", USER_B);
+    expect(aliceFromB.id).toBe(USER_A);
+    const bobFromA = await getUserByUsername("bob", USER_A);
+    expect(bobFromA.id).toBe(USER_B);
+    const statusFromA = await getFriendshipStatus(USER_A, USER_B);
+    expect(statusFromA.status).toBe("none");
   });
 });
