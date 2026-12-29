@@ -245,9 +245,10 @@ export async function listBlockedUsers(
     username: string;
     avatar_url: string | null;
     bio: string;
+    is_verified: boolean;
     verified_until: Date | null;
   }>(
-    `SELECT u.id, u.name, u.username, u.avatar_url, u.bio, u.verified_until
+    `SELECT u.id, u.name, u.username, u.avatar_url, u.bio, u.is_verified, u.verified_until
      FROM user_relationships ur
      JOIN users u
        ON u.id = CASE
@@ -268,7 +269,7 @@ export async function listBlockedUsers(
     username: row.username,
     avatarUrl: row.avatar_url,
     bio: row.bio,
-    isVerified: isVerifiedUntilActive(row.verified_until),
+    isVerified: isVerifiedUntilActive(row.verified_until, row.is_verified),
     verifiedUntil: verifiedUntilToIso(row.verified_until),
     online: false,
     lastSeen: null,

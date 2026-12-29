@@ -1,19 +1,23 @@
 /**
  * Effective Verified Profile status.
  *
- * `users.verified_until` is the single timestamp behind the Verified
+ * `users.verified_until` is the expiry timestamp behind the Verified
  * badge (kept in sync with `creator_subscriptions.expires_at` by every
- * activation path). A user is effectively verified only while
+ * activation path). A user is effectively verified while
  * `verified_until` is in the future relative to backend UTC time, so an
  * expired subscription loses the badge automatically — no cleanup job,
- * no client-supplied timestamps, no reliance on the legacy admin
- * `users.is_verified` flag.
+ * no client-supplied timestamps.
+ *
+ * When `verified_until` is NULL, `users.is_verified = true` means a
+ * permanent (admin-granted) verification with no expiry. Unverified users
+ * have `is_verified = false` and `verified_until = NULL`.
  */
 
 export function isVerifiedUntilActive(
-  verifiedUntil: Date | string | null | undefined
+  verifiedUntil: Date | string | null | undefined,
+  isVerifiedPermanent = false
 ): boolean {
-  if (!verifiedUntil) return false;
+  if (!verifiedUntil) return Boolean(isVerifiedPermanent);
   const time =
     verifiedUntil instanceof Date
       ? verifiedUntil.getTime()

@@ -38,6 +38,7 @@ interface PostCommentRow {
   author_name: string | null;
   author_username: string | null;
   author_avatar_url: string | null;
+  author_is_verified: boolean | null;
   author_verified_until: Date | null;
   reply_count: number | string;
   mentioned_users: Array<{ id: string; username: string }>;
@@ -58,6 +59,7 @@ const COMMENT_SELECT = `
     u.name AS author_name,
     u.username AS author_username,
     u.avatar_url AS author_avatar_url,
+    u.is_verified AS author_is_verified,
     u.verified_until AS author_verified_until,
     (
       SELECT COUNT(*)::int FROM post_comments r
@@ -107,7 +109,10 @@ function mapCommentRow(row: PostCommentRow, viewerUserId: string): PostCommentIt
             name: row.author_name ?? "",
             username: row.author_username,
             avatarUrl: row.author_avatar_url,
-            isVerified: isVerifiedUntilActive(row.author_verified_until),
+            isVerified: isVerifiedUntilActive(
+              row.author_verified_until,
+              Boolean(row.author_is_verified)
+            ),
             verifiedUntil: verifiedUntilToIso(row.author_verified_until),
           }
         : null,

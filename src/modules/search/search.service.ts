@@ -75,6 +75,7 @@ function mapPersonRow(row: {
   username: string;
   avatar_url: string | null;
   bio: string | null;
+  is_verified: boolean;
   verified_until: Date | null;
 }): SearchPersonItem {
   return {
@@ -83,7 +84,7 @@ function mapPersonRow(row: {
     username: row.username,
     avatarUrl: row.avatar_url,
     bio: row.bio,
-    isVerified: isVerifiedUntilActive(row.verified_until),
+    isVerified: isVerifiedUntilActive(row.verified_until, row.is_verified),
     verifiedUntil: verifiedUntilToIso(row.verified_until),
   };
 }
@@ -114,6 +115,7 @@ const STATUS_PROJECTION = `
   u.name AS author_name,
   u.username AS author_username,
   u.avatar_url AS author_avatar_url,
+  u.is_verified AS author_is_verified,
   u.verified_until AS author_verified_until,
   (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
   s.comment_count,
@@ -141,9 +143,10 @@ async function searchPeople(
       username: string;
       avatar_url: string | null;
       bio: string | null;
+      is_verified: boolean;
       verified_until: Date | null;
     }>(
-      `SELECT u.id, u.name, u.username, u.avatar_url, u.bio, u.verified_until
+      `SELECT u.id, u.name, u.username, u.avatar_url, u.bio, u.is_verified, u.verified_until
        FROM users u
        WHERE u.id <> $1
          AND u.is_active = TRUE

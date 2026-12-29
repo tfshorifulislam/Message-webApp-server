@@ -660,6 +660,7 @@ const SPONSORED_SELECT_COLUMNS = `
   u.name AS author_name,
   u.username AS author_username,
   u.avatar_url AS author_avatar_url,
+  u.is_verified AS author_is_verified,
   u.verified_until AS author_verified_until,
   (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
   EXISTS (

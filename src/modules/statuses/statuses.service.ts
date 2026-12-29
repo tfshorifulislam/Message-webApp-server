@@ -237,6 +237,7 @@ export interface StatusRow {
   author_name: string;
   author_username: string;
   author_avatar_url: string | null;
+  author_is_verified?: boolean | null;
   author_verified_until?: Date | null;
   reaction_count?: number | string;
   comment_count?: number | string;
@@ -373,7 +374,10 @@ export function mapStatusRow(row: StatusRow): StatusItem {
       name: row.author_name,
       username: row.author_username,
       avatarUrl: row.author_avatar_url,
-      isVerified: isVerifiedUntilActive(row.author_verified_until),
+      isVerified: isVerifiedUntilActive(
+        row.author_verified_until,
+        Boolean(row.author_is_verified)
+      ),
       verifiedUntil: verifiedUntilToIso(row.author_verified_until),
     },
   };
@@ -662,7 +666,7 @@ export async function listPublicStatuses(options: {
        s.created_at,
        u.name AS author_name,
        u.username AS author_username,
-       u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
+       u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
        s.view_count,
@@ -730,7 +734,7 @@ export async function listMyStatuses(
        s.created_at,
        u.name AS author_name,
        u.username AS author_username,
-       u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
+       u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
        s.view_count,
@@ -799,7 +803,7 @@ export async function getStatusById(
        s.created_at,
        u.name AS author_name,
        u.username AS author_username,
-       u.avatar_url AS author_avatar_url, u.verified_until AS author_verified_until,
+       u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
        s.view_count,

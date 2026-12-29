@@ -24,6 +24,7 @@ interface UserSummaryRow {
   avatar_url: string | null;
   bio: string;
   is_active: boolean;
+  is_verified: boolean;
   verified_until: Date | null;
   last_seen: Date;
 }
@@ -45,6 +46,7 @@ interface RequestWithUserRow extends FriendshipRequestRow {
   username: string;
   avatar_url: string | null;
   bio: string;
+  is_verified: boolean;
   verified_until: Date | null;
   last_seen: Date;
 }
@@ -56,6 +58,7 @@ function mapPublicUser(row: {
   username: string;
   avatar_url: string | null;
   bio: string;
+  is_verified?: boolean | null;
   verified_until?: Date | null;
   last_seen: Date;
 }): PublicUser {
@@ -66,7 +69,10 @@ function mapPublicUser(row: {
     username: row.username,
     avatarUrl: row.avatar_url,
     bio: row.bio,
-    isVerified: isVerifiedUntilActive(row.verified_until),
+    isVerified: isVerifiedUntilActive(
+      row.verified_until,
+      Boolean(row.is_verified)
+    ),
     verifiedUntil: verifiedUntilToIso(row.verified_until),
     online: isUserOnline(id),
     lastSeen: row.last_seen ? new Date(row.last_seen).toISOString() : null,
@@ -102,7 +108,7 @@ function isUniqueViolation(error: unknown): boolean {
   );
 }
 
-const USER_SUMMARY_COLUMNS = "id, name, username, avatar_url, bio, is_active, verified_until, last_seen";
+const USER_SUMMARY_COLUMNS = "id, name, username, avatar_url, bio, is_active, is_verified, verified_until, last_seen";
 
 /**
  * Locks both user rows in canonical (id) order so concurrent operations on
@@ -567,6 +573,7 @@ export async function listMutualFriends(
     username: string;
     avatar_url: string | null;
     bio: string;
+    is_verified: boolean;
     verified_until: Date | null;
     last_seen: Date;
   }>(
@@ -578,6 +585,7 @@ export async function listMutualFriends(
        u.username,
        u.avatar_url,
        u.bio,
+       u.is_verified,
        u.verified_until,
        u.last_seen
      FROM mutual_friendships mf
@@ -633,6 +641,7 @@ async function listPendingRequests(
        u.username,
        u.avatar_url,
        u.bio,
+       u.is_verified,
        u.verified_until,
        u.last_seen
      FROM friendship_requests fr
