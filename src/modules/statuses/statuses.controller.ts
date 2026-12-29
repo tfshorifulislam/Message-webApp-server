@@ -2,6 +2,11 @@ import { Request, Response } from "express";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import {
+  listSavedStatuses,
+  saveStatus,
+  unsaveStatus,
+} from "./saved-posts.helper";
+import {
   authorizeAudioStatusUpload,
   authorizeVideoStatusUpload,
   createAudioStatus,
@@ -236,6 +241,43 @@ export const createAudioStatusHandler = asyncHandler(
     res.status(201).json({
       success: true,
       data: status,
+    });
+  }
+);
+
+export const saveStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = req.params.statusId as string;
+    const result = await saveStatus(statusId, authUser.id);
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const unsaveStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = req.params.statusId as string;
+    const result = await unsaveStatus(statusId, authUser.id);
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const listSavedStatusesHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const page = Number(req.query.page ?? 1) || 1;
+    const limit = Number(req.query.limit ?? 20) || 20;
+    const result = await listSavedStatuses(authUser.id, { page, limit });
+    res.status(200).json({
+      success: true,
+      data: result,
     });
   }
 );

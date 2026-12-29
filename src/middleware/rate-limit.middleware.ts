@@ -134,6 +134,14 @@ export const postCreateRateLimiter = createUserRateLimiter({
   message: "Too many post creation requests, please try again later",
 });
 
+export const postSaveRateLimiter = createUserRateLimiter({
+  keyPrefix: "rl:user:post-save:",
+  windowMs: ONE_MINUTE_MS,
+  max: 30,
+  code: "SAVE_RATE_LIMIT_EXCEEDED",
+  message: "Too many save requests, please slow down",
+});
+
 export const searchRateLimiter = createUserRateLimiter({
   keyPrefix: "rl:user:search:",
   windowMs: ONE_MINUTE_MS,

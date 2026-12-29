@@ -44,11 +44,19 @@ export interface StatusItem {
   reactionCount: number;
   commentCount: number;
   reactedByMe: boolean;
+  savedByMe?: boolean;
   author: StatusAuthor;
   mentionedUsers?: PostMention[];
 }
 
 export const MAX_DAILY_POST_EDITS = 5;
+export const MAX_DAILY_POST_SAVES = 10;
+
+export interface PostSaveQuota {
+  limit: number;
+  used: number;
+  remaining: number;
+}
 
 export interface PostEditQuota {
   limit: number;

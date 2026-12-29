@@ -10,6 +10,7 @@ import {
   type StatusRow,
 } from "../statuses/statuses.service";
 import { attachMentionsToStatuses } from "../statuses/mentions.helper";
+import { attachSavedStateToStatuses } from "../statuses/saved-posts.helper";
 import type { StatusItem } from "../statuses/statuses.types";
 
 export type SearchTabType = "top" | "people" | "posts" | "hashtags";
@@ -247,7 +248,8 @@ async function searchPosts(
 
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
     const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
-    const items = await attachMentionsToStatuses(withLove);
+    const withMentions = await attachMentionsToStatuses(withLove);
+    const items = await attachSavedStateToStatuses(withMentions, viewerUserId);
     return {
       items,
       total: Number(countRes.rows[0]?.count ?? 0),
@@ -379,7 +381,8 @@ export async function getPostsByHashtag(
     const total = Number(countRes.rows[0]?.count ?? 0);
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
     const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
-    const items = await attachMentionsToStatuses(withLove);
+    const withMentions = await attachMentionsToStatuses(withLove);
+    const items = await attachSavedStateToStatuses(withMentions, viewerUserId);
     return {
       hashtag: tag,
       items,

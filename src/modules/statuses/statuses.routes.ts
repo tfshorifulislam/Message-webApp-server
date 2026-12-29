@@ -3,6 +3,7 @@ import { authenticate } from "../../middleware/auth.middleware";
 import {
   mediaUploadRateLimiter,
   postCreateRateLimiter,
+  postSaveRateLimiter,
 } from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
@@ -18,8 +19,11 @@ import {
   getStatusImageHandler,
   listMyStatusesHandler,
   listPublicStatusesHandler,
+  listSavedStatusesHandler,
+  saveStatusHandler,
   shareStatusHandler,
   toggleStatusReactionHandler,
+  unsaveStatusHandler,
 } from "./statuses.controller";
 import {
   authorizeAudioStatusSchema,
@@ -49,6 +53,12 @@ router.get(
   "/me",
   validate({ query: listMyStatusesQuerySchema }),
   listMyStatusesHandler
+);
+
+router.get(
+  "/saved",
+  validate({ query: listMyStatusesQuerySchema }),
+  listSavedStatusesHandler
 );
 
 router.post(
@@ -131,6 +141,20 @@ router.post(
   "/:statusId/reaction",
   validate({ params: statusIdParamSchema, body: toggleStatusReactionSchema }),
   toggleStatusReactionHandler
+);
+
+router.post(
+  "/:statusId/save",
+  postSaveRateLimiter,
+  validate({ params: statusIdParamSchema }),
+  saveStatusHandler
+);
+
+router.delete(
+  "/:statusId/save",
+  postSaveRateLimiter,
+  validate({ params: statusIdParamSchema }),
+  unsaveStatusHandler
 );
 
 export default router;

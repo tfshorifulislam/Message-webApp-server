@@ -18,7 +18,9 @@ CREATE TABLE IF NOT EXISTS users (
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  post_save_date DATE,
+  post_save_count INTEGER NOT NULL DEFAULT 0
 );
 
 -- User relationships table (persistent state separate from conversations)
@@ -242,6 +244,16 @@ CREATE TABLE IF NOT EXISTS user_statuses (
 CREATE INDEX IF NOT EXISTS idx_user_statuses_active_feed
   ON user_statuses (created_at DESC)
   WHERE deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS saved_posts (
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, status_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_saved_posts_user_created
+  ON saved_posts (user_id, created_at DESC, status_id DESC);
 
 CREATE INDEX IF NOT EXISTS idx_user_statuses_user_id
   ON user_statuses (user_id, created_at DESC)

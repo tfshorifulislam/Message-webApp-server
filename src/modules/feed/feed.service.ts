@@ -13,6 +13,7 @@ import {
   StatusRow,
 } from "../statuses/statuses.service";
 import { attachMentionsToStatuses } from "../statuses/mentions.helper";
+import { attachSavedStateToStatuses } from "../statuses/saved-posts.helper";
 import type { StatusType } from "../statuses/statuses.types";
 import {
   applyRefreshSessionRanking,
@@ -822,7 +823,8 @@ async function pickSponsoredItems(args: {
     }))
   );
   const signedWithLove = await applyPendingLoveOverlay(signedPicked, args.userId);
-  return attachMentionsToStatuses(signedWithLove);
+  const withMentions = await attachMentionsToStatuses(signedWithLove);
+  return attachSavedStateToStatuses(withMentions, args.userId);
 }
 
 function mergeSponsoredIntoOrganic(
@@ -1011,7 +1013,8 @@ export async function getPersonalizedFeed(
         }))
       );
       const organicWithLove = await applyPendingLoveOverlay(mapped, userId);
-      const organicItems = await attachMentionsToStatuses(organicWithLove);
+      const withMentions = await attachMentionsToStatuses(organicWithLove);
+      const organicItems = await attachSavedStateToStatuses(withMentions, userId);
 
       if (sponsoredItems.length > 0) {
         const newlyServed = sponsoredItems
@@ -1172,7 +1175,8 @@ export async function getPersonalizedFeed(
       }))
     );
     const organicWithLove = await applyPendingLoveOverlay(mapped, userId);
-    const organicItems = await attachMentionsToStatuses(organicWithLove);
+    const withMentions = await attachMentionsToStatuses(organicWithLove);
+    const organicItems = await attachSavedStateToStatuses(withMentions, userId);
 
     const newlyServedSponsored = sponsoredItems
       .map((s) => s.sponsoredCampaignId)
