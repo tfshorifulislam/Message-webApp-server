@@ -13,16 +13,18 @@ import type { PollDurationHours } from "./polls.types";
 export const createPollHandler = asyncHandler(
   async (req: Request, res: Response) => {
     const authUser = getAuthenticatedUser(req);
-    const { question, options, durationHours } = req.body as {
+    const { question, options, durationHours, spaceId } = req.body as {
       question: string;
       options: string[];
       durationHours: PollDurationHours;
+      spaceId?: string | null;
     };
 
     const statusItem = await createPoll(authUser.id, {
       question,
       options,
       durationHours,
+      spaceId,
     });
     res.status(201).json({ success: true, data: statusItem });
   }

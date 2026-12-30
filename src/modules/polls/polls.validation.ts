@@ -43,6 +43,7 @@ export const createPollSchema = z.object({
     )
     .optional()
     .default(24),
+  spaceId: z.string().uuid("Invalid space ID").nullable().optional(),
 });
 
 export const votePollSchema = z.object({

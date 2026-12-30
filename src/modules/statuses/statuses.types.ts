@@ -63,6 +63,7 @@ export interface StatusItem {
   author: StatusAuthor;
   mentionedUsers?: PostMention[];
   poll?: import("../polls/polls.types").PollData | null;
+  space?: import("../spaces/spaces.types").SpaceSummary | null;
 }
 
 export const MAX_DAILY_POST_EDITS = 5;

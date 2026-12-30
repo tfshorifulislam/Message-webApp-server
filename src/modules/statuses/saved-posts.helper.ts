@@ -2,6 +2,7 @@ import { query, withTransaction } from "../../config/database";
 import { AppError } from "../../utils/app-error";
 import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
 import { attachMentionsToStatuses } from "./mentions.helper";
+import { attachSpaceToStatuses } from "../spaces/spaces.helper";
 import { attachPollsToStatuses } from "../polls/polls.helper";
 import {
   applyPendingLoveOverlay,
@@ -273,7 +274,8 @@ export async function listSavedStatuses(
   const withLove = await applyPendingLoveOverlay(mapped, userId);
   const withMentions = await attachMentionsToStatuses(withLove);
   const withPolls = await attachPollsToStatuses(withMentions, userId);
-  const items = withPolls.map((item) => ({ ...item, savedByMe: true }));
+  const withSpaces = await attachSpaceToStatuses(withPolls);
+  const items = withSpaces.map((item) => ({ ...item, savedByMe: true }));
 
   return {
     items,

@@ -47,6 +47,7 @@ import {
 } from "./mentions.helper";
 import { attachSavedStateToStatuses } from "./saved-posts.helper";
 import { attachRepostStateToStatuses } from "./reposts.helper";
+import { assertSpaceExists, attachSpaceToStatuses } from "../spaces/spaces.helper";
 import {
     MAX_STATUS_AUDIO_BYTES,
     MAX_STATUS_AUDIO_DURATION_SECONDS,
@@ -542,6 +543,7 @@ export async function createTextStatus(
   input: {
     textContent: string;
     backgroundColor?: string;
+    spaceId?: string | null;
   }
 ): Promise<StatusItem> {
   const trimmed = input.textContent.trim();
@@ -555,19 +557,24 @@ export async function createTextStatus(
       "TEXT_STATUS_TOO_LONG"
     );
   }
+  const spaceId = input.spaceId ?? null;
 
   const { statusId, mentionNotifications } = await withTransaction(async (client) => {
     await assertDailyPostLimitNotReached(client, userId);
+    if (spaceId) {
+      await assertSpaceExists(spaceId, client);
+    }
     const res = await client.query<{ id: string }>(
       `INSERT INTO user_statuses (
-         user_id, type, text_content, background_color, visibility, expires_at
+         user_id, type, text_content, background_color, visibility, expires_at, space_id
        )
-       VALUES ($1, 'text', $2, $3, 'public', NULL)
+       VALUES ($1, 'text', $2, $3, 'public', NULL, $4)
        RETURNING id`,
       [
         userId,
         trimmed,
         input.backgroundColor || DEFAULT_STATUS_BG,
+        spaceId,
       ]
     );
     await syncStatusHashtags(client, res.rows[0].id, trimmed);
@@ -597,6 +604,7 @@ export async function createImageStatus(
     fileName: string;
     mimeType: string;
     caption?: string;
+    spaceId?: string | null;
   }
 ): Promise<StatusItem> {
   if (!Buffer.isBuffer(input.fileBuffer) || input.fileBuffer.length === 0) {
@@ -667,6 +675,10 @@ export async function createImageStatus(
     fileName: safeFileName,
   });
 
+  const spaceId = input.spaceId ?? null;
+  if (spaceId) {
+    await assertSpaceExists(spaceId);
+  }
   let createdResult: {
     statusId: string;
     mentionNotifications: Awaited<ReturnType<typeof syncPostMentions>>;
@@ -684,9 +696,10 @@ export async function createImageStatus(
            image_mime_type,
            image_byte_size,
            visibility,
-           expires_at
+           expires_at,
+           space_id
          )
-          VALUES ($1, 'image', $2, $3, $4, $5, $6, 'public', NULL)
+          VALUES ($1, 'image', $2, $3, $4, $5, $6, 'public', NULL, $7)
           RETURNING id`,
         [
           userId,
@@ -695,6 +708,7 @@ export async function createImageStatus(
           b2Upload.url,
           "image/webp",
           b2Upload.sizeBytes,
+          spaceId,
         ]
       );
       await syncStatusHashtags(client, res.rows[0].id, caption);
@@ -833,7 +847,8 @@ export async function listPublicStatuses(options: {
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
     const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
     const withMentions = await attachMentionsToStatuses(withLove);
-    const items = await attachPollsToStatuses(withMentions, viewerUserId);
+    const withPolls = await attachPollsToStatuses(withMentions, viewerUserId);
+    const items = await attachSpaceToStatuses(withPolls);
 
     return {
       items,
@@ -913,7 +928,8 @@ export async function listMyStatuses(
     const withMentions = await attachMentionsToStatuses(withLove);
     const withSaved = await attachSavedStateToStatuses(withMentions, userId);
     const withRepost = await attachRepostStateToStatuses(withSaved, userId);
-    const items = await attachPollsToStatuses(withRepost, userId);
+    const withPolls = await attachPollsToStatuses(withRepost, userId);
+    const items = await attachSpaceToStatuses(withPolls);
 
     return {
       items,
@@ -997,7 +1013,8 @@ export async function getStatusById(
     const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
     const withRepost = await attachRepostStateToStatuses(withSaved, viewerUserId);
     const [withPoll] = await attachPollsToStatuses(withRepost, viewerUserId);
-    return withPoll;
+    const [withSpace] = await attachSpaceToStatuses([withPoll]);
+    return withSpace;
   });
 }
 
@@ -1386,6 +1403,7 @@ export async function createVideoStatus(
     caption?: string;
     previewPublicId?: string;
     previewUploadToken?: string;
+    spaceId?: string | null;
   }
 ): Promise<StatusItem> {
   const token = verifySignedVideoStatusToken(input.uploadToken, userId);
@@ -1482,6 +1500,7 @@ export async function createVideoStatus(
     expectedPreviewPublicId = derivedPreviewKey;
   }
 
+  const spaceId = input.spaceId ?? null;
   let videoCreateResult: {
     statusId: string;
     mentionNotifications: Awaited<ReturnType<typeof syncPostMentions>>;
@@ -1489,6 +1508,9 @@ export async function createVideoStatus(
   try {
     videoCreateResult = await withTransaction(async (client) => {
       await assertDailyPostLimitNotReached(client, userId);
+      if (spaceId) {
+        await assertSpaceExists(spaceId, client);
+      }
       const inserted = await client.query<{ id: string }>(
         `INSERT INTO user_statuses (
            user_id,
@@ -1503,9 +1525,10 @@ export async function createVideoStatus(
            video_height,
            visibility,
            expires_at,
-           video_preview_public_id
+           video_preview_public_id,
+           space_id
          )
-          VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', NULL, $10)
+          VALUES ($1, 'video', $2, $3, $4, $5, $6, $7, $8, $9, 'public', NULL, $10, $11)
           RETURNING id`,
         [
           userId,
@@ -1518,6 +1541,7 @@ export async function createVideoStatus(
           input.width,
           input.height,
           expectedPreviewPublicId,
+          spaceId,
         ]
       );
 
@@ -1625,6 +1649,7 @@ export async function createAudioStatus(
     fileName?: string;
     caption?: string;
     waveform?: number[];
+    spaceId?: string | null;
   }
 ): Promise<StatusItem> {
   const token = verifySignedAudioStatusToken(input.uploadToken, userId);
@@ -1705,6 +1730,7 @@ export async function createAudioStatus(
     ? getPublicFileUrl(expectedB2PublicId)
     : input.secureUrl;
 
+  const spaceId = input.spaceId ?? null;
   let audioCreateResult: {
     statusId: string;
     mentionNotifications: Awaited<ReturnType<typeof syncPostMentions>>;
@@ -1712,6 +1738,9 @@ export async function createAudioStatus(
   try {
     audioCreateResult = await withTransaction(async (client) => {
       await assertDailyPostLimitNotReached(client, userId);
+      if (spaceId) {
+        await assertSpaceExists(spaceId, client);
+      }
       const inserted = await client.query<{ id: string }>(
         `INSERT INTO user_statuses (
            user_id,
@@ -1724,9 +1753,10 @@ export async function createAudioStatus(
            audio_duration_seconds,
            audio_waveform,
            visibility,
-           expires_at
+           expires_at,
+           space_id
          )
-          VALUES ($1, 'audio', $2, $3, $4, $5, $6, $7, $8::jsonb, 'public', NULL)
+          VALUES ($1, 'audio', $2, $3, $4, $5, $6, $7, $8::jsonb, 'public', NULL, $9)
           RETURNING id`,
         [
           userId,
@@ -1737,6 +1767,7 @@ export async function createAudioStatus(
           input.bytes,
           input.durationSeconds,
           waveform ? JSON.stringify(waveform) : null,
+          spaceId,
         ]
       );
 

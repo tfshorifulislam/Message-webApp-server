@@ -13,6 +13,7 @@ import {
   StatusRow,
 } from "../statuses/statuses.service";
 import { attachMentionsToStatuses } from "../statuses/mentions.helper";
+import { attachSpaceToStatuses } from "../spaces/spaces.helper";
 import { attachPollsToStatuses } from "../polls/polls.helper";
 import { fetchHomeFeedReposts } from "../statuses/reposts.helper";
 import type { StatusType } from "../statuses/statuses.types";
@@ -903,14 +904,21 @@ async function attachMentionsAndPolls<T extends FeedItem>(
   viewerUserId?: string
 ): Promise<T[]> {
   if (items.length === 0) return items;
-  const [withMentions, withPolls] = await Promise.all([
+  const [withMentions, withPolls, withSpaces] = await Promise.all([
     attachMentionsToStatuses(items),
     attachPollsToStatuses(items, viewerUserId),
+    attachSpaceToStatuses(items),
   ]);
   const pollById = new Map(withPolls.map((item) => [item.id, item.poll]));
+  const spaceById = new Map(withSpaces.map((item) => [item.id, item.space ?? null]));
   return withMentions.map((item) => {
     const poll = pollById.get(item.id);
-    return poll !== undefined ? { ...item, poll } : item;
+    const space = spaceById.get(item.id) ?? null;
+    return {
+      ...item,
+      ...(poll !== undefined ? { poll } : {}),
+      space,
+    };
   });
 }
 

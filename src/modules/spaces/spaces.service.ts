@@ -1,0 +1,453 @@
+import { query, withTransaction } from "../../config/database";
+import { AppError } from "../../utils/app-error";
+import { attachPollsToStatuses } from "../polls/polls.helper";
+import { getRelationshipBetweenUsers } from "../relationships/relationships.queries";
+import { attachMentionsToStatuses } from "../statuses/mentions.helper";
+import {
+  applyPendingLoveOverlay,
+  mapAndSignStatusRow,
+  runWithLoveReadConsistency,
+  type StatusRow,
+} from "../statuses/statuses.service";
+import type { PaginatedStatuses } from "../statuses/statuses.types";
+import { attachSpaceToStatuses } from "./spaces.helper";
+import {
+  MAX_USER_SPACES,
+  type PaginatedSpaces,
+  type SpaceItem,
+} from "./spaces.types";
+
+interface SpaceRow {
+  id: string;
+  name: string;
+  description: string;
+  creator_id: string | null;
+  member_count: number | string;
+  is_member?: boolean;
+  created_at: Date;
+}
+
+function mapSpaceRow(row: SpaceRow): SpaceItem {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    creatorId: row.creator_id,
+    memberCount: Number(row.member_count ?? 0),
+    isMember: Boolean(row.is_member),
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, "\\$&");
+}
+
+export async function createSpace(
+  creatorId: string,
+  input: { name: string; description?: string }
+): Promise<SpaceItem> {
+  const trimmedName = input.name.trim();
+  const normalizedName = trimmedName.toLowerCase();
+  const description = (input.description ?? "").trim();
+
+  try {
+    const res = await query<SpaceRow>(
+      `INSERT INTO spaces (name, normalized_name, description, creator_id)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, name, description, creator_id, member_count, FALSE AS is_member, created_at`,
+      [trimmedName, normalizedName, description, creatorId]
+    );
+    return mapSpaceRow(res.rows[0]);
+  } catch (error: unknown) {
+    const pgCode =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { code?: string }).code
+        : undefined;
+    if (pgCode === "23505") {
+      throw new AppError(
+        "A Space with this name already exists",
+        409,
+        "SPACE_NAME_TAKEN"
+      );
+    }
+    throw error;
+  }
+}
+
+export async function deleteSpace(spaceId: string): Promise<void> {
+  const res = await query<{ id: string }>(
+    `DELETE FROM spaces WHERE id = $1 RETURNING id`,
+    [spaceId]
+  );
+  if (res.rows.length === 0) {
+    throw new AppError("Space not found", 404, "SPACE_NOT_FOUND");
+  }
+}
+
+export async function listSpaces(options: {
+  q?: string;
+  page: number;
+  limit: number;
+  viewerUserId: string;
+}): Promise<PaginatedSpaces> {
+  const { q, page, limit, viewerUserId } = options;
+  const offset = (page - 1) * limit;
+  const cleanQ = q?.trim() ?? "";
+
+  const conditions: string[] = [];
+  const filterParams: unknown[] = [];
+
+  if (cleanQ.length > 0) {
+    const pattern = `%${escapeLikePattern(cleanQ)}%`;
+    const pIdx = filterParams.push(pattern);
+    conditions.push(`(sp.name ILIKE $${pIdx} ESCAPE '\\' OR sp.description ILIKE $${pIdx} ESCAPE '\\')`);
+  }
+
+  const whereClause =
+    conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+  const countRes = await query<{ total: string }>(
+    `SELECT COUNT(*)::text AS total FROM spaces sp ${whereClause}`,
+    filterParams
+  );
+  const total = Number(countRes.rows[0]?.total ?? 0);
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+
+  const listParams = [...filterParams, viewerUserId, limit, offset];
+  const viewerIdx = filterParams.length + 1;
+  const limitIdx = filterParams.length + 2;
+  const offsetIdx = filterParams.length + 3;
+
+  const res = await query<SpaceRow>(
+    `SELECT
+       sp.id,
+       sp.name,
+       sp.description,
+       sp.creator_id,
+       sp.member_count,
+       EXISTS (
+         SELECT 1 FROM space_memberships sm
+         WHERE sm.space_id = sp.id AND sm.user_id = $${viewerIdx}
+       ) AS is_member,
+       sp.created_at
+     FROM spaces sp
+     ${whereClause}
+     ORDER BY sp.member_count DESC, sp.created_at DESC
+     LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+    listParams
+  );
+
+  return {
+    items: res.rows.map(mapSpaceRow),
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages,
+    },
+  };
+}
+
+export async function getSpaceById(
+  spaceId: string,
+  viewerUserId: string
+): Promise<SpaceItem> {
+  const res = await query<SpaceRow>(
+    `SELECT
+       sp.id,
+       sp.name,
+       sp.description,
+       sp.creator_id,
+       sp.member_count,
+       EXISTS (
+         SELECT 1 FROM space_memberships sm
+         WHERE sm.space_id = sp.id AND sm.user_id = $2
+       ) AS is_member,
+       sp.created_at
+     FROM spaces sp
+     WHERE sp.id = $1`,
+    [spaceId, viewerUserId]
+  );
+
+  if (res.rows.length === 0) {
+    throw new AppError("Space not found", 404, "SPACE_NOT_FOUND");
+  }
+
+  return mapSpaceRow(res.rows[0]);
+}
+
+export async function joinSpace(
+  userId: string,
+  spaceId: string
+): Promise<SpaceItem> {
+  return withTransaction(async (client) => {
+    // Serialize concurrent join/leave operations per user so the 5-Space limit
+    // cannot be bypassed by parallel requests.
+    const userRes = await client.query<{ id: string }>(
+      `SELECT id FROM users WHERE id = $1 AND is_active = TRUE FOR UPDATE`,
+      [userId]
+    );
+    if (userRes.rows.length === 0) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+
+    const spaceRes = await client.query<SpaceRow>(
+      `SELECT id, name, description, creator_id, member_count, created_at
+       FROM spaces WHERE id = $1`,
+      [spaceId]
+    );
+    if (spaceRes.rows.length === 0) {
+      throw new AppError("Space not found", 404, "SPACE_NOT_FOUND");
+    }
+    const space = spaceRes.rows[0];
+
+    const existingMemberRes = await client.query<{ id: string }>(
+      `SELECT id FROM space_memberships WHERE space_id = $1 AND user_id = $2`,
+      [spaceId, userId]
+    );
+    if (existingMemberRes.rows.length > 0) {
+      return mapSpaceRow({ ...space, is_member: true });
+    }
+
+    const countRes = await client.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM space_memberships WHERE user_id = $1`,
+      [userId]
+    );
+    const currentCount = Number(countRes.rows[0]?.count ?? 0);
+    if (currentCount >= MAX_USER_SPACES) {
+      throw new AppError(
+        `You can join a maximum of ${MAX_USER_SPACES} Spaces`,
+        400,
+        "SPACE_JOIN_LIMIT_REACHED",
+        { limit: MAX_USER_SPACES }
+      );
+    }
+
+    const insertRes = await client.query<{ id: string }>(
+      `INSERT INTO space_memberships (space_id, user_id)
+       VALUES ($1, $2)
+       ON CONFLICT (space_id, user_id) DO NOTHING
+       RETURNING id`,
+      [spaceId, userId]
+    );
+
+    let updatedMemberCount = Number(space.member_count ?? 0);
+    if (insertRes.rows.length > 0) {
+      const incRes = await client.query<{ member_count: number }>(
+        `UPDATE spaces
+         SET member_count = member_count + 1, updated_at = NOW()
+         WHERE id = $1
+         RETURNING member_count`,
+        [spaceId]
+      );
+      updatedMemberCount = Number(incRes.rows[0]?.member_count ?? updatedMemberCount + 1);
+    }
+
+    return mapSpaceRow({
+      ...space,
+      member_count: updatedMemberCount,
+      is_member: true,
+    });
+  });
+}
+
+export async function leaveSpace(
+  userId: string,
+  spaceId: string
+): Promise<SpaceItem> {
+  return withTransaction(async (client) => {
+    await client.query(
+      `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
+      [userId]
+    );
+
+    const spaceRes = await client.query<SpaceRow>(
+      `SELECT id, name, description, creator_id, member_count, created_at
+       FROM spaces WHERE id = $1`,
+      [spaceId]
+    );
+    if (spaceRes.rows.length === 0) {
+      throw new AppError("Space not found", 404, "SPACE_NOT_FOUND");
+    }
+    const space = spaceRes.rows[0];
+
+    const delRes = await client.query<{ id: string }>(
+      `DELETE FROM space_memberships
+       WHERE space_id = $1 AND user_id = $2
+       RETURNING id`,
+      [spaceId, userId]
+    );
+
+    let updatedMemberCount = Number(space.member_count ?? 0);
+    if (delRes.rows.length > 0) {
+      const decRes = await client.query<{ member_count: number }>(
+        `UPDATE spaces
+         SET member_count = GREATEST(0, member_count - 1), updated_at = NOW()
+         WHERE id = $1
+         RETURNING member_count`,
+        [spaceId]
+      );
+      updatedMemberCount = Number(
+        decRes.rows[0]?.member_count ?? Math.max(0, updatedMemberCount - 1)
+      );
+    }
+
+    return mapSpaceRow({
+      ...space,
+      member_count: updatedMemberCount,
+      is_member: false,
+    });
+  });
+}
+
+export async function getUserJoinedSpaces(
+  targetUserId: string,
+  viewerUserId: string
+): Promise<SpaceItem[]> {
+  if (targetUserId !== viewerUserId) {
+    const rel = await getRelationshipBetweenUsers(viewerUserId, targetUserId);
+    if (rel?.status === "blocked") {
+      return [];
+    }
+  }
+
+  const res = await query<SpaceRow>(
+    `SELECT
+       sp.id,
+       sp.name,
+       sp.description,
+       sp.creator_id,
+       sp.member_count,
+       EXISTS (
+         SELECT 1 FROM space_memberships sm2
+         WHERE sm2.space_id = sp.id AND sm2.user_id = $2
+       ) AS is_member,
+       sp.created_at
+     FROM space_memberships sm
+     JOIN spaces sp ON sp.id = sm.space_id
+     WHERE sm.user_id = $1
+     ORDER BY sm.joined_at DESC
+     LIMIT $3`,
+    [targetUserId, viewerUserId, MAX_USER_SPACES]
+  );
+
+  return res.rows.map(mapSpaceRow);
+}
+
+export async function listSpacePosts(options: {
+  spaceId: string;
+  viewerUserId: string;
+  page: number;
+  limit: number;
+}): Promise<PaginatedStatuses> {
+  const { spaceId, viewerUserId, page, limit } = options;
+  const offset = (page - 1) * limit;
+
+  const existsRes = await query<{ id: string }>(
+    `SELECT id FROM spaces WHERE id = $1`,
+    [spaceId]
+  );
+  if (existsRes.rows.length === 0) {
+    throw new AppError("Space not found", 404, "SPACE_NOT_FOUND");
+  }
+
+  const visibilityWhere = `
+    s.space_id = $1
+    AND s.deleted_at IS NULL
+    AND s.visibility = 'public'
+    AND (s.expires_at IS NULL OR s.expires_at > NOW())
+    AND NOT EXISTS (
+      SELECT 1 FROM user_relationships ur
+      WHERE ur.status = 'blocked'
+        AND (
+          (ur.user_one_id = $2 AND ur.user_two_id = s.user_id)
+          OR (ur.user_two_id = $2 AND ur.user_one_id = s.user_id)
+        )
+    )
+    AND (
+      COALESCE((u.privacy_settings->>'privateAccount')::boolean, FALSE) = FALSE
+      OR s.user_id = $2
+      OR EXISTS (
+        SELECT 1 FROM user_follows uf
+        WHERE uf.follower_id = $2 AND uf.following_id = s.user_id
+      )
+    )
+  `;
+
+  const countRes = await query<{ total: string }>(
+    `SELECT COUNT(*)::text AS total
+     FROM user_statuses s
+     JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+     WHERE ${visibilityWhere}`,
+    [spaceId, viewerUserId]
+  );
+
+  const total = Number(countRes.rows[0]?.total ?? 0);
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+
+  return runWithLoveReadConsistency(async () => {
+    const rowsRes = await query<StatusRow>(
+      `SELECT
+         s.id,
+         s.user_id,
+         s.type,
+         s.text_content,
+         s.background_color,
+         s.image_public_id,
+         s.image_url,
+         s.image_mime_type,
+         s.image_byte_size,
+         s.video_public_id,
+         s.video_preview_public_id,
+         s.video_url,
+         s.video_mime_type,
+         s.video_byte_size,
+         s.video_duration_seconds,
+         s.video_width,
+         s.video_height,
+         s.audio_public_id,
+         s.audio_url,
+         s.audio_mime_type,
+         s.audio_byte_size,
+         s.audio_duration_seconds,
+         s.audio_waveform,
+         s.visibility,
+         s.expires_at,
+         s.created_at,
+         u.name AS author_name,
+         u.username AS author_username,
+         u.avatar_url AS author_avatar_url,
+         u.is_verified AS author_is_verified,
+         u.verified_until AS author_verified_until,
+         (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+         s.comment_count,
+         EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $2) AS reacted_by_me,
+         EXISTS (SELECT 1 FROM saved_posts sp WHERE sp.status_id = s.id AND sp.user_id = $2) AS saved_by_me,
+         (SELECT COUNT(*)::int FROM reposts rp WHERE rp.status_id = s.id) AS repost_count,
+         EXISTS (SELECT 1 FROM reposts rp2 WHERE rp2.status_id = s.id AND rp2.user_id = $2) AS reposted_by_me
+       FROM user_statuses s
+       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+       WHERE ${visibilityWhere}
+       ORDER BY s.created_at DESC
+       LIMIT $3 OFFSET $4`,
+      [spaceId, viewerUserId, limit, offset]
+    );
+
+    const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
+    const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
+    const withMentions = await attachMentionsToStatuses(withLove);
+    const withPolls = await attachPollsToStatuses(withMentions, viewerUserId);
+    const items = await attachSpaceToStatuses(withPolls);
+
+    return {
+      items,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+      },
+    };
+  });
+}

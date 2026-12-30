@@ -7,6 +7,7 @@ import {
   syncPostMentions,
 } from "../statuses/mentions.helper";
 import { getStatusById } from "../statuses/statuses.service";
+import { assertSpaceExists, attachSpaceToStatuses } from "../spaces/spaces.helper";
 import type { StatusItem } from "../statuses/statuses.types";
 import { buildPollData, type PollJoinedRow } from "./polls.helper";
 import type {
@@ -102,17 +103,22 @@ export async function createPoll(
     question: string;
     options: string[];
     durationHours: PollDurationHours;
+    spaceId?: string | null;
   }
 ): Promise<StatusItem> {
   const question = input.question.trim();
   const options = input.options.map((opt) => opt.trim());
+  const spaceId = input.spaceId ?? null;
 
   const created = await withTransaction(async (client) => {
+    if (spaceId) {
+      await assertSpaceExists(spaceId, client);
+    }
     const statusRes = await client.query<{ id: string }>(
-      `INSERT INTO user_statuses (user_id, type, text_content, visibility)
-       VALUES ($1, 'poll', $2, 'public')
+      `INSERT INTO user_statuses (user_id, type, text_content, visibility, space_id)
+       VALUES ($1, 'poll', $2, 'public', $3)
        RETURNING id`,
-      [userId, question]
+      [userId, question, spaceId]
     );
     const statusId = statusRes.rows[0].id;
 
@@ -140,7 +146,8 @@ export async function createPoll(
 
   const statusItem = await getStatusById(created.statusId, userId);
   const [withMentions] = await attachMentionsToStatuses([statusItem]);
-  return withMentions;
+  const [withSpace] = await attachSpaceToStatuses([withMentions]);
+  return withSpace;
 }
 
 export async function getPollById(

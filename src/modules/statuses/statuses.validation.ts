@@ -62,6 +62,7 @@ export const createTextStatusSchema = z.object({
     .trim()
     .regex(/^#[0-9a-fA-F]{3,8}$/, "Invalid background color hex")
     .optional(),
+  spaceId: z.string().uuid("Invalid space ID").nullable().optional(),
 });
 
 export const uploadImageStatusQuerySchema = z.object({
@@ -71,6 +72,7 @@ export const uploadImageStatusQuerySchema = z.object({
     .min(1, "Caption is required for image posts")
     .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters"),
   fileName: z.string().trim().min(1).max(255).optional().default("status"),
+  spaceId: z.string().uuid("Invalid space ID").nullable().optional(),
 });
 
 export const listStatusesQuerySchema = z.object({
@@ -181,6 +183,7 @@ export const createVideoStatusSchema = z.object({
     .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters"),
   previewPublicId: z.string().trim().min(1).max(300).optional(),
   previewUploadToken: z.string().min(10).optional(),
+  spaceId: z.string().uuid("Invalid space ID").nullable().optional(),
 });
 
 export const authorizeAudioStatusSchema = z.object({
@@ -240,6 +243,7 @@ export const createAudioStatusSchema = z.object({
     .min(4)
     .max(64)
     .optional(),
+  spaceId: z.string().uuid("Invalid space ID").nullable().optional(),
 });
 
 export const repostStatusSchema = z

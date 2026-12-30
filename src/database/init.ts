@@ -26,6 +26,8 @@ export const REQUIRED_TABLES = [
   "message_statuses",
   "calls",
   "call_participants",
+  "spaces",
+  "space_memberships",
   "user_statuses",
   "status_reactions",
   "user_follows",
@@ -530,6 +532,40 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
     `,
   },
   {
+    table: "spaces",
+    sql: `
+      CREATE TABLE IF NOT EXISTS spaces (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        name VARCHAR(60) NOT NULL,
+        normalized_name VARCHAR(60) NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        creator_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        member_count INTEGER NOT NULL DEFAULT 0 CHECK (member_count >= 0),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT spaces_normalized_name_unique UNIQUE (normalized_name)
+      );
+      CREATE INDEX IF NOT EXISTS idx_spaces_member_count_created
+        ON spaces (member_count DESC, created_at DESC);
+    `,
+  },
+  {
+    table: "space_memberships",
+    sql: `
+      CREATE TABLE IF NOT EXISTS space_memberships (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        space_id UUID NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT space_memberships_unique_pair UNIQUE (space_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_space_memberships_user_joined
+        ON space_memberships (user_id, joined_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_space_memberships_space_joined
+        ON space_memberships (space_id, joined_at DESC);
+    `,
+  },
+  {
     table: "user_statuses",
     sql: `
       CREATE TABLE IF NOT EXISTS user_statuses (
@@ -595,6 +631,11 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS comment_count INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE user_statuses DROP CONSTRAINT IF EXISTS user_statuses_comment_count_nonneg;
       ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_comment_count_nonneg CHECK (comment_count >= 0);
+      ALTER TABLE user_statuses
+        ADD COLUMN IF NOT EXISTS space_id UUID REFERENCES spaces(id) ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS idx_user_statuses_space_created
+        ON user_statuses (space_id, created_at DESC)
+        WHERE space_id IS NOT NULL AND deleted_at IS NULL;
     `,
   },
   {

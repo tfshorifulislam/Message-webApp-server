@@ -47,12 +47,17 @@ export const createImageStatusHandler = asyncHandler(
     const fileName = String(req.query.fileName || "status");
     const caption =
       typeof req.query.caption === "string" ? req.query.caption : undefined;
+    const spaceId =
+      typeof req.query.spaceId === "string" && req.query.spaceId.length > 0
+        ? req.query.spaceId
+        : null;
 
     const status = await createImageStatus(authUser.id, {
       fileBuffer,
       fileName,
       mimeType: String(req.headers["content-type"] || ""),
       caption,
+      spaceId,
     });
 
     res.status(201).json({

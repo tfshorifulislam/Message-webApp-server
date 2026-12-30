@@ -5,6 +5,7 @@ import { createCommentNotification } from "../notifications/notifications.servic
 import { sendPushToUsers } from "../notifications/push.service";
 import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
 import { attachMentionsToStatuses } from "./mentions.helper";
+import { attachSpaceToStatuses } from "../spaces/spaces.helper";
 import { attachPollsToStatuses } from "../polls/polls.helper";
 import { attachSavedStateToStatuses } from "./saved-posts.helper";
 import {
@@ -467,7 +468,8 @@ export async function listUserReposts(
   const withMentions = await attachMentionsToStatuses(withLove);
   const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
   const withRepost = await attachRepostStateToStatuses(withSaved, viewerUserId);
-  const items = await attachPollsToStatuses(withRepost, viewerUserId);
+  const withPolls = await attachPollsToStatuses(withRepost, viewerUserId);
+  const items = await attachSpaceToStatuses(withPolls);
 
   return {
     items,
@@ -588,13 +590,20 @@ export async function fetchHomeFeedReposts(
     mapped,
     hasViewer ? viewerUserId : undefined
   );
-  const [withMentions, withPolls] = await Promise.all([
+  const [withMentions, withPolls, withSpaces] = await Promise.all([
     attachMentionsToStatuses(withLove),
     attachPollsToStatuses(withLove, hasViewer ? viewerUserId : undefined),
+    attachSpaceToStatuses(withLove),
   ]);
   const pollById = new Map(withPolls.map((item) => [item.id, item.poll]));
+  const spaceById = new Map(withSpaces.map((item) => [item.id, item.space ?? null]));
   return withMentions.map((item) => {
     const poll = pollById.get(item.id);
-    return poll !== undefined ? { ...item, poll } : item;
+    const space = spaceById.get(item.id) ?? null;
+    return {
+      ...item,
+      ...(poll !== undefined ? { poll } : {}),
+      space,
+    };
   });
 }

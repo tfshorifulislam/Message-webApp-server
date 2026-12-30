@@ -10,6 +10,7 @@ import {
   type StatusRow,
 } from "../statuses/statuses.service";
 import { attachMentionsToStatuses } from "../statuses/mentions.helper";
+import { attachSpaceToStatuses } from "../spaces/spaces.helper";
 import type { StatusItem } from "../statuses/statuses.types";
 
 export type SearchTabType = "top" | "people" | "posts" | "hashtags";
@@ -256,7 +257,8 @@ async function searchPosts(
       mapped,
       hasViewer ? viewerUserId : undefined
     );
-    const items = await attachMentionsToStatuses(withLove);
+    const withMentions = await attachMentionsToStatuses(withLove);
+    const items = await attachSpaceToStatuses(withMentions);
     return {
       items,
       total: Number(countRes.rows[0]?.count ?? 0),
@@ -393,7 +395,8 @@ export async function getPostsByHashtag(
       mapped,
       hasViewer ? viewerUserId : undefined
     );
-    const items = await attachMentionsToStatuses(withLove);
+    const withMentions = await attachMentionsToStatuses(withLove);
+    const items = await attachSpaceToStatuses(withMentions);
     return {
       hashtag: tag,
       items,

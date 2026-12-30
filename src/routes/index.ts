@@ -19,6 +19,7 @@ import {
   messagesRouter,
 } from "../modules/messages/messages.routes";
 import statusesRoutes from "../modules/statuses/statuses.routes";
+import spacesRoutes from "../modules/spaces/spaces.routes";
 import searchRoutes from "../modules/search/search.routes";
 import usersRoutes from "../modules/users/users.routes";
 
@@ -43,6 +44,7 @@ router.use("/wallet", walletRoutes);
 router.use("/notifications", notificationsRoutes);
 router.use("/polls", pollsRoutes);
 router.use("/statuses", statusesRoutes);
+router.use("/spaces", spacesRoutes);
 router.use("/search", searchRoutes);
 router.use("/posts", commentsRoutes);
 
