@@ -13,6 +13,7 @@ import friendshipsRoutes from "../modules/friendships/friendships.routes";
 import feedRoutes from "../modules/feed/feed.routes";
 import reelsRoutes from "../modules/reels/reels.routes";
 import notificationsRoutes from "../modules/notifications/notifications.routes";
+import pollsRoutes from "../modules/polls/polls.routes";
 import {
   conversationMessagesRouter,
   messagesRouter,
@@ -40,6 +41,7 @@ router.use("/monetization", monetizationRoutes);
 router.use("/subscription", subscriptionRoutes);
 router.use("/wallet", walletRoutes);
 router.use("/notifications", notificationsRoutes);
+router.use("/polls", pollsRoutes);
 router.use("/statuses", statusesRoutes);
 router.use("/search", searchRoutes);
 router.use("/posts", commentsRoutes);

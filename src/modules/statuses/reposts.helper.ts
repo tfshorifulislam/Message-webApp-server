@@ -5,6 +5,7 @@ import { createCommentNotification } from "../notifications/notifications.servic
 import { sendPushToUsers } from "../notifications/push.service";
 import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
 import { attachMentionsToStatuses } from "./mentions.helper";
+import { attachPollsToStatuses } from "../polls/polls.helper";
 import { attachSavedStateToStatuses } from "./saved-posts.helper";
 import {
   applyPendingLoveOverlay,
@@ -465,7 +466,8 @@ export async function listUserReposts(
   const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
   const withMentions = await attachMentionsToStatuses(withLove);
   const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
-  const items = await attachRepostStateToStatuses(withSaved, viewerUserId);
+  const withRepost = await attachRepostStateToStatuses(withSaved, viewerUserId);
+  const items = await attachPollsToStatuses(withRepost, viewerUserId);
 
   return {
     items,
@@ -575,5 +577,6 @@ export async function fetchHomeFeedReposts(
   const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
   const withMentions = await attachMentionsToStatuses(withLove);
   const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
-  return attachRepostStateToStatuses(withSaved, viewerUserId);
+  const withRepost = await attachRepostStateToStatuses(withSaved, viewerUserId);
+  return attachPollsToStatuses(withRepost, viewerUserId);
 }

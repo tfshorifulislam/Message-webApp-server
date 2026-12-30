@@ -36,6 +36,9 @@ export const REQUIRED_TABLES = [
   "post_mentions",
   "saved_posts",
   "reposts",
+  "polls",
+  "poll_options",
+  "poll_votes",
   "notifications",
   "feed_preferences",
   "feed_impressions",
@@ -554,17 +557,17 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
           FROM pg_constraint
           WHERE conrelid = 'user_statuses'::regclass
             AND conname = 'user_statuses_type_check'
-            AND pg_get_constraintdef(oid) NOT LIKE '%''audio''%'
+            AND pg_get_constraintdef(oid) NOT LIKE '%''poll''%'
         ) THEN
           ALTER TABLE user_statuses DROP CONSTRAINT user_statuses_type_check;
-          ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_type_check CHECK (type IN ('text', 'image', 'video', 'audio'));
+          ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_type_check CHECK (type IN ('text', 'image', 'video', 'audio', 'poll'));
         ELSIF NOT EXISTS (
           SELECT 1
           FROM pg_constraint
           WHERE conrelid = 'user_statuses'::regclass
             AND conname = 'user_statuses_type_check'
         ) THEN
-          ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_type_check CHECK (type IN ('text', 'image', 'video', 'audio'));
+          ALTER TABLE user_statuses ADD CONSTRAINT user_statuses_type_check CHECK (type IN ('text', 'image', 'video', 'audio', 'poll'));
         END IF;
       END $$;
       ALTER TABLE user_statuses ALTER COLUMN expires_at DROP DEFAULT;
@@ -756,6 +759,60 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS post_repost_count INTEGER NOT NULL DEFAULT 0,
         ADD COLUMN IF NOT EXISTS post_quote_repost_date DATE,
         ADD COLUMN IF NOT EXISTS post_quote_repost_count INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
+  {
+    table: "polls",
+    sql: `
+      CREATE TABLE IF NOT EXISTS polls (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        status_id UUID NOT NULL UNIQUE REFERENCES user_statuses(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        question VARCHAR(200) NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        is_closed BOOLEAN NOT NULL DEFAULT FALSE,
+        closed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_polls_user_created
+        ON polls (user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_polls_expires_at
+        ON polls (expires_at);
+    `,
+  },
+  {
+    table: "poll_options",
+    sql: `
+      CREATE TABLE IF NOT EXISTS poll_options (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        poll_id UUID NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+        option_text VARCHAR(80) NOT NULL,
+        position SMALLINT NOT NULL CHECK (position >= 0 AND position < 4),
+        vote_count INTEGER NOT NULL DEFAULT 0 CHECK (vote_count >= 0),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (poll_id, position)
+      );
+      CREATE INDEX IF NOT EXISTS idx_poll_options_poll_position
+        ON poll_options (poll_id, position ASC);
+    `,
+  },
+  {
+    table: "poll_votes",
+    sql: `
+      CREATE TABLE IF NOT EXISTS poll_votes (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        poll_id UUID NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
+        option_id UUID NOT NULL REFERENCES poll_options(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (poll_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_poll_votes_poll_id
+        ON poll_votes (poll_id);
+      CREATE INDEX IF NOT EXISTS idx_poll_votes_option_id
+        ON poll_votes (option_id);
+      CREATE INDEX IF NOT EXISTS idx_poll_votes_user_id
+        ON poll_votes (user_id);
     `,
   },
   {

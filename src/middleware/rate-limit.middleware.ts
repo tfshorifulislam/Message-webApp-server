@@ -150,6 +150,14 @@ export const postRepostRateLimiter = createUserRateLimiter({
   message: "Too many repost requests, please slow down",
 });
 
+export const pollVoteRateLimiter = createUserRateLimiter({
+  keyPrefix: "rl:user:poll-vote:",
+  windowMs: ONE_MINUTE_MS,
+  max: 30,
+  code: "POLL_VOTE_RATE_LIMIT_EXCEEDED",
+  message: "Too many vote requests, please slow down",
+});
+
 export const searchRateLimiter = createUserRateLimiter({
   keyPrefix: "rl:user:search:",
   windowMs: ONE_MINUTE_MS,

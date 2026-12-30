@@ -13,6 +13,7 @@ import {
   StatusRow,
 } from "../statuses/statuses.service";
 import { attachMentionsToStatuses } from "../statuses/mentions.helper";
+import { attachPollsToStatuses } from "../polls/polls.helper";
 import { attachSavedStateToStatuses } from "../statuses/saved-posts.helper";
 import {
   attachRepostStateToStatuses,
@@ -829,7 +830,8 @@ async function pickSponsoredItems(args: {
   const signedWithLove = await applyPendingLoveOverlay(signedPicked, args.userId);
   const withMentions = await attachMentionsToStatuses(signedWithLove);
   const withSaved = await attachSavedStateToStatuses(withMentions, args.userId);
-  return attachRepostStateToStatuses(withSaved, args.userId);
+  const withRepost = await attachRepostStateToStatuses(withSaved, args.userId);
+  return attachPollsToStatuses(withRepost, args.userId);
 }
 
 function mergeSponsoredIntoOrganic(
@@ -1020,7 +1022,8 @@ export async function getPersonalizedFeed(
       const organicWithLove = await applyPendingLoveOverlay(mapped, userId);
       const withMentions = await attachMentionsToStatuses(organicWithLove);
       const withSaved = await attachSavedStateToStatuses(withMentions, userId);
-      const organicItems = await attachRepostStateToStatuses(withSaved, userId);
+      const withRepost = await attachRepostStateToStatuses(withSaved, userId);
+      const organicItems = await attachPollsToStatuses(withRepost, userId);
 
       if (sponsoredItems.length > 0) {
         const newlyServed = sponsoredItems
@@ -1183,7 +1186,8 @@ export async function getPersonalizedFeed(
     const organicWithLove = await applyPendingLoveOverlay(mapped, userId);
     const withMentions = await attachMentionsToStatuses(organicWithLove);
     const withSaved = await attachSavedStateToStatuses(withMentions, userId);
-    let organicItems = await attachRepostStateToStatuses(withSaved, userId);
+    const withRepost = await attachRepostStateToStatuses(withSaved, userId);
+    let organicItems = await attachPollsToStatuses(withRepost, userId);
     if (feedSurface === "feed:all" && !options.type) {
       const seenIds = new Set(organicItems.map((i) => i.id));
       const feedReposts = await fetchHomeFeedReposts(userId, seenIds, 4).catch(

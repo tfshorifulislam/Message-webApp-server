@@ -2,6 +2,7 @@ import { query, withTransaction } from "../../config/database";
 import { AppError } from "../../utils/app-error";
 import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
 import { attachMentionsToStatuses } from "./mentions.helper";
+import { attachPollsToStatuses } from "../polls/polls.helper";
 import {
   applyPendingLoveOverlay,
   mapAndSignStatusRow,
@@ -271,7 +272,8 @@ export async function listSavedStatuses(
   const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
   const withLove = await applyPendingLoveOverlay(mapped, userId);
   const withMentions = await attachMentionsToStatuses(withLove);
-  const items = withMentions.map((item) => ({ ...item, savedByMe: true }));
+  const withPolls = await attachPollsToStatuses(withMentions, userId);
+  const items = withPolls.map((item) => ({ ...item, savedByMe: true }));
 
   return {
     items,

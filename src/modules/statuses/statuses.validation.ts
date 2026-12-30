@@ -84,7 +84,7 @@ export const listStatusesQuerySchema = z.object({
     .transform((val) => Math.min(val, 10)),
   userId: z.string().uuid("Invalid user ID").optional(),
   // Optional media-type filter (Reels requests video-only posts).
-  type: z.enum(["text", "image", "video", "audio"]).optional(),
+  type: z.enum(["text", "image", "video", "audio", "poll"]).optional(),
   excludeMine: z
     .union([z.boolean(), z.enum(["true", "false"])])
     .optional()
@@ -100,6 +100,10 @@ export const listMyStatusesQuerySchema = z.object({
     .optional()
     .default(20)
     .transform((val) => Math.min(val, 50)),
+});
+
+export const listRepostsQuerySchema = listMyStatusesQuerySchema.extend({
+  userId: z.string().uuid("Invalid user ID").optional(),
 });
 
 export const shareStatusSchema = z.object({

@@ -36,6 +36,7 @@ import {
     verifiedUntilToIso,
 } from "../subscription/verified-status";
 import { syncStatusHashtags } from "./hashtags.helper";
+import { attachPollsToStatuses } from "../polls/polls.helper";
 import {
   attachMentionsToStatuses,
   emitPostMentionNotifications,
@@ -808,7 +809,8 @@ export async function listPublicStatuses(options: {
     const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
     const withMentions = await attachMentionsToStatuses(withLove);
     const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
-    const items = await attachRepostStateToStatuses(withSaved, viewerUserId);
+    const withRepost = await attachRepostStateToStatuses(withSaved, viewerUserId);
+    const items = await attachPollsToStatuses(withRepost, viewerUserId);
 
     return {
       items,
@@ -887,7 +889,8 @@ export async function listMyStatuses(
     const withLove = await applyPendingLoveOverlay(mapped, userId);
     const withMentions = await attachMentionsToStatuses(withLove);
     const withSaved = await attachSavedStateToStatuses(withMentions, userId);
-    const items = await attachRepostStateToStatuses(withSaved, userId);
+    const withRepost = await attachRepostStateToStatuses(withSaved, userId);
+    const items = await attachPollsToStatuses(withRepost, userId);
 
     return {
       items,
@@ -969,8 +972,9 @@ export async function getStatusById(
     const overlaid = await applyPendingLoveOverlay([mapped], viewerUserId);
     const withMentions = await attachMentionsToStatuses(overlaid);
     const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
-    const [withRepost] = await attachRepostStateToStatuses(withSaved, viewerUserId);
-    return withRepost;
+    const withRepost = await attachRepostStateToStatuses(withSaved, viewerUserId);
+    const [withPoll] = await attachPollsToStatuses(withRepost, viewerUserId);
+    return withPoll;
   });
 }
 
@@ -1169,6 +1173,14 @@ export async function editOwnStatusCaption(
         "You can only edit your own post",
         403,
         "FORBIDDEN_STATUS_ACTION"
+      );
+    }
+
+    if (statusRow.type === "poll") {
+      throw new AppError(
+        "Polls cannot be edited after creation",
+        400,
+        "POLL_NOT_EDITABLE"
       );
     }
 

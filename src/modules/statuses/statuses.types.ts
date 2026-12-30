@@ -1,4 +1,4 @@
-export type StatusType = "text" | "image" | "video" | "audio";
+export type StatusType = "text" | "image" | "video" | "audio" | "poll";
 
 export type StatusVisibility = "public";
 
@@ -62,6 +62,7 @@ export interface StatusItem {
   repost?: PostRepostInfo | null;
   author: StatusAuthor;
   mentionedUsers?: PostMention[];
+  poll?: import("../polls/polls.types").PollData | null;
 }
 
 export const MAX_DAILY_POST_EDITS = 5;

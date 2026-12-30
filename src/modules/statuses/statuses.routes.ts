@@ -38,6 +38,7 @@ import {
   createVideoStatusSchema,
   editStatusCaptionSchema,
   listMyStatusesQuerySchema,
+  listRepostsQuerySchema,
   listStatusesQuerySchema,
   quoteRepostStatusSchema,
   repostStatusSchema,
@@ -70,7 +71,7 @@ router.get(
 
 router.get(
   "/reposts",
-  validate({ query: listMyStatusesQuerySchema }),
+  validate({ query: listRepostsQuerySchema }),
   listRepostsHandler
 );
 

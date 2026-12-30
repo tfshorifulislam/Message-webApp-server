@@ -325,5 +325,29 @@ describe("Repost & Quote Repost API", () => {
     expect(p1.body.data.items.length).toBe(5);
     expect(p1.body.data.pagination.page).toBe(1);
     expect(p1.body.data.pagination.total).toBeGreaterThan(5);
+
+    // Another user viewing quotaUser's Reposts tab via ?userId=
+    const otherProfileReposts = await request(app)
+      .get(`/api/statuses/reposts?page=1&limit=5&userId=${quotaUser.id}`)
+      .set(auth(alice));
+    expect(otherProfileReposts.status).toBe(200);
+    expect(otherProfileReposts.body.data.items.length).toBe(5);
+
+    // Blocked user cannot see quotaUser's reposts
+    const [bu1, bu2] = [alice.id, quotaUser.id].sort();
+    await pool.query(
+      `INSERT INTO user_relationships (pair_key, user_one_id, user_two_id, status, initiator_id, blocked_by)
+       VALUES ($1, $2, $3, 'blocked', $4, $4)`,
+      [`${bu1}:${bu2}`, bu1, bu2, quotaUser.id]
+    );
+    const blockedProfileReposts = await request(app)
+      .get(`/api/statuses/reposts?page=1&limit=5&userId=${quotaUser.id}`)
+      .set(auth(alice));
+    expect(blockedProfileReposts.status).toBe(200);
+    expect(blockedProfileReposts.body.data.items).toEqual([]);
+    await pool.query(
+      `DELETE FROM user_relationships WHERE pair_key = $1`,
+      [`${bu1}:${bu2}`]
+    );
   });
 });
