@@ -25,7 +25,11 @@ export const createSpaceSchema = z.object({
     .string()
     .trim()
     .min(2, "Space name must be at least 2 characters")
-    .max(60, "Space name cannot exceed 60 characters"),
+    .max(60, "Space name cannot exceed 60 characters")
+    .refine(
+      (val) => !/[\x00-\x1f\x7f]/.test(val),
+      "Space name contains invalid characters"
+    ),
   description: z
     .string()
     .trim()

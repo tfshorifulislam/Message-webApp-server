@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { requireAdmin } from "../../middleware/admin.middleware";
 import { authenticate } from "../../middleware/auth.middleware";
+import { spaceCreateRateLimiter } from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
 import {
   createSpaceHandler,
@@ -31,7 +32,7 @@ router.get(
 
 router.post(
   "/",
-  requireAdmin,
+  spaceCreateRateLimiter,
   validate({ body: createSpaceSchema }),
   createSpaceHandler
 );

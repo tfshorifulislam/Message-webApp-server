@@ -12,7 +12,9 @@ import {
 import type { PaginatedStatuses } from "../statuses/statuses.types";
 import { attachSpaceToStatuses } from "./spaces.helper";
 import {
-  MAX_USER_SPACES,
+  MAX_JOINED_OTHER_SPACES,
+  MAX_OWNED_SPACES,
+  MAX_TOTAL_USER_SPACES,
   type PaginatedSpaces,
   type SpaceItem,
 } from "./spaces.types";
@@ -51,28 +53,87 @@ export async function createSpace(
   const normalizedName = trimmedName.toLowerCase();
   const description = (input.description ?? "").trim();
 
-  try {
-    const res = await query<SpaceRow>(
-      `INSERT INTO spaces (name, normalized_name, description, creator_id)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, name, description, creator_id, member_count, FALSE AS is_member, created_at`,
-      [trimmedName, normalizedName, description, creatorId]
+  return withTransaction(async (client) => {
+    // Serialize concurrent creation/join operations per user so the 5-Space
+    // membership limit cannot be bypassed by parallel requests.
+    const userRes = await client.query<{ id: string }>(
+      `SELECT id FROM users WHERE id = $1 AND is_active = TRUE FOR UPDATE`,
+      [creatorId]
     );
-    return mapSpaceRow(res.rows[0]);
-  } catch (error: unknown) {
-    const pgCode =
-      typeof error === "object" && error !== null && "code" in error
-        ? (error as { code?: string }).code
-        : undefined;
-    if (pgCode === "23505") {
+    if (userRes.rows.length === 0) {
+      throw new AppError("User not found", 404, "USER_NOT_FOUND");
+    }
+
+    const existingRes = await client.query<{ id: string }>(
+      `SELECT id FROM spaces WHERE normalized_name = $1`,
+      [normalizedName]
+    );
+    if (existingRes.rows.length > 0) {
       throw new AppError(
         "A Space with this name already exists",
         409,
         "SPACE_NAME_TAKEN"
       );
     }
-    throw error;
-  }
+
+    const [ownedCountRes, totalCountRes] = await Promise.all([
+      client.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count FROM spaces WHERE creator_id = $1`,
+        [creatorId]
+      ),
+      client.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count FROM space_memberships WHERE user_id = $1`,
+        [creatorId]
+      ),
+    ]);
+    const ownedCount = Number(ownedCountRes.rows[0]?.count ?? 0);
+    if (ownedCount >= MAX_OWNED_SPACES) {
+      throw new AppError(
+        `You can create a maximum of ${MAX_OWNED_SPACES} Spaces (you can still join up to ${MAX_JOINED_OTHER_SPACES} Spaces created by others)`,
+        400,
+        "SPACE_CREATE_LIMIT_REACHED",
+        {
+          limit: MAX_OWNED_SPACES,
+          joinedOtherLimit: MAX_JOINED_OTHER_SPACES,
+          totalLimit: MAX_TOTAL_USER_SPACES,
+        }
+      );
+    }
+
+    const totalCount = Number(totalCountRes.rows[0]?.count ?? 0);
+    if (totalCount >= MAX_TOTAL_USER_SPACES) {
+      throw new AppError(
+        `You can belong to a maximum of ${MAX_TOTAL_USER_SPACES} Spaces (${MAX_OWNED_SPACES} owned and ${MAX_JOINED_OTHER_SPACES} joined)`,
+        400,
+        "SPACE_TOTAL_LIMIT_REACHED",
+        { limit: MAX_TOTAL_USER_SPACES }
+      );
+    }
+
+    const res = await client.query<SpaceRow>(
+      `INSERT INTO spaces (name, normalized_name, description, creator_id, member_count)
+       VALUES ($1, $2, $3, $4, 1)
+       ON CONFLICT (normalized_name) DO NOTHING
+       RETURNING id, name, description, creator_id, member_count, TRUE AS is_member, created_at`,
+      [trimmedName, normalizedName, description, creatorId]
+    );
+    if (res.rows.length === 0) {
+      throw new AppError(
+        "A Space with this name already exists",
+        409,
+        "SPACE_NAME_TAKEN"
+      );
+    }
+
+    const space = res.rows[0];
+    await client.query(
+      `INSERT INTO space_memberships (space_id, user_id)
+       VALUES ($1, $2)`,
+      [space.id, creatorId]
+    );
+
+    return mapSpaceRow(space);
+  });
 }
 
 export async function deleteSpace(spaceId: string): Promise<void> {
@@ -210,17 +271,45 @@ export async function joinSpace(
       return mapSpaceRow({ ...space, is_member: true });
     }
 
-    const countRes = await client.query<{ count: number }>(
-      `SELECT COUNT(*)::int AS count FROM space_memberships WHERE user_id = $1`,
-      [userId]
-    );
-    const currentCount = Number(countRes.rows[0]?.count ?? 0);
-    if (currentCount >= MAX_USER_SPACES) {
+    const [joinedOtherRes, totalCountRes] = await Promise.all([
+      client.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count
+         FROM space_memberships sm
+         JOIN spaces sp ON sp.id = sm.space_id
+         WHERE sm.user_id = $1
+           AND sp.creator_id IS DISTINCT FROM $1`,
+        [userId]
+      ),
+      client.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count
+         FROM space_memberships
+         WHERE user_id = $1`,
+        [userId]
+      ),
+    ]);
+
+    const isOwnSpace = space.creator_id === userId;
+    const joinedOtherCount = Number(joinedOtherRes.rows[0]?.count ?? 0);
+    if (!isOwnSpace && joinedOtherCount >= MAX_JOINED_OTHER_SPACES) {
       throw new AppError(
-        `You can join a maximum of ${MAX_USER_SPACES} Spaces`,
+        `You can join a maximum of ${MAX_JOINED_OTHER_SPACES} Spaces created by other users (you can also create up to ${MAX_OWNED_SPACES} of your own)`,
         400,
         "SPACE_JOIN_LIMIT_REACHED",
-        { limit: MAX_USER_SPACES }
+        {
+          limit: MAX_JOINED_OTHER_SPACES,
+          ownedLimit: MAX_OWNED_SPACES,
+          totalLimit: MAX_TOTAL_USER_SPACES,
+        }
+      );
+    }
+
+    const totalCount = Number(totalCountRes.rows[0]?.count ?? 0);
+    if (totalCount >= MAX_TOTAL_USER_SPACES) {
+      throw new AppError(
+        `You can belong to a maximum of ${MAX_TOTAL_USER_SPACES} Spaces (${MAX_OWNED_SPACES} owned and ${MAX_JOINED_OTHER_SPACES} joined)`,
+        400,
+        "SPACE_TOTAL_LIMIT_REACHED",
+        { limit: MAX_TOTAL_USER_SPACES }
       );
     }
 
@@ -329,7 +418,7 @@ export async function getUserJoinedSpaces(
      WHERE sm.user_id = $1
      ORDER BY sm.joined_at DESC
      LIMIT $3`,
-    [targetUserId, viewerUserId, MAX_USER_SPACES]
+    [targetUserId, viewerUserId, MAX_TOTAL_USER_SPACES]
   );
 
   return res.rows.map(mapSpaceRow);

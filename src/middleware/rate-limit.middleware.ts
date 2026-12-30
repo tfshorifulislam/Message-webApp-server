@@ -190,6 +190,14 @@ export const feedReadRateLimiter = createUserRateLimiter({
   message: "Too many feed requests, please slow down",
 });
 
+export const spaceCreateRateLimiter = createUserRateLimiter({
+  keyPrefix: "rl:user:space-create:",
+  windowMs: FIFTEEN_MINUTES_MS,
+  max: 10,
+  code: "SPACE_CREATE_RATE_LIMIT_EXCEEDED",
+  message: "Too many Space creation requests, please try again later",
+});
+
 export const FOLLOW_RATE_LIMIT_MAX = 5;
 export const FOLLOW_RATE_LIMIT_WINDOW_MS = ONE_MINUTE_MS;
 

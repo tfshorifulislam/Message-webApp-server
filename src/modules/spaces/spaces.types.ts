@@ -1,4 +1,7 @@
-export const MAX_USER_SPACES = 5;
+export const MAX_OWNED_SPACES = 5;
+export const MAX_JOINED_OTHER_SPACES = 5;
+export const MAX_TOTAL_USER_SPACES =
+  MAX_OWNED_SPACES + MAX_JOINED_OTHER_SPACES;
 
 export interface SpaceSummary {
   id: string;

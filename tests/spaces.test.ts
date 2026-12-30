@@ -56,6 +56,10 @@ beforeAll(async () => {
   users.a = await createUser("a");
   users.b = await createUser("b");
   users.c = await createUser("c");
+  users.creator = await createUser("creator");
+  users.concurrentA = await createUser("conca");
+  users.concurrentB = await createUser("concb");
+  users.rateLimiter = await createUser("rl");
   users.blocked = await createUser("blocked");
   users.privateUser = await createUser("priv", { privateAccount: true });
 
@@ -87,33 +91,233 @@ afterAll(async () => {
 describe("QMeet Spaces System", () => {
   let spaceIds: string[] = [];
 
-  it("enforces admin-only Space creation and case-insensitive unique names", async () => {
-    const forbiddenRes = await request(app)
+  it("allows authenticated Space creation, auto-joins creator, and enforces validation, duplicates, and 5-Space limit", async () => {
+    const unauthRes = await request(app)
       .post("/api/spaces")
-      .set(auth(users.a))
-      .send({ name: `Unauthorized Space ${runId}`, description: "nope" });
-    expect(forbiddenRes.status).toBe(403);
+      .send({ name: `Unauth Space ${runId}` });
+    expect(unauthRes.status).toBe(401);
 
-    for (let i = 1; i <= 6; i += 1) {
+    // Validation checks
+    for (const badName of ["a", "   ", "x".repeat(61), "bad\nname"]) {
+      const badRes = await request(app)
+        .post("/api/spaces")
+        .set(auth(users.creator))
+        .send({ name: badName });
+      expect(badRes.status).toBe(400);
+    }
+
+    // Non-admin user can create up to 5 Spaces and is auto-joined to each
+    for (let i = 1; i <= 5; i += 1) {
       const res = await request(app)
         .post("/api/spaces")
-        .set(auth(users.admin))
+        .set(auth(users.creator))
         .send({
           name: `DesignTalk ${runId} #${i}`,
           description: `Space description ${i}`,
         });
       expect(res.status).toBe(201);
       expect(res.body.data.name).toBe(`DesignTalk ${runId} #${i}`);
-      expect(res.body.data.memberCount).toBe(0);
+      expect(res.body.data.memberCount).toBe(1);
+      expect(res.body.data.isMember).toBe(true);
       spaceIds.push(res.body.data.id);
       createdSpaceIds.push(res.body.data.id);
     }
 
+    // Duplicate name (case-insensitive) rejected with 409
     const dupRes = await request(app)
       .post("/api/spaces")
       .set(auth(users.admin))
       .send({ name: `designtalk ${runId} #1`, description: "dup" });
     expect(dupRes.status).toBe(409);
+    expect(dupRes.body.error.code).toBe("SPACE_NAME_TAKEN");
+
+    // 6th Space creation by same user hits 5-Space ownership limit
+    const overLimitRes = await request(app)
+      .post("/api/spaces")
+      .set(auth(users.creator))
+      .send({ name: `DesignTalk ${runId} #6`, description: "over limit" });
+    expect(overLimitRes.status).toBe(400);
+    expect(overLimitRes.body.error.code).toBe("SPACE_CREATE_LIMIT_REACHED");
+
+    // Another user can create the 6th Space
+    const sixthRes = await request(app)
+      .post("/api/spaces")
+      .set(auth(users.admin))
+      .send({ name: `DesignTalk ${runId} #6`, description: "Space description 6" });
+    expect(sixthRes.status).toBe(201);
+    spaceIds.push(sixthRes.body.data.id);
+    createdSpaceIds.push(sixthRes.body.data.id);
+
+    // Creators leave these fixture Spaces so subsequent join/leave memberCount assertions start at 0
+    for (let i = 0; i < 5; i += 1) {
+      await request(app).delete(`/api/spaces/${spaceIds[i]}/join`).set(auth(users.creator));
+    }
+    await request(app).delete(`/api/spaces/${spaceIds[5]}/join`).set(auth(users.admin));
+  });
+
+  it("handles concurrent duplicate creation and concurrent 5-Space creation limit safely", async () => {
+    const sharedName = `ConcurrentTopic ${runId}`;
+    const [r1, r2] = await Promise.all([
+      request(app)
+        .post("/api/spaces")
+        .set(auth(users.concurrentA))
+        .send({ name: sharedName }),
+      request(app)
+        .post("/api/spaces")
+        .set(auth(users.concurrentB))
+        .send({ name: sharedName.toLowerCase() }),
+    ]);
+
+    const created = [r1, r2].filter((r) => r.status === 201);
+    const conflicts = [r1, r2].filter(
+      (r) => r.status === 409 && r.body?.error?.code === "SPACE_NAME_TAKEN"
+    );
+    expect(created.length).toBe(1);
+    expect(conflicts.length).toBe(1);
+    createdSpaceIds.push(created[0].body.data.id);
+
+    // Fresh user creating 6 different Spaces concurrently must succeed for exactly 5
+    const concurrentBurstUser = await createUser("concburst");
+    const burst = await Promise.all(
+      [1, 2, 3, 4, 5, 6].map((n) =>
+        request(app)
+          .post("/api/spaces")
+          .set(auth(concurrentBurstUser))
+          .send({ name: `BurstSpace ${runId} ${n}` })
+      )
+    );
+    const burstCreated = burst.filter((r) => r.status === 201);
+    const burstLimit = burst.filter(
+      (r) => r.status === 400 && r.body?.error?.code === "SPACE_CREATE_LIMIT_REACHED"
+    );
+    expect(burstCreated.length).toBe(5);
+    expect(burstLimit.length).toBe(1);
+    for (const r of burstCreated) {
+      createdSpaceIds.push(r.body.data.id);
+    }
+  });
+
+  it("enforces per-user rate limiting on Space creation", async () => {
+    for (let i = 1; i <= 10; i += 1) {
+      const r = await request(app)
+        .post("/api/spaces")
+        .set(auth(users.rateLimiter))
+        .send({ name: `RateLimitSpace ${runId} ${i}` });
+      // First 5 succeed (201), next 5 hit 5-Space limit (400), all count toward rate limit
+      expect([201, 400]).toContain(r.status);
+      if (r.status === 201) {
+        createdSpaceIds.push(r.body.data.id);
+      }
+    }
+
+    const limitedRes = await request(app)
+      .post("/api/spaces")
+      .set(auth(users.rateLimiter))
+      .send({ name: `RateLimitSpace ${runId} 11` });
+    expect(limitedRes.status).toBe(429);
+    expect(limitedRes.body.error.code).toBe("SPACE_CREATE_RATE_LIMIT_EXCEEDED");
+  });
+
+  it("enforces separate 5-owned + 5-joined-other (10 total) limits and frees slots on leave/delete", async () => {
+    const ownerUser = await createUser("owner10");
+    const otherCreator = await createUser("other10");
+
+    // otherCreator creates 6 Spaces (via 5 owned + 1 by admin)
+    const otherSpaceIds: string[] = [];
+    for (let i = 1; i <= 5; i += 1) {
+      const r = await request(app)
+        .post("/api/spaces")
+        .set(auth(otherCreator))
+        .send({ name: `OtherSpace10 ${runId} ${i}` });
+      expect(r.status).toBe(201);
+      otherSpaceIds.push(r.body.data.id);
+      createdSpaceIds.push(r.body.data.id);
+    }
+    const sixthOtherRes = await request(app)
+      .post("/api/spaces")
+      .set(auth(users.admin))
+      .send({ name: `OtherSpace10 ${runId} 6` });
+    expect(sixthOtherRes.status).toBe(201);
+    otherSpaceIds.push(sixthOtherRes.body.data.id);
+    createdSpaceIds.push(sixthOtherRes.body.data.id);
+
+    // ownerUser creates 5 own Spaces (counts toward owned limit, NOT joined-other limit)
+    const ownedSpaceIds: string[] = [];
+    for (let i = 1; i <= 5; i += 1) {
+      const r = await request(app)
+        .post("/api/spaces")
+        .set(auth(ownerUser))
+        .send({ name: `OwnedSpace10 ${runId} ${i}` });
+      expect(r.status).toBe(201);
+      ownedSpaceIds.push(r.body.data.id);
+      createdSpaceIds.push(r.body.data.id);
+    }
+
+    // 6th owned Space fails with SPACE_CREATE_LIMIT_REACHED
+    const sixthOwned = await request(app)
+      .post("/api/spaces")
+      .set(auth(ownerUser))
+      .send({ name: `OwnedSpace10 ${runId} 6` });
+    expect(sixthOwned.status).toBe(400);
+    expect(sixthOwned.body.error.code).toBe("SPACE_CREATE_LIMIT_REACHED");
+
+    // ownerUser can STILL join 5 Spaces created by others (total = 10)
+    for (let i = 0; i < 5; i += 1) {
+      const j = await request(app)
+        .post(`/api/spaces/${otherSpaceIds[i]}/join`)
+        .set(auth(ownerUser));
+      expect(j.status).toBe(200);
+      expect(j.body.data.isMember).toBe(true);
+    }
+
+    // 6th joined-other Space fails with SPACE_JOIN_LIMIT_REACHED
+    const sixthJoin = await request(app)
+      .post(`/api/spaces/${otherSpaceIds[5]}/join`)
+      .set(auth(ownerUser));
+    expect(sixthJoin.status).toBe(400);
+    expect(sixthJoin.body.error.code).toBe("SPACE_JOIN_LIMIT_REACHED");
+
+    // Profile joined spaces returns all 10 Spaces (5 owned + 5 joined)
+    const joinedAll = await request(app)
+      .get(`/api/spaces/user/${ownerUser.id}`)
+      .set(auth(ownerUser));
+    expect(joinedAll.status).toBe(200);
+    expect(joinedAll.body.data.length).toBe(10);
+
+    // Leaving one other-user Space frees a joined-other slot
+    const leaveOther = await request(app)
+      .delete(`/api/spaces/${otherSpaceIds[0]}/join`)
+      .set(auth(ownerUser));
+    expect(leaveOther.status).toBe(200);
+
+    const joinSixthNow = await request(app)
+      .post(`/api/spaces/${otherSpaceIds[5]}/join`)
+      .set(auth(ownerUser));
+    expect(joinSixthNow.status).toBe(200);
+
+    // Deleting an owned Space frees the creator's ownership slot
+    const delOwned = await request(app)
+      .delete(`/api/spaces/${ownedSpaceIds[0]}`)
+      .set(auth(users.admin));
+    expect(delOwned.status).toBe(200);
+
+    const createAfterDel = await request(app)
+      .post("/api/spaces")
+      .set(auth(ownerUser))
+      .send({ name: `OwnedSpace10 ${runId} replacement` });
+    expect(createAfterDel.status).toBe(201);
+    createdSpaceIds.push(createAfterDel.body.data.id);
+
+    // Deleting an other-user Space frees a joined-other slot for ownerUser
+    const delOther = await request(app)
+      .delete(`/api/spaces/${otherSpaceIds[5]}`)
+      .set(auth(users.admin));
+    expect(delOther.status).toBe(200);
+
+    const rejoinFirstOther = await request(app)
+      .post(`/api/spaces/${otherSpaceIds[0]}/join`)
+      .set(auth(ownerUser));
+    expect(rejoinFirstOther.status).toBe(200);
   });
 
   it("supports search and pagination", async () => {
