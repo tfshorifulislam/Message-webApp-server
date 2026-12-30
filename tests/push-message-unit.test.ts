@@ -197,7 +197,7 @@ describe("sendMessagePushNotification enqueue (privacy_settings regression)", ()
     expect(insertedJobs[0].messageId).toBe(MSG);
     expect(insertedJobs[0].payload.channelId).toBe("messages_v2");
     expect(insertedJobs[0].payload.sound).toBe("default");
-    expect(insertedJobs[0].payload.body).toBe("hello there");
+    expect(insertedJobs[0].payload.body).toBe("New encrypted message");
     expect(insertedJobs[0].payload.ttl).toBe(86400);
   });
 
@@ -237,7 +237,7 @@ describe("sendMessagePushNotification enqueue (privacy_settings regression)", ()
     expect(insertedJobs).toHaveLength(2);
     for (const job of insertedJobs) {
       expect(job.payload.sound).toBe("default");
-      expect(job.payload.body).toBe("hello there");
+      expect(job.payload.body).toBe("New encrypted message");
     }
   });
 
@@ -277,9 +277,9 @@ describe("sendMessagePushNotification enqueue (privacy_settings regression)", ()
     expect(byUser.get("user-a")?.payload.channelId).toBe("messages_v2_silent");
     expect(byUser.get("user-a")?.payload.body).toBe("New message");
     expect(byUser.get("user-b")?.payload.sound).toBe("default");
-    expect(byUser.get("user-b")?.payload.body).toBe("hello there");
+    expect(byUser.get("user-b")?.payload.body).toBe("New encrypted message");
     expect(byUser.get("user-c")?.payload.sound).toBe("default");
-    expect(byUser.get("user-c")?.payload.body).toBe("hello there");
+    expect(byUser.get("user-c")?.payload.body).toBe("New encrypted message");
   });
 
   it("does not create duplicate jobs for a duplicate message send", async () => {
@@ -313,7 +313,7 @@ describe("sendMessagePushNotification enqueue (privacy_settings regression)", ()
     await sendText();
 
     expect(insertedJobs[0].payload.title).toBe("Team Chat");
-    expect(insertedJobs[0].payload.body).toBe("Sender: hello there");
+    expect(insertedJobs[0].payload.body).toBe("Sender: New encrypted message");
   });
 
   it("logs a structured error instead of silently swallowing enqueue failures", async () => {
