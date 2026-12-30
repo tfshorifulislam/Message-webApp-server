@@ -214,4 +214,56 @@ describe("One-Way Follow System", () => {
     expect(followingRes.body.data.items.length).toBe(1);
     expect(followingRes.body.data.items[0].user.id).toBe(users.b.id);
   });
+
+  it("Scenario F: notifications API returns isFollowingActor and enforces recipient, actor, and duplicate prevention", async () => {
+    const c = await createUser("c");
+    const d = await createUser("d");
+
+    // D follows C -> C gets a follow notification, D gets none, isFollowingActor is false
+    const dFollowsC = await request(app)
+      .post(`/api/follows/${c.id}`)
+      .set(auth(d));
+    expect(dFollowsC.status).toBe(200);
+
+    const notifsBefore = await request(app)
+      .get("/api/notifications")
+      .set(auth(c));
+    expect(notifsBefore.status).toBe(200);
+    const followNotifBefore = notifsBefore.body.data.find(
+      (n: { actor: { id: string }; type: string }) =>
+        n.actor?.id === d.id && (n.type === "follow" || n.type === "follow_back"),
+    );
+    expect(followNotifBefore).toBeDefined();
+    expect(followNotifBefore.isFollowingActor).toBe(false);
+
+    // Actor (D) must NOT receive a notification for D following C
+    expect(await getFollowNotifications(d.id, d.id)).toEqual([]);
+    expect(await getFollowNotifications(d.id, c.id)).toEqual([]);
+
+    // C follows D back -> C's notification for D now has isFollowingActor: true, and D receives follow_back
+    const followBackRes = await request(app)
+      .post(`/api/follows/${d.id}`)
+      .set(auth(c));
+    expect(followBackRes.status).toBe(200);
+
+    // Duplicate follow request from C -> D must not create a duplicate notification
+    const dupFollowRes = await request(app)
+      .post(`/api/follows/${d.id}`)
+      .set(auth(c));
+    expect(dupFollowRes.status).toBe(200);
+
+    const notifsAfter = await request(app)
+      .get("/api/notifications")
+      .set(auth(c));
+    expect(notifsAfter.status).toBe(200);
+    const followNotifAfter = notifsAfter.body.data.find(
+      (n: { actor: { id: string }; type: string }) =>
+        n.actor?.id === d.id && (n.type === "follow" || n.type === "follow_back"),
+    );
+    expect(followNotifAfter).toBeDefined();
+    expect(followNotifAfter.isFollowingActor).toBe(true);
+
+    // D's notifications from C should have exactly one follow_back (not duplicated)
+    expect(await getFollowNotifications(d.id, c.id)).toEqual(["follow_back"]);
+  });
 });

@@ -36,6 +36,7 @@ interface NotificationRow {
   status_audio_url: string | null;
   status_deleted_at: Date | null;
   comment_id: string | null;
+  actor_is_following: boolean;
 }
 
 const NOTIFICATION_SELECT = `
@@ -60,7 +61,11 @@ const NOTIFICATION_SELECT = `
     s.audio_public_id AS status_audio_public_id,
     s.audio_url AS status_audio_url,
     s.deleted_at AS status_deleted_at,
-    n.comment_id
+    n.comment_id,
+    EXISTS(
+      SELECT 1 FROM user_follows uf
+      WHERE uf.follower_id = n.recipient_id AND uf.following_id = n.actor_id
+    ) AS actor_is_following
   FROM notifications n
   LEFT JOIN users a ON a.id = n.actor_id
   LEFT JOIN user_statuses s ON s.id = n.status_id
@@ -145,6 +150,9 @@ async function mapNotificationRow(row: NotificationRow): Promise<NotificationIte
     status,
     postId: row.status_pk,
     commentId: row.comment_id,
+    ...(row.type === "follow" || row.type === "follow_back"
+      ? { isFollowingActor: Boolean(row.actor_is_following) }
+      : {}),
   };
 }
 

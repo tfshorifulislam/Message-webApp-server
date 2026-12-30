@@ -35,6 +35,8 @@ export interface NotificationItem {
   postId: string | null;
   /** Comment id for comment notifications; null for status_like. */
   commentId: string | null;
+  /** Whether the recipient currently follows the actor (populated for follow/follow_back). */
+  isFollowingActor?: boolean;
 }
 
 export interface PaginatedNotifications {
