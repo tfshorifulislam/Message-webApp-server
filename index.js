@@ -552,10 +552,10 @@ async function handleRequest(request, env) {
   }
 
   // B2 object key security.
-  const KEY_PREFIX = "qmeet/statuses/";
+  const ALLOWED_KEY_PREFIXES = ["qmeet/statuses/", "qmeet/voice-comments/"];
   if (
     typeof payload.key !== "string" ||
-    !payload.key.startsWith(KEY_PREFIX)
+    !ALLOWED_KEY_PREFIXES.some((prefix) => payload.key.startsWith(prefix))
   ) {
     return new Response("Forbidden key prefix", {
       status: 403,

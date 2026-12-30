@@ -558,4 +558,49 @@ describe("qmeet-media Worker", () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
   });
+
+  describe("Voice Comment audio delivery (qmeet/voice-comments/)", () => {
+    const VOICE_KEY = "qmeet/voice-comments/user-1/voice-comment-123";
+
+    it("authorizes qmeet/voice-comments/ keys and serves 200 and 206 Range with audio/mp4", async () => {
+      const audioBytes = Buffer.from("0123456789abcdefghij");
+      mockB2Success(200, audioBytes, {
+        "Content-Type": "audio/mp4",
+        "Accept-Ranges": "bytes",
+      });
+
+      const fullRes = await handleFetch(
+        makeRequest(VOICE_KEY, validToken(VOICE_KEY)),
+        env
+      );
+      expect(fullRes.status).toBe(200);
+      expect(fullRes.headers.get("Content-Type")).toBe("audio/mp4");
+      expect(fullRes.headers.get("Accept-Ranges")).toBe("bytes");
+      expect(await fullRes.text()).toBe("0123456789abcdefghij");
+
+      // Cached 206 Range request (e.g., Android ExoPlayer / iOS AVPlayer)
+      const rangeRes = await handleFetch(
+        makeRequest(VOICE_KEY, validToken(VOICE_KEY), "GET", {
+          Range: "bytes=0-9",
+        }),
+        env
+      );
+      expect(rangeRes.status).toBe(206);
+      expect(rangeRes.headers.get("Content-Type")).toBe("audio/mp4");
+      expect(rangeRes.headers.get("Content-Range")).toBe("bytes 0-9/20");
+      expect(rangeRes.headers.get("Content-Length")).toBe("10");
+      expect(await rangeRes.text()).toBe("0123456789");
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("still rejects unauthorized key prefixes with 403", async () => {
+      const badKey = "qmeet/private/secret.m4a";
+      const res = await handleFetch(
+        makeRequest(badKey, validToken(badKey)),
+        env
+      );
+      expect(res.status).toBe(403);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+  });
 });

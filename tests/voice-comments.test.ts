@@ -1,5 +1,7 @@
 import request from "supertest";
+import jwt from "jsonwebtoken";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import config from "../src/config";
 import { createApp } from "../src/app";
 import { closeDatabasePool, pool } from "../src/config/database";
 import { initializeDatabaseSchema } from "../src/database/init";
@@ -232,7 +234,20 @@ describe("Voice Comments & Voice Replies", () => {
     const voiceCommentId = aliceCreate.body.data.comment.id;
     expect(aliceCreate.body.data.comment.type).toBe("audio");
     expect(aliceCreate.body.data.comment.audioDurationSeconds).toBe(14.5);
+    expect(aliceCreate.body.data.comment.audioMimeType).toBe("audio/mp4");
     expect(aliceCreate.body.data.comment.audioUrl).toContain("token=");
+
+    const signedUrl = new URL(aliceCreate.body.data.comment.audioUrl);
+    const mediaToken = signedUrl.searchParams.get("token");
+    expect(mediaToken).toBeTruthy();
+    const decodedMedia = jwt.verify(mediaToken!, config.jwt.secret) as {
+      purpose: string;
+      key: string;
+      sub: string;
+    };
+    expect(decodedMedia.purpose).toBe("media");
+    expect(decodedMedia.key).toBe(aliceKey);
+    expect(decodedMedia.sub).toBe(users.alice.id);
 
     // Owner gets exactly 1 post_comment notification; Alice gets 0
     const ownerNotifs = await notificationsFor(users.owner.id, voiceCommentId);
