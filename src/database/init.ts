@@ -643,8 +643,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
-      CREATE INDEX IF NOT EXISTS idx_user_follow_weekly_quotas_week_start
-        ON user_follow_weekly_quotas (week_start);
     `,
   },
   {

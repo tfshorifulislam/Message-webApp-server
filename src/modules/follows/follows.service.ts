@@ -1,9 +1,8 @@
-import type { PoolClient } from "pg";
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
 import { AppError } from "../../utils/app-error";
 import { sendPushToUsers } from "../notifications/push.service";
-import { getRelationshipBetweenUsers } from "../relationships/relationships.queries";
+import { buildPairKey } from "../relationships/relationships.queries";
 import {
   isVerifiedUntilActive,
   verifiedUntilToIso,
@@ -49,25 +48,6 @@ function computeEffectiveUsed(row: QuotaRow): number {
   return Math.max(0, Number(row.used_count));
 }
 
-async function readWeeklyQuota(
-  viewerId: string,
-  client?: PoolClient
-): Promise<FollowWeeklyQuota> {
-  const sql = `
-    SELECT
-      q.week_start,
-      q.used_count,
-      (date_trunc('week', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS current_week_start,
-      ((date_trunc('week', NOW() AT TIME ZONE 'UTC') + INTERVAL '7 days') AT TIME ZONE 'UTC') AS next_reset_at
-    FROM (SELECT 1) AS dummy
-    LEFT JOIN user_follow_weekly_quotas q ON q.user_id = $1`;
-  const res = client
-    ? await client.query<QuotaRow>(sql, [viewerId])
-    : await query<QuotaRow>(sql, [viewerId]);
-  const row = res.rows[0];
-  return buildWeeklyQuota(computeEffectiveUsed(row), row.next_reset_at);
-}
-
 function computeFollowStatus(
   viewerId: string,
   targetUserId: string,
@@ -88,18 +68,51 @@ export async function followUser(
     throw new AppError("You cannot follow yourself", 400, "CANNOT_FOLLOW_SELF");
   }
 
+  const { pairKey } = buildPairKey(followerId, targetUserId);
+
   const outcome = await withTransaction(async (client) => {
-    const targetRes = await client.query<{
-      id: string;
-      is_active: boolean;
-    }>(`SELECT id, is_active FROM users WHERE id = $1`, [targetUserId]);
-    const target = targetRes.rows[0];
-    if (!target || !target.is_active) {
+    // Query 1: Combined target existence/active check, block check, follow state, actor name, and quota snapshot.
+    const preRes = await client.query<
+      QuotaRow & {
+        is_active: boolean;
+        followers_count: number;
+        following_count: number;
+        relationship_status: string | null;
+        already_following: boolean;
+        follows_me: boolean;
+        actor_name: string | null;
+      }
+    >(
+      `SELECT
+         t.is_active,
+         t.followers_count,
+         t.following_count,
+         (SELECT status FROM user_relationships WHERE pair_key = $3) AS relationship_status,
+         EXISTS(
+           SELECT 1 FROM user_follows ef
+           WHERE ef.follower_id = $1 AND ef.following_id = $2
+         ) AS already_following,
+         EXISTS(
+           SELECT 1 FROM user_follows rf
+           WHERE rf.follower_id = $2 AND rf.following_id = $1
+         ) AS follows_me,
+         (SELECT name FROM users WHERE id = $1) AS actor_name,
+         q.week_start,
+         q.used_count,
+         (date_trunc('week', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS current_week_start,
+         ((date_trunc('week', NOW() AT TIME ZONE 'UTC') + INTERVAL '7 days') AT TIME ZONE 'UTC') AS next_reset_at
+       FROM users t
+       LEFT JOIN user_follow_weekly_quotas q ON q.user_id = $1
+       WHERE t.id = $2`,
+      [followerId, targetUserId, pairKey]
+    );
+
+    const pre = preRes.rows[0];
+    if (!pre || !pre.is_active) {
       throw new AppError("User not found", 404, "USER_NOT_FOUND");
     }
 
-    const rel = await getRelationshipBetweenUsers(followerId, targetUserId);
-    if (rel?.status === "blocked") {
+    if (pre.relationship_status === "blocked") {
       throw new AppError(
         "Cannot follow this user due to block settings",
         403,
@@ -107,12 +120,33 @@ export async function followUser(
       );
     }
 
-    await client.query(
-      `INSERT INTO user_follow_weekly_quotas (user_id, week_start, used_count)
-       VALUES ($1, (date_trunc('week', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0)
-       ON CONFLICT (user_id) DO NOTHING`,
-      [followerId]
-    );
+    const followsMe = Boolean(pre.follows_me);
+
+    // Idempotent duplicate follow: return immediately without locking or consuming quota.
+    if (pre.already_following) {
+      return {
+        followersCount: Number(pre.followers_count ?? 0),
+        followingCount: Number(pre.following_count ?? 0),
+        followsMe,
+        actorName: pre.actor_name ?? "Someone",
+        notification: null,
+        weeklyQuota: buildWeeklyQuota(
+          computeEffectiveUsed(pre),
+          pre.next_reset_at
+        ),
+      };
+    }
+
+    // Query 2: Acquire row lock on follower's weekly quota without heap/WAL writes.
+    // Only insert the initial quota row if missing (first-ever follow).
+    if (pre.week_start === null) {
+      await client.query(
+        `INSERT INTO user_follow_weekly_quotas (user_id, week_start, used_count)
+         VALUES ($1, (date_trunc('week', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0)
+         ON CONFLICT (user_id) DO NOTHING`,
+        [followerId]
+      );
+    }
 
     const quotaRes = await client.query<QuotaRow>(
       `SELECT
@@ -129,107 +163,93 @@ export async function followUser(
     const quotaRow = quotaRes.rows[0];
     const effectiveUsed = computeEffectiveUsed(quotaRow);
 
-    const inserted = await client.query<{ id: string }>(
-      `INSERT INTO user_follows (follower_id, following_id)
-       VALUES ($1, $2)
-       ON CONFLICT (follower_id, following_id) DO NOTHING
-       RETURNING id`,
-      [followerId, targetUserId]
-    );
-
-    const didInsert = (inserted.rowCount ?? 0) > 0;
-    let usedAfter = effectiveUsed;
-
-    if (didInsert) {
-      if (effectiveUsed >= WEEKLY_FOLLOW_LIMIT) {
-        const retryAfterSeconds = Math.max(
-          1,
-          Math.ceil(Number(quotaRow.retry_after_seconds ?? 60))
-        );
-        throw new AppError(
-          "Weekly follow limit reached (30 per week). Please try again after Monday 00:00 UTC.",
-          429,
-          "WEEKLY_FOLLOW_LIMIT_REACHED",
-          buildWeeklyQuota(effectiveUsed, quotaRow.next_reset_at),
-          {
-            "Retry-After": String(retryAfterSeconds),
-            "X-Follow-Weekly-Limit": String(WEEKLY_FOLLOW_LIMIT),
-            "X-Follow-Weekly-Remaining": "0",
-          }
-        );
-      }
-
-      usedAfter = effectiveUsed + 1;
-      await client.query(
-        `UPDATE user_follow_weekly_quotas
-         SET week_start = $2, used_count = $3, updated_at = NOW()
-         WHERE user_id = $1`,
-        [followerId, quotaRow.current_week_start, usedAfter]
+    if (effectiveUsed >= WEEKLY_FOLLOW_LIMIT) {
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil(Number(quotaRow.retry_after_seconds ?? 60))
       );
-
-      await client.query(
-        `UPDATE users SET following_count = following_count + 1 WHERE id = $1`,
-        [followerId]
-      );
-      await client.query(
-        `UPDATE users SET followers_count = followers_count + 1 WHERE id = $1`,
-        [targetUserId]
+      throw new AppError(
+        "Weekly follow limit reached (30 per week). Please try again after Monday 00:00 UTC.",
+        429,
+        "WEEKLY_FOLLOW_LIMIT_REACHED",
+        buildWeeklyQuota(effectiveUsed, quotaRow.next_reset_at),
+        {
+          "Retry-After": String(retryAfterSeconds),
+          "X-Follow-Weekly-Limit": String(WEEKLY_FOLLOW_LIMIT),
+          "X-Follow-Weekly-Remaining": "0",
+        }
       );
     }
 
-    const stateRes = await client.query<{
-      followers_count: number;
-      following_count: number;
-      follows_me: boolean;
-      actor_name: string | null;
+    const notifType: "follow" | "follow_back" = followsMe
+      ? "follow_back"
+      : "follow";
+    const nextUsed = effectiveUsed + 1;
+
+    // Query 3: Combined CTE for follow insert, quota increment, both user counts, and notification insert.
+    const mutRes = await client.query<{
+      did_insert: boolean;
+      followers_count: number | null;
+      following_count: number | null;
+      notif_id: string | null;
+      notif_created_at: Date | null;
     }>(
-      `SELECT
-         t.followers_count,
-         t.following_count,
-         EXISTS(
-           SELECT 1 FROM user_follows rf
-           WHERE rf.follower_id = $2 AND rf.following_id = $1
-         ) AS follows_me,
-         (SELECT name FROM users WHERE id = $1) AS actor_name
-       FROM users t
-       WHERE t.id = $2`,
-      [followerId, targetUserId]
-    );
-    const state = stateRes.rows[0];
-    const followsMe = Boolean(state?.follows_me);
-
-    let notification: {
-      id: string;
-      type: "follow" | "follow_back";
-      createdAt: Date;
-    } | null = null;
-
-    if (didInsert) {
-      const notifType: "follow" | "follow_back" = followsMe
-        ? "follow_back"
-        : "follow";
-      const notifRes = await client.query<{ id: string; created_at: Date }>(
-        `INSERT INTO notifications (recipient_id, actor_id, type)
-         VALUES ($1, $2, $3)
+      `WITH ins AS (
+         INSERT INTO user_follows (follower_id, following_id)
+         VALUES ($1, $2)
+         ON CONFLICT (follower_id, following_id) DO NOTHING
+         RETURNING id
+       ),
+       upd_quota AS (
+         UPDATE user_follow_weekly_quotas
+         SET week_start = $3, used_count = $4, updated_at = NOW()
+         WHERE user_id = $1 AND EXISTS (SELECT 1 FROM ins)
+       ),
+       upd_users AS (
+         UPDATE users u
+         SET
+           following_count = CASE WHEN u.id = $1 THEN u.following_count + 1 ELSE u.following_count END,
+           followers_count = CASE WHEN u.id = $2 THEN u.followers_count + 1 ELSE u.followers_count END
+         WHERE u.id IN ($1, $2) AND EXISTS (SELECT 1 FROM ins)
+         RETURNING u.id, u.followers_count, u.following_count
+       ),
+       ins_notif AS (
+         INSERT INTO notifications (recipient_id, actor_id, type)
+         SELECT $2, $1, $5
+         WHERE EXISTS (SELECT 1 FROM ins)
          ON CONFLICT DO NOTHING
-         RETURNING id, created_at`,
-        [targetUserId, followerId, notifType]
-      );
-      if (notifRes.rows[0]) {
-        notification = {
-          id: notifRes.rows[0].id,
-          type: notifType,
-          createdAt: notifRes.rows[0].created_at,
-        };
-      }
-    }
+         RETURNING id, created_at
+       )
+       SELECT
+         EXISTS (SELECT 1 FROM ins) AS did_insert,
+         (SELECT followers_count FROM upd_users WHERE id = $2) AS followers_count,
+         (SELECT following_count FROM upd_users WHERE id = $2) AS following_count,
+         (SELECT id FROM ins_notif LIMIT 1) AS notif_id,
+         (SELECT created_at FROM ins_notif LIMIT 1) AS notif_created_at`,
+      [followerId, targetUserId, quotaRow.current_week_start, nextUsed, notifType]
+    );
+
+    const mut = mutRes.rows[0];
+    const didInsert = Boolean(mut?.did_insert);
+    const usedAfter = didInsert ? nextUsed : effectiveUsed;
 
     return {
-      followersCount: Number(state?.followers_count ?? 0),
-      followingCount: Number(state?.following_count ?? 0),
+      followersCount: Number(
+        mut?.followers_count ?? pre.followers_count ?? 0
+      ),
+      followingCount: Number(
+        mut?.following_count ?? pre.following_count ?? 0
+      ),
       followsMe,
-      actorName: state?.actor_name ?? "Someone",
-      notification,
+      actorName: pre.actor_name ?? "Someone",
+      notification:
+        didInsert && mut?.notif_id && mut?.notif_created_at
+          ? {
+              id: mut.notif_id,
+              type: notifType,
+              createdAt: mut.notif_created_at,
+            }
+          : null,
       weeklyQuota: buildWeeklyQuota(usedAfter, quotaRow.next_reset_at),
     };
   });
@@ -283,65 +303,69 @@ export async function unfollowUser(
     throw new AppError("You cannot unfollow yourself", 400, "CANNOT_FOLLOW_SELF");
   }
 
-  const outcome = await withTransaction(async (client) => {
-    const deleted = await client.query<{ id: string }>(
-      `DELETE FROM user_follows
-       WHERE follower_id = $1 AND following_id = $2
-       RETURNING id`,
-      [followerId, targetUserId]
-    );
-
-    if ((deleted.rowCount ?? 0) > 0) {
-      await client.query(
-        `UPDATE users SET following_count = GREATEST(following_count - 1, 0) WHERE id = $1`,
-        [followerId]
-      );
-      await client.query(
-        `UPDATE users SET followers_count = GREATEST(followers_count - 1, 0) WHERE id = $1`,
-        [targetUserId]
-      );
-    }
-
-    const stateRes = await client.query<{
+  // Single atomic CTE statement: delete follow, decrement counts if deleted, read target state + quota.
+  const res = await query<
+    QuotaRow & {
       followers_count: number;
       following_count: number;
       follows_me: boolean;
-    }>(
-      `SELECT
-         t.followers_count,
-         t.following_count,
-         EXISTS(
-           SELECT 1 FROM user_follows rf
-           WHERE rf.follower_id = $2 AND rf.following_id = $1
-         ) AS follows_me
-       FROM users t
-       WHERE t.id = $2`,
-      [followerId, targetUserId]
-    );
-    const state = stateRes.rows[0];
-    if (!state) {
-      throw new AppError("User not found", 404, "USER_NOT_FOUND");
     }
+  >(
+    `WITH deleted AS (
+       DELETE FROM user_follows
+       WHERE follower_id = $1 AND following_id = $2
+       RETURNING id
+     ),
+     upd_users AS (
+       UPDATE users u
+       SET
+         following_count = CASE
+           WHEN u.id = $1 THEN GREATEST(u.following_count - 1, 0)
+           ELSE u.following_count
+         END,
+         followers_count = CASE
+           WHEN u.id = $2 THEN GREATEST(u.followers_count - 1, 0)
+           ELSE u.followers_count
+         END
+       WHERE u.id IN ($1, $2) AND EXISTS (SELECT 1 FROM deleted)
+       RETURNING u.id, u.followers_count, u.following_count
+     )
+     SELECT
+       COALESCE((SELECT followers_count FROM upd_users WHERE id = $2), t.followers_count) AS followers_count,
+       COALESCE((SELECT following_count FROM upd_users WHERE id = $2), t.following_count) AS following_count,
+       EXISTS(
+         SELECT 1 FROM user_follows rf
+         WHERE rf.follower_id = $2 AND rf.following_id = $1
+       ) AS follows_me,
+       q.week_start,
+       q.used_count,
+       (date_trunc('week', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS current_week_start,
+       ((date_trunc('week', NOW() AT TIME ZONE 'UTC') + INTERVAL '7 days') AT TIME ZONE 'UTC') AS next_reset_at
+     FROM users t
+     LEFT JOIN user_follow_weekly_quotas q ON q.user_id = $1
+     WHERE t.id = $2`,
+    [followerId, targetUserId]
+  );
 
-    const weeklyQuota = await readWeeklyQuota(followerId, client);
+  const row = res.rows[0];
+  if (!row) {
+    throw new AppError("User not found", 404, "USER_NOT_FOUND");
+  }
 
-    return {
-      followersCount: Number(state.followers_count ?? 0),
-      followingCount: Number(state.following_count ?? 0),
-      followsMe: Boolean(state.follows_me),
-      weeklyQuota,
-    };
-  });
+  const followsMe = Boolean(row.follows_me);
 
   return {
     userId: followerId,
     targetUserId,
     isFollowing: false,
-    followsMe: outcome.followsMe,
-    status: outcome.followsMe ? "follow_back" : "follow",
-    followersCount: outcome.followersCount,
-    followingCount: outcome.followingCount,
-    weeklyQuota: outcome.weeklyQuota,
+    followsMe,
+    status: followsMe ? "follow_back" : "follow",
+    followersCount: Number(row.followers_count ?? 0),
+    followingCount: Number(row.following_count ?? 0),
+    weeklyQuota: buildWeeklyQuota(
+      computeEffectiveUsed(row),
+      row.next_reset_at
+    ),
   };
 }
 
@@ -349,30 +373,35 @@ export async function getFollowStatus(
   viewerId: string,
   targetUserId: string
 ): Promise<FollowRelationshipStatus> {
-  const [res, weeklyQuota] = await Promise.all([
-    query<{
+  // Single query combining target user counts, follow states, and viewer's weekly quota.
+  const res = await query<
+    QuotaRow & {
       followers_count: number;
       following_count: number;
       is_following: boolean;
       follows_me: boolean;
-    }>(
-      `SELECT
-         u.followers_count,
-         u.following_count,
-         EXISTS(
-           SELECT 1 FROM user_follows f
-           WHERE f.follower_id = $1 AND f.following_id = $2
-         ) AS is_following,
-         EXISTS(
-           SELECT 1 FROM user_follows f2
-           WHERE f2.follower_id = $2 AND f2.following_id = $1
-         ) AS follows_me
-       FROM users u
-       WHERE u.id = $2 AND u.is_active = TRUE`,
-      [viewerId, targetUserId]
-    ),
-    readWeeklyQuota(viewerId),
-  ]);
+    }
+  >(
+    `SELECT
+       u.followers_count,
+       u.following_count,
+       EXISTS(
+         SELECT 1 FROM user_follows f
+         WHERE f.follower_id = $1 AND f.following_id = $2
+       ) AS is_following,
+       EXISTS(
+         SELECT 1 FROM user_follows f2
+         WHERE f2.follower_id = $2 AND f2.following_id = $1
+       ) AS follows_me,
+       q.week_start,
+       q.used_count,
+       (date_trunc('week', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS current_week_start,
+       ((date_trunc('week', NOW() AT TIME ZONE 'UTC') + INTERVAL '7 days') AT TIME ZONE 'UTC') AS next_reset_at
+     FROM users u
+     LEFT JOIN user_follow_weekly_quotas q ON q.user_id = $1
+     WHERE u.id = $2 AND u.is_active = TRUE`,
+    [viewerId, targetUserId]
+  );
 
   const row = res.rows[0];
   if (!row) {
@@ -390,7 +419,10 @@ export async function getFollowStatus(
     status: computeFollowStatus(viewerId, targetUserId, isFollowing, followsMe),
     followersCount: Number(row.followers_count ?? 0),
     followingCount: Number(row.following_count ?? 0),
-    weeklyQuota,
+    weeklyQuota: buildWeeklyQuota(
+      computeEffectiveUsed(row),
+      row.next_reset_at
+    ),
   };
 }
 

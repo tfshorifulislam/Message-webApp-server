@@ -238,4 +238,85 @@ describe("Follow Rate Limit & Weekly Follow Quota", () => {
       remaining: 29,
     });
   });
+
+  it("prevents count or quota drift under concurrent duplicate follows", async () => {
+    const target = targets[25];
+    const beforeCounts = await pool.query<{ followers_count: number }>(
+      `SELECT followers_count FROM users WHERE id = $1`,
+      [target.id]
+    );
+    expect(Number(beforeCounts.rows[0].followers_count)).toBe(0);
+
+    // Fire 5 concurrent follows for the exact same target
+    const concurrent = await Promise.all(
+      Array.from({ length: 5 }, () => followUser(userC.id, target.id))
+    );
+    for (const res of concurrent) {
+      expect(res.isFollowing).toBe(true);
+    }
+
+    const afterTarget = await pool.query<{ followers_count: number }>(
+      `SELECT followers_count FROM users WHERE id = $1`,
+      [target.id]
+    );
+    expect(Number(afterTarget.rows[0].followers_count)).toBe(1);
+
+    const quotaRes = await pool.query<{ used_count: number }>(
+      `SELECT used_count FROM user_follow_weekly_quotas WHERE user_id = $1`,
+      [userC.id]
+    );
+    // userC had used=1 from the previous test, so +1 = 2 (never +5)
+    expect(Number(quotaRes.rows[0].used_count)).toBe(2);
+
+    const notifRes = await pool.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM notifications
+       WHERE recipient_id = $1 AND actor_id = $2 AND type = 'follow'`,
+      [target.id, userC.id]
+    );
+    expect(Number(notifRes.rows[0].cnt)).toBe(1);
+  });
+
+  it("handles concurrent first-time follows when no quota row exists and enforces 30 max when at 29", async () => {
+    const userD = await createUser("d_first");
+    const userE = await createUser("e_at29");
+
+    // 1. Concurrent first-time follows when no row exists in user_follow_weekly_quotas
+    const firstTimeResults = await Promise.all(
+      targets.slice(0, 5).map((t) => followUser(userD.id, t.id))
+    );
+    expect(firstTimeResults).toHaveLength(5);
+
+    const quotaD = await pool.query<{ used_count: number }>(
+      `SELECT used_count FROM user_follow_weekly_quotas WHERE user_id = $1`,
+      [userD.id]
+    );
+    expect(Number(quotaD.rows[0].used_count)).toBe(5);
+
+    // 2. Concurrent follows when quota is at 29: exactly 1 succeeds, 4 fail with 429
+    await pool.query(
+      `INSERT INTO user_follow_weekly_quotas (user_id, week_start, used_count)
+       VALUES ($1, (date_trunc('week', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 29)`,
+      [userE.id]
+    );
+
+    const at29Results = await Promise.allSettled(
+      targets.slice(5, 10).map((t) => followUser(userE.id, t.id))
+    );
+    const fulfilled = at29Results.filter((r) => r.status === "fulfilled");
+    const rejected = at29Results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(4);
+    for (const rej of rejected) {
+      if (rej.status === "rejected") {
+        expect(rej.reason.statusCode).toBe(429);
+        expect(rej.reason.code).toBe("WEEKLY_FOLLOW_LIMIT_REACHED");
+      }
+    }
+
+    const quotaE = await pool.query<{ used_count: number }>(
+      `SELECT used_count FROM user_follow_weekly_quotas WHERE user_id = $1`,
+      [userE.id]
+    );
+    expect(Number(quotaE.rows[0].used_count)).toBe(30);
+  });
 });
