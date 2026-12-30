@@ -335,6 +335,42 @@ describe("QMeet Spaces System", () => {
     expect(pageRes.body.data.length).toBe(2);
     expect(pageRes.body.pagination.total).toBe(6);
     expect(pageRes.body.pagination.totalPages).toBe(3);
+
+    // Relevance ordering: exact match -> prefix match -> partial match (case-insensitive)
+    const token = `web${runId.slice(-5)}`;
+    const searcher = await createUser("searchrel");
+    const partialRes = await request(app)
+      .post("/api/spaces")
+      .set(auth(searcher))
+      .send({ name: `Modern ${token} Design` });
+    const prefixRes = await request(app)
+      .post("/api/spaces")
+      .set(auth(searcher))
+      .send({ name: `${token} Development` });
+    const exactRes = await request(app)
+      .post("/api/spaces")
+      .set(auth(searcher))
+      .send({ name: token.toUpperCase() });
+    expect(partialRes.status).toBe(201);
+    expect(prefixRes.status).toBe(201);
+    expect(exactRes.status).toBe(201);
+    createdSpaceIds.push(
+      partialRes.body.data.id,
+      prefixRes.body.data.id,
+      exactRes.body.data.id
+    );
+
+    const relRes = await request(app)
+      .get(`/api/spaces?q=${encodeURIComponent(token)}&page=1&limit=20`)
+      .set(auth(users.a));
+    expect(relRes.status).toBe(200);
+    const names = relRes.body.data.map((s: { name: string }) => s.name);
+    expect(names).toEqual([
+      token.toUpperCase(),
+      `${token} Development`,
+      `Modern ${token} Design`,
+    ]);
+    expect(new Set(relRes.body.data.map((s: { id: string }) => s.id)).size).toBe(3);
   });
 
   it("handles join, duplicate join prevention, leave, and 5-Space limit", async () => {

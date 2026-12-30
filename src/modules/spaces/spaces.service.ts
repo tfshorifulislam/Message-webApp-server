@@ -156,51 +156,83 @@ export async function listSpaces(options: {
   const offset = (page - 1) * limit;
   const cleanQ = q?.trim() ?? "";
 
-  const conditions: string[] = [];
-  const filterParams: unknown[] = [];
+  const params: unknown[] = [];
+  let whereClause = "";
+  let relevanceExpr = "0";
 
   if (cleanQ.length > 0) {
-    const pattern = `%${escapeLikePattern(cleanQ)}%`;
-    const pIdx = filterParams.push(pattern);
-    conditions.push(`(sp.name ILIKE $${pIdx} ESCAPE '\\' OR sp.description ILIKE $${pIdx} ESCAPE '\\')`);
+    const normalizedQ = cleanQ.toLowerCase();
+    const partialPattern = `%${escapeLikePattern(normalizedQ)}%`;
+    const prefixPattern = `${escapeLikePattern(normalizedQ)}%`;
+
+    const partialIdx = params.push(partialPattern);
+    const exactIdx = params.push(normalizedQ);
+    const prefixIdx = params.push(prefixPattern);
+
+    whereClause = `WHERE (sp.normalized_name LIKE $${partialIdx} ESCAPE '\\' OR sp.description ILIKE $${partialIdx} ESCAPE '\\')`;
+    relevanceExpr = `CASE
+      WHEN sp.normalized_name = $${exactIdx} THEN 0
+      WHEN sp.normalized_name LIKE $${prefixIdx} ESCAPE '\\' THEN 1
+      WHEN sp.normalized_name LIKE $${partialIdx} ESCAPE '\\' THEN 2
+      ELSE 3
+    END`;
   }
 
-  const whereClause =
-    conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const viewerIdx = params.push(viewerUserId);
+  const limitIdx = params.push(limit);
+  const offsetIdx = params.push(offset);
 
-  const countRes = await query<{ total: string }>(
-    `SELECT COUNT(*)::text AS total FROM spaces sp ${whereClause}`,
-    filterParams
+  const res = await query<SpaceRow & { total: number | string; id: string | null }>(
+    `WITH total_count AS (
+       SELECT COUNT(*)::int AS total
+       FROM spaces sp
+       ${whereClause}
+     ),
+     page_rows AS (
+       SELECT
+         sp.id,
+         sp.name,
+         sp.description,
+         sp.creator_id,
+         sp.member_count,
+         EXISTS (
+           SELECT 1 FROM space_memberships sm
+           WHERE sm.space_id = sp.id AND sm.user_id = $${viewerIdx}
+         ) AS is_member,
+         sp.created_at,
+         ${relevanceExpr} AS relevance_rank
+       FROM spaces sp
+       ${whereClause}
+       ORDER BY relevance_rank ASC, sp.member_count DESC, sp.created_at DESC, sp.id DESC
+       LIMIT $${limitIdx} OFFSET $${offsetIdx}
+     )
+     SELECT
+       tc.total,
+       pr.id,
+       pr.name,
+       pr.description,
+       pr.creator_id,
+       pr.member_count,
+       pr.is_member,
+       pr.created_at
+     FROM total_count tc
+     LEFT JOIN page_rows pr ON TRUE
+     ORDER BY
+       pr.relevance_rank ASC NULLS LAST,
+       pr.member_count DESC NULLS LAST,
+       pr.created_at DESC NULLS LAST,
+       pr.id DESC NULLS LAST`,
+    params
   );
-  const total = Number(countRes.rows[0]?.total ?? 0);
+
+  const total = Number(res.rows[0]?.total ?? 0);
   const totalPages = Math.max(1, Math.ceil(total / limit));
-
-  const listParams = [...filterParams, viewerUserId, limit, offset];
-  const viewerIdx = filterParams.length + 1;
-  const limitIdx = filterParams.length + 2;
-  const offsetIdx = filterParams.length + 3;
-
-  const res = await query<SpaceRow>(
-    `SELECT
-       sp.id,
-       sp.name,
-       sp.description,
-       sp.creator_id,
-       sp.member_count,
-       EXISTS (
-         SELECT 1 FROM space_memberships sm
-         WHERE sm.space_id = sp.id AND sm.user_id = $${viewerIdx}
-       ) AS is_member,
-       sp.created_at
-     FROM spaces sp
-     ${whereClause}
-     ORDER BY sp.member_count DESC, sp.created_at DESC
-     LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
-    listParams
-  );
+  const items = res.rows
+    .filter((row): row is SpaceRow & { total: number | string } => row.id !== null)
+    .map(mapSpaceRow);
 
   return {
-    items: res.rows.map(mapSpaceRow),
+    items,
     pagination: {
       page,
       limit,
