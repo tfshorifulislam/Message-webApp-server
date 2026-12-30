@@ -510,6 +510,7 @@ export async function getConversationById(
            JOIN messages m2 ON m2.id = ms.message_id
            WHERE m2.conversation_id = c.id
              AND m2.deleted_at IS NULL
+             AND (m2.expires_at IS NULL OR m2.expires_at > NOW())
              AND (cp_self.history_cleared_at IS NULL OR m2.created_at > cp_self.history_cleared_at)
              AND ms.user_id = $2
              AND ms.status != 'read'
@@ -526,6 +527,7 @@ export async function getConversationById(
          SELECT m.content, m.deleted_at, m.created_at
          FROM messages m
          WHERE m.conversation_id = c.id
+           AND (m.expires_at IS NULL OR m.expires_at > NOW())
            AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
          ORDER BY m.created_at DESC
          LIMIT 1
@@ -702,6 +704,7 @@ export async function listUserConversations(
            JOIN messages m2 ON m2.id = ms.message_id
            WHERE m2.conversation_id = c.id
              AND m2.deleted_at IS NULL
+             AND (m2.expires_at IS NULL OR m2.expires_at > NOW())
              AND (cp_self.history_cleared_at IS NULL OR m2.created_at > cp_self.history_cleared_at)
              AND ms.user_id = $1
              AND ms.status != 'read'
@@ -718,6 +721,7 @@ export async function listUserConversations(
          SELECT m.content, m.deleted_at, m.created_at
          FROM messages m
          WHERE m.conversation_id = c.id
+           AND (m.expires_at IS NULL OR m.expires_at > NOW())
            AND (cp_self.history_cleared_at IS NULL OR m.created_at > cp_self.history_cleared_at)
          ORDER BY m.created_at DESC
          LIMIT 1

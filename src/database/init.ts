@@ -280,7 +280,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         END IF;
       END $$;
       CREATE INDEX IF NOT EXISTS idx_conversation_participants_user_id ON conversation_participants (user_id);
-      CREATE INDEX IF NOT EXISTS idx_conversation_participants_conversation_id ON conversation_participants (conversation_id);
       CREATE INDEX IF NOT EXISTS idx_conversation_participants_role ON conversation_participants (conversation_id, role);
     `,
   },
@@ -352,7 +351,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (message_id, user_id, emoji)
       );
-      CREATE INDEX IF NOT EXISTS idx_message_reactions_message_id ON message_reactions (message_id);
     `,
   },
   {
@@ -383,7 +381,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         audio_data BYTEA NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
-      CREATE INDEX IF NOT EXISTS idx_voice_messages_message_id ON voice_messages (message_id);
       CREATE INDEX IF NOT EXISTS idx_voice_messages_conversation_id ON voice_messages (conversation_id);
     `,
   },
@@ -408,7 +405,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       ALTER TABLE message_attachments ADD COLUMN IF NOT EXISTS cloudinary_public_id TEXT;
       ALTER TABLE message_attachments ADD COLUMN IF NOT EXISTS cloudinary_url TEXT;
       ALTER TABLE message_attachments ADD COLUMN IF NOT EXISTS cloudinary_resource_type VARCHAR(20);
-      CREATE INDEX IF NOT EXISTS idx_message_attachments_message_id ON message_attachments (message_id);
       CREATE INDEX IF NOT EXISTS idx_message_attachments_conversation_id ON message_attachments (conversation_id);
       CREATE INDEX IF NOT EXISTS idx_message_attachments_cloudinary_public_id ON message_attachments (cloudinary_public_id) WHERE cloudinary_public_id IS NOT NULL;
     `,
@@ -530,7 +526,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         left_at TIMESTAMPTZ,
         UNIQUE (call_id, user_id)
       );
-      CREATE INDEX IF NOT EXISTS idx_call_participants_call_id ON call_participants (call_id);
       CREATE INDEX IF NOT EXISTS idx_call_participants_user_id ON call_participants (user_id);
     `,
   },
@@ -1041,8 +1036,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_creator_subscriptions_user_unique
-        ON creator_subscriptions (user_id);
       CREATE INDEX IF NOT EXISTS idx_creator_subscriptions_expires_at
         ON creator_subscriptions (expires_at);
     `,

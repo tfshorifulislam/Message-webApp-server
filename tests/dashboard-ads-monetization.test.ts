@@ -86,11 +86,11 @@ beforeAll(async () => {
      ON CONFLICT DO NOTHING`,
     [users.viewer.id, ownerPostId]
   );
-  const [mfOne, mfTwo] = [users.owner.id, users.other.id].sort();
   await pool.query(
-    `INSERT INTO mutual_friendships (user_one_id, user_two_id)
-     VALUES ($1, $2)`,
-    [mfOne, mfTwo]
+    `INSERT INTO user_follows (follower_id, following_id)
+     VALUES ($1, $2), ($2, $1)
+     ON CONFLICT DO NOTHING`,
+    [users.owner.id, users.other.id]
   );
 
   // Ads fixtures: advertiser post + an unrelated organic post.
@@ -116,10 +116,11 @@ beforeAll(async () => {
      FROM generate_series(1, 1000) AS g`
   );
   await pool.query(
-    `INSERT INTO mutual_friendships (user_one_id, user_two_id)
-     SELECT LEAST(u.id, $1), GREATEST(u.id, $1)
+    `INSERT INTO user_follows (follower_id, following_id)
+     SELECT u.id, $1
      FROM users u
-     WHERE u.email LIKE 'mz_${runId}_%@example.com'`,
+     WHERE u.email LIKE 'mz_${runId}_%@example.com'
+     ON CONFLICT DO NOTHING`,
     [users.eligible.id]
   );
   for (let i = 0; i < 5; i += 1) {
@@ -157,7 +158,7 @@ describe("dashboard insights", () => {
       .set(auth(users.owner))
       .expect(200);
     expect(res.body.data.views).toBe(1);
-    expect(res.body.data.newMutuals).toBe(1);
+    expect(res.body.data.newFollowers).toBe(1);
     expect(res.body.data.verified).toBe(false);
     expect(new Date(res.body.data.periodEnd).getTime()).toBeGreaterThan(
       new Date(res.body.data.periodStart).getTime()
@@ -172,7 +173,7 @@ describe("dashboard insights", () => {
       .set(auth(users.owner))
       .expect(200);
     expect(res.body.data.views).toBe(0);
-    expect(res.body.data.newMutuals).toBe(0);
+    expect(res.body.data.newFollowers).toBe(0);
   });
 
   it("rejects an inverted period", async () => {
@@ -407,8 +408,8 @@ describe("monetization", () => {
       .set(auth(users.other))
       .expect(200);
     expect(res.body.data.eligible).toBe(false);
-    expect(res.body.data.mutuals).toBe(1); // the dashboard fixture mutual
-    expect(res.body.data.requiredMutuals).toBe(100);
+    expect(res.body.data.followers).toBe(1); // the dashboard fixture follower
+    expect(res.body.data.requiredFollowers).toBe(100);
     expect(res.body.data.requiredAccountAgeDays).toBe(90);
     expect(res.body.data.isVerified).toBe(false);
     expect(res.body.data).not.toHaveProperty("reelCount");
@@ -449,8 +450,8 @@ describe("monetization", () => {
       .get("/api/monetization/eligibility")
       .set(auth(users.eligible))
       .expect(200);
-    expect(res.body.data.mutuals).toBe(1000);
-    expect(res.body.data.requiredMutuals).toBe(100);
+    expect(res.body.data.followers).toBe(1000);
+    expect(res.body.data.requiredFollowers).toBe(100);
     expect(res.body.data.accountAgeDays).toBeGreaterThanOrEqual(180);
     expect(res.body.data.requiredAccountAgeDays).toBe(90);
     expect(res.body.data.isVerified).toBe(true);

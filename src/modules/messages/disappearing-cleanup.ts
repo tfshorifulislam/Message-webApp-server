@@ -6,7 +6,7 @@ import {
 
 /**
  * Background sweeper for read-triggered disappearing messages.
- * Runs every DISAPPEARING_CLEANUP_INTERVAL_MS (default 15s, never
+ * Runs every DISAPPEARING_CLEANUP_INTERVAL_MS (default 10m, never
  * below 5s), deletes one batch of due messages per tick, destroys
  * their Cloudinary objects best-effort, and notifies connected
  * participants with `message:expired` (ids only — no content).
@@ -16,7 +16,7 @@ import {
  * SKIP LOCKED, so multiple server processes can sweep safely.
  */
 
-const DEFAULT_INTERVAL_MS = 15000;
+export const DISAPPEARING_CLEANUP_DEFAULT_INTERVAL_MS = 10 * 60 * 1000;
 const BATCH_LIMIT = 200;
 
 function cleanupIntervalMs(): number {
@@ -24,7 +24,7 @@ function cleanupIntervalMs(): number {
     process.env.DISAPPEARING_CLEANUP_INTERVAL_MS ?? "",
     10
   );
-  if (!Number.isFinite(raw)) return DEFAULT_INTERVAL_MS;
+  if (!Number.isFinite(raw)) return DISAPPEARING_CLEANUP_DEFAULT_INTERVAL_MS;
   return Math.max(5000, raw);
 }
 

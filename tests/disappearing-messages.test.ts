@@ -497,4 +497,41 @@ describe("Disappearing messages, cursor pagination & idempotent send", () => {
     );
     expect(count.rows[0]?.count).toBe("1");
   });
+
+  it("never exposes expired messages in conversation previews even before physical cleanup", async () => {
+    const conversationId = await createGroup(userG, [userH.id]);
+
+    // Send a permanent (non-expiring) message first
+    const permanent = await send(userG, conversationId, "permanent preview");
+    expect(permanent.status).toBe(201);
+
+    // Send a disappearing message and expire it in DB without running physical cleanup
+    await setTtl(userG, conversationId, 60);
+    const ephemeral = await send(userG, conversationId, "secret expired preview");
+    expect(ephemeral.status).toBe(201);
+    await flushMessageBatch();
+
+    await pool.query(
+      `UPDATE messages
+       SET expires_at = NOW() - INTERVAL '1 minute'
+       WHERE id = $1`,
+      [ephemeral.body.data.id]
+    );
+
+    // Conversation list and single-conversation summary must fall back to "permanent preview"
+    const listRes = await request(app)
+      .get("/api/conversations")
+      .set("Cookie", userG.cookieHeader);
+    expect(listRes.status).toBe(200);
+    const convInList = (listRes.body.data as Array<{ id: string; lastMessage: string }>).find(
+      (c) => c.id === conversationId
+    );
+    expect(convInList?.lastMessage).toBe("permanent preview");
+
+    const singleRes = await request(app)
+      .get(`/api/conversations/${conversationId}`)
+      .set("Cookie", userG.cookieHeader);
+    expect(singleRes.status).toBe(200);
+    expect(singleRes.body.data.lastMessage).toBe("permanent preview");
+  });
 });

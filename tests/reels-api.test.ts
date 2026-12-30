@@ -53,11 +53,10 @@ async function createUser(suffix: string, isActive = true): Promise<TestUser> {
 }
 
 async function makeMutual(first: string, second: string) {
-  const [one, two] = [first, second].sort();
   await pool.query(
-    `INSERT INTO mutual_friendships (user_one_id, user_two_id, accepted_request_id)
-     VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING`,
-    [one, two]
+    `INSERT INTO user_follows (follower_id, following_id)
+     VALUES ($1, $2), ($2, $1) ON CONFLICT DO NOTHING`,
+    [first, second]
   );
 }
 

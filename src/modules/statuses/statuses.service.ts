@@ -30,7 +30,10 @@ import {
     QueuedLoveRecord,
 } from "../messages/message-batcher";
 import { createStatusLikeNotification } from "../notifications/notifications.service";
-import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
+import {
+    getBlockedStatusMapForUser,
+    getRelationshipBetweenUsers,
+} from "../relationships/relationships.queries";
 import {
     isVerifiedUntilActive,
     verifiedUntilToIso,
@@ -255,6 +258,9 @@ export interface StatusRow {
   reaction_count?: number | string;
   comment_count?: number | string;
   reacted_by_me?: boolean;
+  saved_by_me?: boolean;
+  repost_count?: number | string;
+  reposted_by_me?: boolean;
 }
 
 async function buildMediaUrl(
@@ -380,6 +386,15 @@ export function mapStatusRow(row: StatusRow): StatusItem {
     reactionCount: Number(row.reaction_count ?? 0),
     commentCount: Number(row.comment_count ?? 0),
     reactedByMe: Boolean(row.reacted_by_me),
+    ...(row.saved_by_me !== undefined
+      ? { savedByMe: Boolean(row.saved_by_me) }
+      : {}),
+    ...(row.repost_count !== undefined
+      ? { repostCount: Number(row.repost_count ?? 0) }
+      : {}),
+    ...(row.reposted_by_me !== undefined
+      ? { repostedByMe: Boolean(row.reposted_by_me) }
+      : {}),
     author: {
       id: row.user_id,
       name: row.author_name,
@@ -718,8 +733,8 @@ export async function listPublicStatuses(options: {
   const offset = (page - 1) * limit;
 
   if (userId && viewerUserId) {
-    const blockMap = await getBlockedStatusMapForUser(viewerUserId);
-    if (blockMap.get(userId)) {
+    const rel = await getRelationshipBetweenUsers(viewerUserId, userId);
+    if (rel?.status === "blocked") {
       return {
         items: [],
         pagination: { page, limit, total: 0, totalPages: 0 },
@@ -758,8 +773,15 @@ export async function listPublicStatuses(options: {
   const listParams: unknown[] = [...filterParams];
   const limitParam = `$${listParams.push(limit)}`;
   const offsetParam = `$${listParams.push(offset)}`;
-  const reactedExpr = viewerUserId
-    ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $${listParams.push(viewerUserId)})`
+  const viewerParam = viewerUserId ? `$${listParams.push(viewerUserId)}` : null;
+  const reactedExpr = viewerParam
+    ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = ${viewerParam})`
+    : "FALSE";
+  const savedExpr = viewerParam
+    ? `EXISTS (SELECT 1 FROM saved_posts sp WHERE sp.status_id = s.id AND sp.user_id = ${viewerParam})`
+    : "FALSE";
+  const repostedExpr = viewerParam
+    ? `EXISTS (SELECT 1 FROM reposts rp2 WHERE rp2.status_id = s.id AND rp2.user_id = ${viewerParam})`
     : "FALSE";
 
   return runWithLoveReadConsistency(async () => {
@@ -796,7 +818,10 @@ export async function listPublicStatuses(options: {
          u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
          (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
          s.comment_count,
-         ${reactedExpr} AS reacted_by_me
+         ${reactedExpr} AS reacted_by_me,
+         ${savedExpr} AS saved_by_me,
+         (SELECT COUNT(*)::int FROM reposts rp WHERE rp.status_id = s.id) AS repost_count,
+         ${repostedExpr} AS reposted_by_me
        FROM user_statuses s
        JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
        WHERE ${whereClause}
@@ -808,9 +833,7 @@ export async function listPublicStatuses(options: {
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
     const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
     const withMentions = await attachMentionsToStatuses(withLove);
-    const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
-    const withRepost = await attachRepostStateToStatuses(withSaved, viewerUserId);
-    const items = await attachPollsToStatuses(withRepost, viewerUserId);
+    const items = await attachPollsToStatuses(withMentions, viewerUserId);
 
     return {
       items,

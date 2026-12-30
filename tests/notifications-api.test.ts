@@ -351,4 +351,63 @@ describe("Notifications API", () => {
     expect(deactivated).toBeTruthy();
     expect(deactivated.actor).toBeNull();
   });
+
+  it("handles zero notifications, multi-page pagination, out-of-range page 99, deterministic tie-breaking, and cross-user isolation", async () => {
+    // 1. Zero notifications for stranger
+    const emptyRes = await listFor(users.stranger, "?page=1&limit=10");
+    expect(emptyRes.body.data).toEqual([]);
+    expect(emptyRes.body.pagination).toEqual({
+      page: 1,
+      limit: 10,
+      total: 0,
+      totalPages: 1,
+    });
+
+    // 2. Out-of-range page 99 for owner preserves accurate total & totalPages
+    const p1 = await listFor(users.owner, "?page=1&limit=2");
+    expect(p1.body.data).toHaveLength(2);
+    const total = p1.body.pagination.total as number;
+    expect(total).toBeGreaterThanOrEqual(4);
+
+    const p2 = await listFor(users.owner, "?page=2&limit=2");
+    expect(p2.body.data).toHaveLength(2);
+    const p1Ids = new Set((p1.body.data as Array<{ id: string }>).map((n) => n.id));
+    for (const item of p2.body.data as Array<{ id: string }>) {
+      expect(p1Ids.has(item.id)).toBe(false);
+    }
+
+    const p99 = await listFor(users.owner, "?page=99&limit=2");
+    expect(p99.body.data).toEqual([]);
+    expect(p99.body.pagination).toEqual({
+      page: 99,
+      limit: 2,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / 2)),
+    });
+
+    // 3. Deterministic ordering when created_at timestamps are identical
+    const isoUser = await createUser("tiebreaker");
+    const sameTs = new Date("2026-12-30T10:00:00.000Z");
+    const insertedTie = await pool.query<{ id: string }>(
+      `INSERT INTO notifications (recipient_id, actor_id, type, status_id, created_at)
+       VALUES
+         ($1, $2, 'post_comment', $4, $5),
+         ($1, $3, 'post_comment', $4, $5)
+       RETURNING id`,
+      [isoUser.id, users.owner.id, users.liker2.id, mainStatusId, sameTs]
+    );
+    const sortedExpected = insertedTie.rows
+      .map((r) => r.id)
+      .sort((a, b) => (a > b ? -1 : 1));
+
+    const tieP1 = await listFor(isoUser, "?page=1&limit=1");
+    const tieP2 = await listFor(isoUser, "?page=2&limit=1");
+    expect(tieP1.body.data.map((n: { id: string }) => n.id)).toEqual([sortedExpected[0]]);
+    expect(tieP2.body.data.map((n: { id: string }) => n.id)).toEqual([sortedExpected[1]]);
+
+    // 4. Cross-user isolation: stranger still sees 0 notifications
+    const strangerAfter = await listFor(users.stranger, "?page=1&limit=10");
+    expect(strangerAfter.body.data).toEqual([]);
+    expect(strangerAfter.body.pagination.total).toBe(0);
+  });
 });

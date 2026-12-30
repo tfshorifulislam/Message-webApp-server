@@ -24,6 +24,7 @@ router.get(
 
 router.get(
   "/hashtags/:tag",
+  searchRateLimiter,
   validate({ params: hashtagParamSchema, query: hashtagPostsQuerySchema }),
   getHashtagPostsHandler
 );

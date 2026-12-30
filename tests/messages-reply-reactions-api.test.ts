@@ -69,12 +69,8 @@ describe("Message Replies & 7-Emoji Reactions API", () => {
     userB = await createUser("b", "Bob Peer");
     outsider = await createUser("c", "Charlie Outsider");
 
-    // Seed an accepted friendship & private conversation.
+    // Seed an accepted relationship & private conversation.
     const [u1, u2] = userA.id < userB.id ? [userA.id, userB.id] : [userB.id, userA.id];
-    await pool.query(
-      `INSERT INTO mutual_friendships (user_one_id, user_two_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-      [u1, u2]
-    );
     await pool.query(
       `INSERT INTO user_relationships (pair_key, user_one_id, user_two_id, status, initiator_id, accepted_at)
        VALUES ($1, $2, $3, 'accepted', $4, NOW())

@@ -138,6 +138,12 @@ describe("Hardening: Feed Media Signing Optimization", () => {
       // fetchViewerHistory
       .mockResolvedValueOnce({ rows: [] })
       // fetchMutualEngagement
+      .mockResolvedValueOnce({ rows: [] })
+      // fetchViewerStatusEngagement
+      .mockResolvedValueOnce({ rows: [] })
+      // fetchHomeFeedReposts
+      .mockResolvedValueOnce({ rows: [] })
+      // saveFeedSession
       .mockResolvedValueOnce({ rows: [] });
 
     const page = await getPersonalizedFeed("viewer-1", { limit: 3 });
@@ -211,9 +217,9 @@ describe("Hardening: Feed Media Signing Optimization", () => {
 
     // Organic Attempt 0 reads stale 0 count, then flush completes before mapping
     mockQuery
-      // getFeedPreferences
+      // Attempt 0: getFeedPreferences
       .mockResolvedValueOnce({ rows: [] })
-      // fetchReportedAuthorIds
+      // Attempt 0: fetchReportedAuthorIds
       .mockResolvedValueOnce({ rows: [] })
       // Attempt 0: fetchFeedCandidates -> returns stale 0
       .mockResolvedValueOnce({ rows: [makeRow(organicId, "author-1", 0, false)] })
@@ -225,11 +231,33 @@ describe("Hardening: Feed Media Signing Optimization", () => {
       })
       // Attempt 0: fetchMutualEngagement
       .mockResolvedValueOnce({ rows: [] })
-      // Attempt 1 (epoch changed): fetchFeedCandidates -> returns post-flush DB count 1
+      // Attempt 0: fetchViewerStatusEngagement
+      .mockResolvedValueOnce({ rows: [] })
+      // Attempt 0: fetchHomeFeedReposts
+      .mockResolvedValueOnce({ rows: [] })
+      // Attempt 1 (epoch changed): getFeedPreferences
+      .mockResolvedValueOnce({ rows: [] })
+      // Attempt 1: fetchReportedAuthorIds
+      .mockResolvedValueOnce({ rows: [] })
+      // Attempt 1: fetchFeedCandidates -> returns post-flush DB count 1
       .mockResolvedValueOnce({ rows: [makeRow(organicId, "author-1", 1, true)] })
       // Attempt 1: fetchViewerHistory
       .mockResolvedValueOnce({ rows: [] })
       // Attempt 1: fetchMutualEngagement
+      .mockResolvedValueOnce({ rows: [] })
+      // Attempt 1: fetchViewerStatusEngagement -> returns post-flush reacted_by_me: true
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            id: organicId,
+            reacted_by_me: true,
+            saved_by_me: false,
+            repost_count: 0,
+            reposted_by_me: false,
+          },
+        ],
+      })
+      // Attempt 1: fetchHomeFeedReposts
       .mockResolvedValueOnce({ rows: [] });
 
     // Sponsored read: first call sees 0 + simulates another flush epoch bump; retry sees 1
@@ -302,6 +330,12 @@ describe("Hardening: Targeted Socket Broadcasts for Status Reactions", () => {
 
     // 2. getBlockedStatusMapForUser lookup
     mockQuery.mockResolvedValueOnce({ rows: [] });
+
+    // 2b. attachSavedStateToStatuses + attachRepostStateToStatuses (count + mine)
+    mockQuery
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] });
 
     // 3. Notification insert for immediate like transition
     mockQuery.mockResolvedValueOnce({

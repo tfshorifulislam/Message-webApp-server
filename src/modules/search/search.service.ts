@@ -10,8 +10,6 @@ import {
   type StatusRow,
 } from "../statuses/statuses.service";
 import { attachMentionsToStatuses } from "../statuses/mentions.helper";
-import { attachSavedStateToStatuses } from "../statuses/saved-posts.helper";
-import { attachRepostStateToStatuses } from "../statuses/reposts.helper";
 import type { StatusItem } from "../statuses/statuses.types";
 
 export type SearchTabType = "top" | "people" | "posts" | "hashtags";
@@ -56,14 +54,14 @@ export interface HashtagPostsResult {
 }
 
 const NOT_BLOCKED_USER_PREDICATE = (viewerParam: string, targetExpr: string) => `
-  NOT EXISTS (
+  (${viewerParam}::uuid IS NULL OR NOT EXISTS (
     SELECT 1 FROM user_relationships ur
     WHERE ur.status = 'blocked'
       AND (
-        (ur.user_one_id = ${viewerParam} AND ur.user_two_id = ${targetExpr})
-        OR (ur.user_one_id = ${targetExpr} AND ur.user_two_id = ${viewerParam})
+        (ur.user_one_id = ${viewerParam}::uuid AND ur.user_two_id = ${targetExpr})
+        OR (ur.user_one_id = ${targetExpr} AND ur.user_two_id = ${viewerParam}::uuid)
       )
-  )
+  ))
 `;
 
 function escapeLikePattern(value: string): string {
@@ -124,7 +122,10 @@ const STATUS_PROJECTION = `
   u.verified_until AS author_verified_until,
   (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
   s.comment_count,
-  EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me
+  ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1::uuid)) AS reacted_by_me,
+  ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM saved_posts sp WHERE sp.status_id = s.id AND sp.user_id = $1::uuid)) AS saved_by_me,
+  (SELECT COUNT(*)::int FROM reposts rp WHERE rp.status_id = s.id) AS repost_count,
+  ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM reposts rp2 WHERE rp2.status_id = s.id AND rp2.user_id = $1::uuid)) AS reposted_by_me
 `;
 
 async function searchPeople(
@@ -161,7 +162,8 @@ async function searchPeople(
               WHEN LOWER(u.username) LIKE LOWER($4) ESCAPE '\\' THEN 1
               ELSE 2
          END,
-         u.name ASC
+         u.name ASC,
+         u.id ASC
        LIMIT $5 OFFSET $6`,
       [
         viewerUserId,
@@ -199,6 +201,8 @@ async function searchPosts(
   if (!trimmed) return { items: [], total: 0 };
 
   const offset = (page - 1) * limit;
+  const hasViewer = Boolean(viewerUserId);
+  const viewerParam = hasViewer ? viewerUserId : null;
   const blockedFilter = NOT_BLOCKED_USER_PREDICATE("$1", "s.user_id");
   const isHashtagQuery = trimmed.startsWith("#");
 
@@ -234,24 +238,25 @@ async function searchPosts(
          FROM user_statuses s
          JOIN users u ON u.id = s.user_id
          WHERE ${whereClause}
-         ORDER BY s.created_at DESC
+         ORDER BY s.created_at DESC, s.id DESC
          LIMIT $4 OFFSET $5`,
-        [viewerUserId, pattern, tagCandidate, limit, offset]
+        [viewerParam, pattern, tagCandidate, limit, offset]
       ),
       query<{ count: string }>(
         `SELECT COUNT(*)::text AS count
          FROM user_statuses s
          JOIN users u ON u.id = s.user_id
          WHERE ${whereClause}`,
-        [viewerUserId, pattern, tagCandidate]
+        [viewerParam, pattern, tagCandidate]
       ),
     ]);
 
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
-    const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
-    const withMentions = await attachMentionsToStatuses(withLove);
-    const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
-    const items = await attachRepostStateToStatuses(withSaved, viewerUserId);
+    const withLove = await applyPendingLoveOverlay(
+      mapped,
+      hasViewer ? viewerUserId : undefined
+    );
+    const items = await attachMentionsToStatuses(withLove);
     return {
       items,
       total: Number(countRes.rows[0]?.count ?? 0),
@@ -346,6 +351,8 @@ export async function getPostsByHashtag(
   }
 
   const offset = (page - 1) * limit;
+  const hasViewer = Boolean(viewerUserId);
+  const viewerParam = hasViewer ? viewerUserId : null;
   const blockedFilter = NOT_BLOCKED_USER_PREDICATE("$1", "s.user_id");
 
   return runWithLoveReadConsistency(async () => {
@@ -361,9 +368,9 @@ export async function getPostsByHashtag(
            AND s.visibility = 'public'
            AND u.is_active = TRUE
            AND ${blockedFilter}
-         ORDER BY s.created_at DESC
+         ORDER BY s.created_at DESC, s.id DESC
          LIMIT $3 OFFSET $4`,
-        [viewerUserId, tag, limit, offset]
+        [viewerParam, tag, limit, offset]
       ),
       query<{ count: string }>(
         `SELECT COUNT(*)::text AS count
@@ -376,16 +383,17 @@ export async function getPostsByHashtag(
            AND s.visibility = 'public'
            AND u.is_active = TRUE
            AND ${blockedFilter}`,
-        [viewerUserId, tag]
+        [viewerParam, tag]
       ),
     ]);
 
     const total = Number(countRes.rows[0]?.count ?? 0);
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
-    const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
-    const withMentions = await attachMentionsToStatuses(withLove);
-    const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
-    const items = await attachRepostStateToStatuses(withSaved, viewerUserId);
+    const withLove = await applyPendingLoveOverlay(
+      mapped,
+      hasViewer ? viewerUserId : undefined
+    );
+    const items = await attachMentionsToStatuses(withLove);
     return {
       hashtag: tag,
       items,

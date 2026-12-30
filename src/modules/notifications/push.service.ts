@@ -253,14 +253,16 @@ async function scheduleJobRetry(job: PushJobRow, error: string): Promise<void> {
     await markJobDead(job.id, error);
     return;
   }
+  const delaySeconds = backoffSeconds(job.attempts);
   await query(
     `UPDATE push_delivery_jobs
      SET status = 'pending', last_error = $2,
          next_attempt_at = NOW() + make_interval(secs => $3),
          updated_at = NOW()
      WHERE id = $1`,
-    [job.id, error.slice(0, 255), backoffSeconds(job.attempts)]
+    [job.id, error.slice(0, 255), delaySeconds]
   ).catch(() => {});
+  scheduleRetryWakeup(Date.now() + delaySeconds * 1000);
 }
 
 export const EXPO_PUSH_TIMEOUT_MS = 10_000;
@@ -373,23 +375,70 @@ async function cleanupTerminalJobs(): Promise<void> {
 }
 
 let workerRunning = false;
+let rerunRequested = false;
+let workerStopping = false;
+let retryTimer: NodeJS.Timeout | null = null;
+let scheduledRetryAtMs: number | null = null;
+
+function clearRetryTimer(): void {
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  scheduledRetryAtMs = null;
+}
+
+function scheduleRetryWakeup(nextAttemptAtMs: number): void {
+  if (workerStopping) return;
+  const delayMs = Math.max(0, nextAttemptAtMs - Date.now());
+  if (delayMs >= workerIntervalMs()) {
+    // 10-minute fallback poll will fire before or at this deadline.
+    return;
+  }
+  if (
+    retryTimer !== null &&
+    scheduledRetryAtMs !== null &&
+    scheduledRetryAtMs <= nextAttemptAtMs
+  ) {
+    // Keep the earlier scheduled retry timer.
+    return;
+  }
+  clearRetryTimer();
+  scheduledRetryAtMs = nextAttemptAtMs;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    scheduledRetryAtMs = null;
+    if (!workerStopping) {
+      void processPushDeliveryJobs();
+    }
+  }, delayMs);
+  retryTimer.unref?.();
+}
 
 /**
  * Drain due jobs in Expo-sized chunks. Single-flight per process;
  * cross-process safety comes from FOR UPDATE SKIP LOCKED claims.
+ * If kicked again while running, drains once more before exiting so
+ * newly enqueued jobs do not wait for the 10-minute fallback poll.
  * Never throws.
  */
 export async function processPushDeliveryJobs(): Promise<void> {
-  if (workerRunning) return;
+  if (workerRunning) {
+    rerunRequested = true;
+    return;
+  }
   workerRunning = true;
   try {
-    for (;;) {
-      const claimed = await claimDueJobs(EXPO_CHUNK_SIZE);
-      if (claimed.length === 0) break;
-      await processClaimedJobs(claimed);
-      if (claimed.length < EXPO_CHUNK_SIZE) break;
-    }
-    await cleanupTerminalJobs();
+    do {
+      rerunRequested = false;
+      for (;;) {
+        const claimed = await claimDueJobs(EXPO_CHUNK_SIZE);
+        if (claimed.length === 0) break;
+        await processClaimedJobs(claimed);
+        if (claimed.length < EXPO_CHUNK_SIZE) break;
+      }
+      await cleanupTerminalJobs();
+    } while (rerunRequested && !workerStopping);
   } catch (error) {
     console.error("Push delivery worker failed:", error);
   } finally {
@@ -398,14 +447,15 @@ export async function processPushDeliveryJobs(): Promise<void> {
 }
 
 function kickPushWorker(): void {
+  workerStopping = false;
   void processPushDeliveryJobs();
 }
 
-const DEFAULT_INTERVAL_MS = 15000;
+export const PUSH_DELIVERY_FALLBACK_INTERVAL_MS = 10 * 60 * 1000;
 
 function workerIntervalMs(): number {
   const raw = Number.parseInt(process.env.PUSH_DELIVERY_INTERVAL_MS ?? "", 10);
-  if (!Number.isFinite(raw)) return DEFAULT_INTERVAL_MS;
+  if (!Number.isFinite(raw)) return PUSH_DELIVERY_FALLBACK_INTERVAL_MS;
   return Math.max(5000, raw);
 }
 
@@ -413,6 +463,7 @@ let workerTimer: NodeJS.Timeout | null = null;
 
 export function startPushDeliveryWorker(): void {
   if (workerTimer) return;
+  workerStopping = false;
   const intervalMs = workerIntervalMs();
   workerTimer = setInterval(() => {
     void processPushDeliveryJobs();
@@ -426,6 +477,9 @@ export function startPushDeliveryWorker(): void {
 }
 
 export function stopPushDeliveryWorker(): void {
+  workerStopping = true;
+  rerunRequested = false;
+  clearRetryTimer();
   if (workerTimer) {
     clearInterval(workerTimer);
     workerTimer = null;

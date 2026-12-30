@@ -14,11 +14,7 @@ import {
 } from "../statuses/statuses.service";
 import { attachMentionsToStatuses } from "../statuses/mentions.helper";
 import { attachPollsToStatuses } from "../polls/polls.helper";
-import { attachSavedStateToStatuses } from "../statuses/saved-posts.helper";
-import {
-  attachRepostStateToStatuses,
-  fetchHomeFeedReposts,
-} from "../statuses/reposts.helper";
+import { fetchHomeFeedReposts } from "../statuses/reposts.helper";
 import type { StatusType } from "../statuses/statuses.types";
 import {
   applyRefreshSessionRanking,
@@ -274,7 +270,7 @@ export async function updateFeedPreferences(
 /* Candidate generation                                                */
 /* ------------------------------------------------------------------ */
 
-const STATUS_SELECT_COLUMNS = `
+const CANDIDATE_BASE_COLUMNS = `
   s.id,
   s.user_id,
   s.type,
@@ -306,11 +302,22 @@ const STATUS_SELECT_COLUMNS = `
   u.is_verified AS author_is_verified,
   u.verified_until AS author_verified_until,
   (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
-  s.comment_count,
-  EXISTS (
+  s.comment_count`;
+
+const STATUS_SELECT_COLUMNS = `${CANDIDATE_BASE_COLUMNS},
+  ($1::uuid IS NOT NULL AND EXISTS (
     SELECT 1 FROM status_reactions sr2
-    WHERE sr2.status_id = s.id AND sr2.user_id = $1
-  ) AS reacted_by_me`;
+    WHERE sr2.status_id = s.id AND sr2.user_id = $1::uuid
+  )) AS reacted_by_me,
+  ($1::uuid IS NOT NULL AND EXISTS (
+    SELECT 1 FROM saved_posts sp
+    WHERE sp.status_id = s.id AND sp.user_id = $1::uuid
+  )) AS saved_by_me,
+  (SELECT COUNT(*)::int FROM reposts rp WHERE rp.status_id = s.id) AS repost_count,
+  ($1::uuid IS NOT NULL AND EXISTS (
+    SELECT 1 FROM reposts rp2
+    WHERE rp2.status_id = s.id AND rp2.user_id = $1::uuid
+  )) AS reposted_by_me`;
 
 /** Eligibility shared by feed candidates and hide checks. */
 const FEED_ELIGIBILITY = `
@@ -318,20 +325,20 @@ const FEED_ELIGIBILITY = `
   AND s.visibility = 'public'
   AND (s.type <> 'video' OR s.video_url IS NOT NULL)
   AND u.is_active = TRUE
-  AND NOT EXISTS (
+  AND ($1::uuid IS NULL OR NOT EXISTS (
     SELECT 1 FROM user_relationships ur
     WHERE ur.status = 'blocked'
       AND (
-        (ur.user_one_id = $1 AND ur.user_two_id = s.user_id)
-        OR (ur.user_one_id = s.user_id AND ur.user_two_id = $1)
+        (ur.user_one_id = $1::uuid AND ur.user_two_id = s.user_id)
+        OR (ur.user_one_id = s.user_id AND ur.user_two_id = $1::uuid)
       )
-  )`;
+  ))`;
 
 /** Posts the viewer hid never surface in the feed. */
 const FEED_NOT_HIDDEN = `
-  AND NOT EXISTS (
-    SELECT 1 FROM feed_hidden_posts fh WHERE fh.user_id = $1 AND fh.status_id = s.id
-  )`;
+  AND ($1::uuid IS NULL OR NOT EXISTS (
+    SELECT 1 FROM feed_hidden_posts fh WHERE fh.user_id = $1::uuid AND fh.status_id = s.id
+  ))`;
 
 /** Posts with a live sponsored campaign are delivered as sponsored only. */
 const FEED_NOT_LIVE_CAMPAIGN = `
@@ -367,7 +374,7 @@ async function fetchFeedCandidates(
     )
     SELECT * FROM (
       (
-        SELECT ${STATUS_SELECT_COLUMNS}, TRUE AS is_mutual
+        SELECT ${CANDIDATE_BASE_COLUMNS}, TRUE AS is_mutual
         FROM user_statuses s
         JOIN users u ON u.id = s.user_id
         WHERE ${FEED_ELIGIBILITY}
@@ -382,7 +389,7 @@ async function fetchFeedCandidates(
       )
       UNION ALL
       (
-        SELECT ${STATUS_SELECT_COLUMNS}, FALSE AS is_mutual
+        SELECT ${CANDIDATE_BASE_COLUMNS}, FALSE AS is_mutual
         FROM user_statuses s
         JOIN users u ON u.id = s.user_id
         WHERE ${FEED_ELIGIBILITY}
@@ -653,7 +660,7 @@ async function fetchViewerHistory(userId: string): Promise<ViewerHistory> {
     map.set(authorId, (map.get(authorId) ?? 0) + value);
   };
 
-  for (const row of res.rows) {
+  for (const row of res?.rows ?? []) {
     const ageDays = Math.max(
       0,
       (nowMs - new Date(row.interacted_at).getTime()) / 86_400_000
@@ -729,7 +736,7 @@ async function fetchMutualEngagement(
     [userId, candidateIds]
   );
 
-  for (const row of res.rows) {
+  for (const row of res?.rows ?? []) {
     engagement.set(row.status_id, Number(row.engagers));
   }
   return engagement;
@@ -827,10 +834,84 @@ async function pickSponsoredItems(args: {
     }))
   );
   const signedWithLove = await applyPendingLoveOverlay(signedPicked, args.userId);
-  const withMentions = await attachMentionsToStatuses(signedWithLove);
-  const withSaved = await attachSavedStateToStatuses(withMentions, args.userId);
-  const withRepost = await attachRepostStateToStatuses(withSaved, args.userId);
-  return attachPollsToStatuses(withRepost, args.userId);
+  return attachMentionsAndPolls(signedWithLove, args.userId);
+}
+
+async function fetchViewerStatusEngagement(
+  viewerUserId: string | null | undefined,
+  statusIds: string[]
+): Promise<
+  Map<
+    string,
+    {
+      reactedByMe: boolean;
+      savedByMe: boolean;
+      repostCount: number;
+      repostedByMe: boolean;
+    }
+  >
+> {
+  const result = new Map<
+    string,
+    {
+      reactedByMe: boolean;
+      savedByMe: boolean;
+      repostCount: number;
+      repostedByMe: boolean;
+    }
+  >();
+  if (statusIds.length === 0) return result;
+  const viewerParam = viewerUserId || null;
+  const res = await query<{
+    id: string;
+    reacted_by_me: boolean;
+    saved_by_me: boolean;
+    repost_count: number;
+    reposted_by_me: boolean;
+  }>(
+    `SELECT
+       t.id,
+       ($1::uuid IS NOT NULL AND EXISTS (
+         SELECT 1 FROM status_reactions sr2
+         WHERE sr2.status_id = t.id AND sr2.user_id = $1::uuid
+       )) AS reacted_by_me,
+       ($1::uuid IS NOT NULL AND EXISTS (
+         SELECT 1 FROM saved_posts sp
+         WHERE sp.status_id = t.id AND sp.user_id = $1::uuid
+       )) AS saved_by_me,
+       (SELECT COUNT(*)::int FROM reposts rp WHERE rp.status_id = t.id) AS repost_count,
+       ($1::uuid IS NOT NULL AND EXISTS (
+         SELECT 1 FROM reposts rp2
+         WHERE rp2.status_id = t.id AND rp2.user_id = $1::uuid
+       )) AS reposted_by_me
+     FROM unnest($2::uuid[]) AS t(id)`,
+    [viewerParam, statusIds]
+  );
+  for (const row of res?.rows ?? []) {
+    result.set(row.id, {
+      reactedByMe: Boolean(row.reacted_by_me),
+      savedByMe: Boolean(row.saved_by_me),
+      repostCount: Number(row.repost_count ?? 0),
+      repostedByMe: Boolean(row.reposted_by_me),
+    });
+  }
+  return result;
+}
+
+async function attachMentionsAndPolls<T extends FeedItem>(
+  items: T[],
+  viewerUserId?: string
+): Promise<T[]> {
+  if (items.length === 0) return items;
+  const [withMentions, withPolls] = await Promise.all([
+    attachMentionsToStatuses(items),
+    attachPollsToStatuses(items, viewerUserId),
+  ]);
+  const pollById = new Map(withPolls.map((item) => [item.id, item.poll]));
+  return withMentions.map((item) => {
+    const poll = pollById.get(item.id);
+    return poll !== undefined ? { ...item, poll } : item;
+  });
 }
 
 function mergeSponsoredIntoOrganic(
@@ -871,11 +952,6 @@ export async function getPersonalizedFeed(
     cursorPosition?.sessionSeed ??
     (options.seed?.trim() || randomBytes(8).toString("hex"));
 
-  const [preferences, reportedAuthorIds] = await Promise.all([
-    getFeedPreferences(userId),
-    fetchReportedAuthorIds(userId),
-  ]);
-
   return runWithLoveReadConsistency(async () => {
     const maxSponsored = limit > 1 ? SPONSORED_PER_PAGE : 0;
 
@@ -883,7 +959,10 @@ export async function getPersonalizedFeed(
     // Paginated request (cursor present): use frozen session + tail
     // ----------------------------------------------------------------
     if (cursorPosition) {
-      const session = await loadFeedSession(userId, feedSurface, sessionSeed);
+      const [preferences, session] = await Promise.all([
+        getFeedPreferences(userId),
+        loadFeedSession(userId, feedSurface, sessionSeed),
+      ]);
       if (!session) {
         throw new AppError("Invalid feed cursor", 400, "INVALID_FEED_CURSOR");
       }
@@ -1019,10 +1098,10 @@ export async function getPersonalizedFeed(
         }))
       );
       const organicWithLove = await applyPendingLoveOverlay(mapped, userId);
-      const withMentions = await attachMentionsToStatuses(organicWithLove);
-      const withSaved = await attachSavedStateToStatuses(withMentions, userId);
-      const withRepost = await attachRepostStateToStatuses(withSaved, userId);
-      const organicItems = await attachPollsToStatuses(withRepost, userId);
+      const organicItems = await attachMentionsAndPolls(
+        organicWithLove,
+        userId
+      );
 
       if (sponsoredItems.length > 0) {
         const newlyServed = sponsoredItems
@@ -1064,10 +1143,13 @@ export async function getPersonalizedFeed(
     // ----------------------------------------------------------------
     // Initial request (no cursor): rank head and persist frozen session
     // ----------------------------------------------------------------
-    const [candidates, viewerHistory] = await Promise.all([
-      fetchFeedCandidates(userId, options.type),
-      fetchViewerHistory(userId),
-    ]);
+    const [preferences, reportedAuthorIds, candidates, viewerHistory] =
+      await Promise.all([
+        getFeedPreferences(userId),
+        fetchReportedAuthorIds(userId),
+        fetchFeedCandidates(userId, options.type),
+        fetchViewerHistory(userId),
+      ]);
     const mutualEngagement = await fetchMutualEngagement(
       userId,
       candidates.map((row) => row.id)
@@ -1173,35 +1255,54 @@ export async function getPersonalizedFeed(
       });
     }
 
-    const mapped = await Promise.all(
-      page.map(async (entry) => ({
-        ...(await mapAndSignStatusRow(entry.row)),
-        feedSource: entry.feedSource,
-        ...(entry.recommendationReason
-          ? { recommendationReason: entry.recommendationReason }
-          : {}),
-      }))
-    );
-    const organicWithLove = await applyPendingLoveOverlay(mapped, userId);
-    const withMentions = await attachMentionsToStatuses(organicWithLove);
-    const withSaved = await attachSavedStateToStatuses(withMentions, userId);
-    const withRepost = await attachRepostStateToStatuses(withSaved, userId);
-    let organicItems = await attachPollsToStatuses(withRepost, userId);
-    if (feedSurface === "feed:all" && !options.type) {
-      const seenIds = new Set(organicItems.map((i) => i.id));
-      const feedReposts = await fetchHomeFeedReposts(userId, seenIds, 4).catch(
-        () => []
-      );
-      if (feedReposts.length > 0) {
-        organicItems = [
-          ...feedReposts.map((item) => ({
-            ...item,
-            feedSource: "mutual" as const,
-          })),
-          ...organicItems,
-        ];
-      }
-    }
+    const seenIds = new Set(page.map((e) => e.id));
+    const [hydratedOrganic, feedReposts] = await Promise.all([
+      (async () => {
+        const [engagementMap, mapped] = await Promise.all([
+          fetchViewerStatusEngagement(userId, page.map((e) => e.id)),
+          Promise.all(
+            page.map(async (entry) => ({
+              ...(await mapAndSignStatusRow(entry.row)),
+              feedSource: entry.feedSource,
+              ...(entry.recommendationReason
+                ? { recommendationReason: entry.recommendationReason }
+                : {}),
+            }))
+          ),
+        ]);
+        const withEngagement = mapped.map((item) => {
+          const eng = engagementMap.get(item.id);
+          return eng
+            ? {
+                ...item,
+                reactedByMe: eng.reactedByMe,
+                savedByMe: eng.savedByMe,
+                repostCount: eng.repostCount,
+                repostedByMe: eng.repostedByMe,
+              }
+            : item;
+        });
+        const organicWithLove = await applyPendingLoveOverlay(
+          withEngagement,
+          userId
+        );
+        return attachMentionsAndPolls(organicWithLove, userId);
+      })(),
+      feedSurface === "feed:all" && !options.type
+        ? fetchHomeFeedReposts(userId, seenIds, 4).catch(() => [])
+        : Promise.resolve([] as FeedItem[]),
+    ]);
+
+    const organicItems =
+      feedReposts.length > 0
+        ? [
+            ...feedReposts.map((item) => ({
+              ...item,
+              feedSource: "mutual" as const,
+            })),
+            ...hydratedOrganic,
+          ]
+        : hydratedOrganic;
 
     const newlyServedSponsored = sponsoredItems
       .map((s) => s.sponsoredCampaignId)

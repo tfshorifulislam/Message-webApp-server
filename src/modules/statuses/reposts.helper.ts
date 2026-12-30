@@ -489,6 +489,8 @@ export async function fetchHomeFeedReposts(
   excludeStatusIds: Set<string>,
   limit = 6
 ): Promise<StatusItem[]> {
+  const hasViewer = Boolean(viewerUserId);
+  const viewerParam = hasViewer ? viewerUserId : null;
   const rowsRes = await query<Omit<RepostStatusRow, "total_count">>(
     `SELECT
        s.id,
@@ -524,7 +526,10 @@ export async function fetchHomeFeedReposts(
        u.verified_until AS author_verified_until,
        (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
        s.comment_count,
-       EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me,
+       ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1::uuid)) AS reacted_by_me,
+       ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM saved_posts sp WHERE sp.status_id = s.id AND sp.user_id = $1::uuid)) AS saved_by_me,
+       (SELECT COUNT(*)::int FROM reposts rp_cnt WHERE rp_cnt.status_id = s.id) AS repost_count,
+       ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM reposts rp2 WHERE rp2.status_id = s.id AND rp2.user_id = $1::uuid)) AS reposted_by_me,
        rp.id AS repost_id,
        rp.user_id AS repost_user_id,
        ru.name AS repost_user_name,
@@ -538,17 +543,22 @@ export async function fetchHomeFeedReposts(
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      WHERE s.deleted_at IS NULL
        AND s.visibility = 'public'
-       AND NOT EXISTS (
+       AND (s.type <> 'video' OR s.video_url IS NOT NULL)
+       AND ($1::uuid IS NULL OR NOT EXISTS (
          SELECT 1 FROM user_relationships ur
          WHERE ur.status = 'blocked'
            AND (
-             (ur.user_one_id = $1 AND ur.user_two_id IN (s.user_id, rp.user_id))
-             OR (ur.user_two_id = $1 AND ur.user_one_id IN (s.user_id, rp.user_id))
+             (ur.user_one_id = $1::uuid AND ur.user_two_id IN (s.user_id, rp.user_id))
+             OR (ur.user_two_id = $1::uuid AND ur.user_one_id IN (s.user_id, rp.user_id))
            )
-       )
+       ))
+       AND ($1::uuid IS NULL OR NOT EXISTS (
+         SELECT 1 FROM feed_hidden_posts fh
+         WHERE fh.user_id = $1::uuid AND fh.status_id = s.id
+       ))
      ORDER BY rp.created_at DESC, rp.id DESC
      LIMIT $2`,
-    [viewerUserId, limit]
+    [viewerParam, limit]
   );
 
   const filtered = rowsRes.rows.filter((r) => !excludeStatusIds.has(r.id));
@@ -574,9 +584,17 @@ export async function fetchHomeFeedReposts(
     })
   );
 
-  const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
-  const withMentions = await attachMentionsToStatuses(withLove);
-  const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
-  const withRepost = await attachRepostStateToStatuses(withSaved, viewerUserId);
-  return attachPollsToStatuses(withRepost, viewerUserId);
+  const withLove = await applyPendingLoveOverlay(
+    mapped,
+    hasViewer ? viewerUserId : undefined
+  );
+  const [withMentions, withPolls] = await Promise.all([
+    attachMentionsToStatuses(withLove),
+    attachPollsToStatuses(withLove, hasViewer ? viewerUserId : undefined),
+  ]);
+  const pollById = new Map(withPolls.map((item) => [item.id, item.poll]));
+  return withMentions.map((item) => {
+    const poll = pollById.get(item.id);
+    return poll !== undefined ? { ...item, poll } : item;
+  });
 }

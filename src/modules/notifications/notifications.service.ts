@@ -234,24 +234,35 @@ export async function listNotifications(
 ): Promise<PaginatedNotifications> {
   const offset = (page - 1) * limit;
 
-  const countRes = await query<{ total: string }>(
-    `SELECT COUNT(*)::text AS total
-     FROM notifications
-     WHERE recipient_id = $1`,
-    [recipientId]
-  );
-  const total = Number(countRes.rows[0]?.total ?? 0);
-
-  const result = await query<NotificationRow>(
-    `${NOTIFICATION_SELECT}
-     WHERE n.recipient_id = $1
-     ORDER BY n.created_at DESC
-     LIMIT $2 OFFSET $3`,
+  const result = await query<
+    Partial<NotificationRow> & { total_count: string | number }
+  >(
+    `WITH total AS (
+       SELECT COUNT(*)::int AS total_count
+       FROM notifications
+       WHERE recipient_id = $1
+     ),
+     page AS (
+       ${NOTIFICATION_SELECT}
+       WHERE n.recipient_id = $1
+       ORDER BY n.created_at DESC, n.id DESC
+       LIMIT $2 OFFSET $3
+     )
+     SELECT t.total_count, p.*
+     FROM total t
+     LEFT JOIN page p ON TRUE
+     ORDER BY p.created_at DESC NULLS LAST, p.id DESC NULLS LAST`,
     [recipientId, limit, offset]
   );
 
+  const total = Number(result.rows[0]?.total_count ?? 0);
+  const pageRows = result.rows.filter(
+    (row): row is NotificationRow & { total_count: string | number } =>
+      Boolean(row.id)
+  );
+
   return {
-    items: await Promise.all(result.rows.map(mapNotificationRow)),
+    items: await Promise.all(pageRows.map(mapNotificationRow)),
     pagination: {
       page,
       limit,

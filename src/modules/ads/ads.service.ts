@@ -670,10 +670,19 @@ const SPONSORED_SELECT_COLUMNS = `
   u.verified_until AS author_verified_until,
   (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
   s.comment_count,
-  EXISTS (
+  ($1::uuid IS NOT NULL AND EXISTS (
     SELECT 1 FROM status_reactions sr2
-    WHERE sr2.status_id = s.id AND sr2.user_id = $1
-  ) AS reacted_by_me`;
+    WHERE sr2.status_id = s.id AND sr2.user_id = $1::uuid
+  )) AS reacted_by_me,
+  ($1::uuid IS NOT NULL AND EXISTS (
+    SELECT 1 FROM saved_posts sp
+    WHERE sp.status_id = s.id AND sp.user_id = $1::uuid
+  )) AS saved_by_me,
+  (SELECT COUNT(*)::int FROM reposts rp WHERE rp.status_id = s.id) AS repost_count,
+  ($1::uuid IS NOT NULL AND EXISTS (
+    SELECT 1 FROM reposts rp2
+    WHERE rp2.status_id = s.id AND rp2.user_id = $1::uuid
+  )) AS reposted_by_me`;
 
 /**
  * Eligible sponsored candidates for a viewer: approved (active),

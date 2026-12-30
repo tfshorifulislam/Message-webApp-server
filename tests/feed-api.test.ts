@@ -66,6 +66,27 @@ async function blockBetween(blocker: TestUser, other: TestUser) {
   );
 }
 
+/**
+ * Isolates a test viewer from pre-existing repost rows in the shared staging DB
+ * so `fetchHomeFeedReposts` only surfaces reposts created by this test suite.
+ */
+async function isolateFromPreexistingReposts(viewer: TestUser) {
+  const res = await pool.query<{ user_id: string }>(
+    `SELECT DISTINCT user_id FROM reposts WHERE user_id <> $1`,
+    [viewer.id]
+  );
+  for (const row of res.rows) {
+    const [one, two] = [viewer.id, row.user_id].sort();
+    await pool.query(
+      `INSERT INTO user_relationships
+         (pair_key, user_one_id, user_two_id, status, initiator_id, blocked_by)
+       VALUES ($1, $2, $3, 'blocked', $4, $4)
+       ON CONFLICT (pair_key) DO NOTHING`,
+      [`${one}:${two}`, one, two, viewer.id]
+    );
+  }
+}
+
 async function createPost(
   key: string,
   author: TestUser,
@@ -139,17 +160,18 @@ beforeAll(async () => {
   users.reverseBlocker = await createUser("revblock");
   users.inactiveAuthor = await createUser("inactive", false);
 
-  // Mutual friendship: viewerA <-> mutualAuthor (canonical ordering).
-  const [mfOne, mfTwo] = [users.viewerA.id, users.mutualAuthor.id].sort();
+  // Mutual follow: viewerA <-> mutualAuthor.
   await pool.query(
-    `INSERT INTO mutual_friendships (user_one_id, user_two_id, accepted_request_id)
-     VALUES ($1, $2, NULL)`,
-    [mfOne, mfTwo]
+    `INSERT INTO user_follows (follower_id, following_id)
+     VALUES ($1, $2), ($2, $1)
+     ON CONFLICT DO NOTHING`,
+    [users.viewerA.id, users.mutualAuthor.id]
   );
 
   // Blocks: A blocked blockedAuthor; reverseBlocker blocked A.
   await blockBetween(users.viewerA, users.blockedAuthor);
   await blockBetween(users.reverseBlocker, users.viewerA);
+  await isolateFromPreexistingReposts(users.viewerD);
   // viewerEmpty blocks every fixture author (scoped empty-feed test).
   for (const author of [
     users.mutualAuthor,
@@ -556,12 +578,11 @@ describe("Feed personalization from comments, mutual engagement and reports", ()
     }
     // viewerA gains a second mutual friend; both mutual friends reacted
     // to publicAuthor's PA2.
-    const [mfOne, mfTwo] = [users.viewerA.id, secondMutual.id].sort();
     await pool.query(
-      `INSERT INTO mutual_friendships (user_one_id, user_two_id, accepted_request_id)
-       VALUES ($1, $2, NULL)
+      `INSERT INTO user_follows (follower_id, following_id)
+       VALUES ($1, $2), ($2, $1)
        ON CONFLICT DO NOTHING`,
-      [mfOne, mfTwo]
+      [users.viewerA.id, secondMutual.id]
     );
     await pool.query(
       `INSERT INTO status_reactions (status_id, user_id, reaction)
@@ -665,16 +686,16 @@ describe("Feed refresh variation, session stability, and author diversity", () =
 
   beforeAll(async () => {
     divViewer = await createUser("divviewer");
+    await isolateFromPreexistingReposts(divViewer);
     mutual1 = await createUser("divm1");
     mutual2 = await createUser("divm2");
     mutual3 = await createUser("divm3");
 
     for (const friend of [mutual1, mutual2, mutual3]) {
-      const [u1, u2] = [divViewer.id, friend.id].sort();
       await pool.query(
-        `INSERT INTO mutual_friendships (user_one_id, user_two_id, accepted_request_id)
-         VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING`,
-        [u1, u2]
+        `INSERT INTO user_follows (follower_id, following_id)
+         VALUES ($1, $2), ($2, $1) ON CONFLICT DO NOTHING`,
+        [divViewer.id, friend.id]
       );
     }
 
@@ -798,11 +819,10 @@ describe("Feed refresh variation, session stability, and author diversity", () =
 
     // Use a dedicated poster who hasn't hit the daily limit
     const audioPoster = await createUser("audio-poster");
-    const [mfOne, mfTwo] = [divViewer.id, audioPoster.id].sort();
     await pool.query(
-      `INSERT INTO mutual_friendships (user_one_id, user_two_id, accepted_request_id)
-       VALUES ($1, $2, NULL) ON CONFLICT DO NOTHING`,
-      [mfOne, mfTwo]
+      `INSERT INTO user_follows (follower_id, following_id)
+       VALUES ($1, $2), ($2, $1) ON CONFLICT DO NOTHING`,
+      [divViewer.id, audioPoster.id]
     );
 
     const authRes = await request(app)
