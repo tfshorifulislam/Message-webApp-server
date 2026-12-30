@@ -680,12 +680,51 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         parent_comment_id UUID REFERENCES post_comments(id) ON DELETE CASCADE,
         root_comment_id UUID NOT NULL REFERENCES post_comments(id) ON DELETE CASCADE,
-        content TEXT NOT NULL CHECK (char_length(content) BETWEEN 1 AND 1000),
+        type VARCHAR(16) NOT NULL DEFAULT 'text',
+        content TEXT NOT NULL DEFAULT '',
+        audio_public_id TEXT,
+        audio_url TEXT,
+        audio_mime_type VARCHAR(120),
+        audio_byte_size INTEGER,
+        audio_duration_seconds DOUBLE PRECISION,
+        audio_waveform JSONB,
         depth INTEGER NOT NULL DEFAULT 0 CHECK (depth BETWEEN 0 AND 9),
         deleted_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE post_comments
+        ADD COLUMN IF NOT EXISTS type VARCHAR(16) NOT NULL DEFAULT 'text',
+        ADD COLUMN IF NOT EXISTS audio_public_id TEXT,
+        ADD COLUMN IF NOT EXISTS audio_url TEXT,
+        ADD COLUMN IF NOT EXISTS audio_mime_type VARCHAR(120),
+        ADD COLUMN IF NOT EXISTS audio_byte_size INTEGER,
+        ADD COLUMN IF NOT EXISTS audio_duration_seconds DOUBLE PRECISION,
+        ADD COLUMN IF NOT EXISTS audio_waveform JSONB;
+      ALTER TABLE post_comments DROP CONSTRAINT IF EXISTS post_comments_type_check;
+      ALTER TABLE post_comments
+        ADD CONSTRAINT post_comments_type_check
+        CHECK (type IN ('text', 'audio'));
+      ALTER TABLE post_comments DROP CONSTRAINT IF EXISTS post_comments_content_check;
+      ALTER TABLE post_comments
+        ADD CONSTRAINT post_comments_content_check
+        CHECK (
+          (type = 'text' AND char_length(content) BETWEEN 1 AND 1000)
+          OR (type = 'audio' AND char_length(content) <= 1000)
+        );
+      ALTER TABLE post_comments DROP CONSTRAINT IF EXISTS post_comments_audio_limits_check;
+      ALTER TABLE post_comments
+        ADD CONSTRAINT post_comments_audio_limits_check
+        CHECK (
+          type <> 'audio' OR (
+            audio_public_id IS NOT NULL
+            AND audio_url IS NOT NULL
+            AND audio_byte_size > 0
+            AND audio_byte_size <= 1048576
+            AND audio_duration_seconds > 0
+            AND audio_duration_seconds <= 30
+          )
+        );
       CREATE INDEX IF NOT EXISTS idx_post_comments_post_parent_created
         ON post_comments (post_id, parent_comment_id, created_at, id);
       CREATE INDEX IF NOT EXISTS idx_post_comments_post_root_created

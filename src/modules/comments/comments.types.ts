@@ -1,3 +1,5 @@
+export type PostCommentType = "text" | "audio";
+
 export interface PostCommentAuthor {
   id: string;
   name: string;
@@ -19,8 +21,14 @@ export interface PostCommentItem {
   rootCommentId: string;
   /** 0 for top-level comments; parent depth + 1 for replies (max 9). */
   depth: number;
-  /** Empty string for soft-deleted placeholder comments. */
+  type: PostCommentType;
+  /** Empty string for soft-deleted placeholder comments or audio-only voice comments. */
   content: string;
+  audioUrl: string | null;
+  audioMimeType: string | null;
+  audioByteSize: number | null;
+  audioDurationSeconds: number | null;
+  audioWaveform: number[] | null;
   isDeleted: boolean;
   author: PostCommentAuthor | null;
   mentionedUsers: PostCommentMention[];
@@ -33,6 +41,34 @@ export interface PostCommentItem {
 
 export interface CreatePostCommentInput {
   content: string;
+  parentCommentId?: string;
+}
+
+export interface AuthorizeVoiceCommentInput {
+  fileName: string;
+  mimeType: string;
+  byteSize: number;
+  durationSeconds: number;
+  parentCommentId?: string;
+}
+
+export interface AuthorizeVoiceCommentResult {
+  uploadUrl: string;
+  folder: string;
+  publicId: string;
+  uploadToken: string;
+  publicUrl: string;
+}
+
+export interface CreateVoiceCommentInput {
+  uploadToken: string;
+  publicId: string;
+  secureUrl: string;
+  bytes: number;
+  durationSeconds: number;
+  mimeType: string;
+  fileName?: string;
+  waveform?: number[];
   parentCommentId?: string;
 }
 

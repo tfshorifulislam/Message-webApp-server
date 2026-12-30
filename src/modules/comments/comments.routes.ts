@@ -5,14 +5,18 @@ import { PostgresRateLimitStore } from "../../middleware/postgres-rate-limit.sto
 import { validate } from "../../middleware/validate.middleware";
 import { getAuthenticatedUser } from "../../types/auth";
 import {
+  authorizeVoiceCommentHandler,
   createPostCommentHandler,
+  createVoiceCommentHandler,
   deletePostCommentHandler,
   listPostCommentRepliesHandler,
   listPostCommentsHandler,
   updatePostCommentHandler,
 } from "./comments.controller";
 import {
+  authorizeVoiceCommentSchema,
   createPostCommentSchema,
+  createVoiceCommentSchema,
   listPostCommentsQuerySchema,
   postCommentParamsSchema,
   postIdParamSchema,
@@ -51,6 +55,20 @@ router.post(
   commentCreateRateLimiter,
   validate({ params: postIdParamSchema, body: createPostCommentSchema }),
   createPostCommentHandler
+);
+
+router.post(
+  "/:postId/comments/voice/authorize",
+  commentCreateRateLimiter,
+  validate({ params: postIdParamSchema, body: authorizeVoiceCommentSchema }),
+  authorizeVoiceCommentHandler
+);
+
+router.post(
+  "/:postId/comments/voice",
+  commentCreateRateLimiter,
+  validate({ params: postIdParamSchema, body: createVoiceCommentSchema }),
+  createVoiceCommentHandler
 );
 
 router.get(

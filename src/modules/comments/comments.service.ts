@@ -1,8 +1,24 @@
 import crypto from "crypto";
+import jwt from "jsonwebtoken";
 import type { PoolClient } from "pg";
+import config from "../../config";
 import { query, withTransaction } from "../../config/database";
+import {
+  deleteFile as deleteB2File,
+  getPublicFileUrl,
+  getSignedDownloadUrl as getB2SignedDownloadUrl,
+  getSignedUploadUrl as getB2SignedUploadUrl,
+  getWorkerFileUrl,
+  isB2Configured,
+  isValidB2MediaUrl,
+} from "../../services/b2";
 import { getSocketIO } from "../../sockets/io";
 import { AppError } from "../../utils/app-error";
+import { signMediaToken } from "../../utils/jwt";
+import {
+  getBlockedStatusMapForUser,
+  getRelationshipBetweenUsers,
+} from "../relationships/relationships.queries";
 import {
   isVerifiedUntilActive,
   verifiedUntilToIso,
@@ -10,19 +26,58 @@ import {
 import { createCommentNotification } from "../notifications/notifications.service";
 import { sendPushToUsers } from "../notifications/push.service";
 import {
+  AuthorizeVoiceCommentInput,
+  AuthorizeVoiceCommentResult,
   CreatePostCommentInput,
   CreatePostCommentResult,
+  CreateVoiceCommentInput,
   DeletePostCommentResult,
   ListPostCommentRepliesResult,
   ListPostCommentsResult,
   PostCommentItem,
+  PostCommentType,
   UpdatePostCommentResult,
 } from "./comments.types";
-import { MAX_COMMENT_CONTENT_LENGTH, MAX_COMMENT_DEPTH } from "./comments.validation";
+import {
+  MAX_COMMENT_CONTENT_LENGTH,
+  MAX_COMMENT_DEPTH,
+  MAX_VOICE_COMMENT_BYTES,
+  MAX_VOICE_COMMENT_DURATION_SECONDS,
+} from "./comments.validation";
 
 /** Depths run 0..MAX_COMMENT_DEPTH-1 (top-level comments are depth 0). */
 const MAX_STORED_DEPTH = MAX_COMMENT_DEPTH - 1;
 const MAX_MENTIONS_PER_COMMENT = 50;
+const VOICE_COMMENT_PREFIX = "qmeet/voice-comments";
+const VOICE_COMMENT_MEDIA_TOKEN_TTL_SECONDS = 3600;
+
+const ALLOWED_VOICE_COMMENT_MIMES = new Set([
+  "audio/mp4",
+  "audio/m4a",
+  "audio/x-m4a",
+  "audio/aac",
+  "audio/x-aac",
+  "audio/ogg",
+  "audio/opus",
+  "audio/webm",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/3gpp",
+]);
+
+const ALLOWED_VOICE_COMMENT_EXTENSIONS = new Set([
+  "m4a",
+  "mp4",
+  "aac",
+  "ogg",
+  "opus",
+  "webm",
+  "mp3",
+  "wav",
+  "3gp",
+]);
 
 interface PostCommentRow {
   id: string;
@@ -30,7 +85,14 @@ interface PostCommentRow {
   user_id: string;
   parent_comment_id: string | null;
   root_comment_id: string;
+  type: PostCommentType;
   content: string;
+  audio_public_id: string | null;
+  audio_url: string | null;
+  audio_mime_type: string | null;
+  audio_byte_size: number | null;
+  audio_duration_seconds: number | null;
+  audio_waveform: unknown;
   depth: number;
   deleted_at: Date | null;
   created_at: Date;
@@ -51,7 +113,14 @@ const COMMENT_SELECT = `
     c.user_id,
     c.parent_comment_id,
     c.root_comment_id,
+    c.type,
     c.content,
+    c.audio_public_id,
+    c.audio_url,
+    c.audio_mime_type,
+    c.audio_byte_size,
+    c.audio_duration_seconds,
+    c.audio_waveform,
     c.depth,
     c.deleted_at,
     c.created_at,
@@ -92,15 +161,74 @@ const VISIBLE_COMMENT_CONDITION = (alias: string) => `
     WHERE dx.parent_comment_id = ${alias}.id AND dx.deleted_at IS NULL
   ))`;
 
-function mapCommentRow(row: PostCommentRow, viewerUserId: string): PostCommentItem {
+function parseAudioWaveform(raw: unknown): number[] | null {
+  let arr: unknown = raw;
+  if (typeof arr === "string") {
+    try {
+      arr = JSON.parse(arr);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(arr) || arr.length === 0) return null;
+  const cleaned = arr
+    .slice(0, 64)
+    .map((v) => Number(v))
+    .filter((v) => Number.isFinite(v))
+    .map((v) => Number(Math.min(1, Math.max(0.08, v)).toFixed(3)));
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+async function resolveVoiceCommentAudioUrl(
+  row: PostCommentRow
+): Promise<string | null> {
+  if (!row.audio_url) return null;
+  if (!row.audio_public_id || !isB2Configured()) {
+    return row.audio_url;
+  }
+  const cleanKey = row.audio_public_id.trim().replace(/^\/+/, "");
+  if (!cleanKey) return row.audio_url;
+  try {
+    const base = getWorkerFileUrl(cleanKey);
+    const token = signMediaToken(
+      { sub: row.user_id, key: cleanKey },
+      { expiresInSeconds: VOICE_COMMENT_MEDIA_TOKEN_TTL_SECONDS }
+    );
+    return `${base}?token=${encodeURIComponent(token)}`;
+  } catch {
+    return getB2SignedDownloadUrl(cleanKey, {
+      expiresInSeconds: VOICE_COMMENT_MEDIA_TOKEN_TTL_SECONDS,
+    });
+  }
+}
+
+async function mapAndSignCommentRow(
+  row: PostCommentRow,
+  viewerUserId: string
+): Promise<PostCommentItem> {
   const isDeleted = row.deleted_at !== null;
+  const type: PostCommentType = row.type === "audio" ? "audio" : "text";
+  const isAudio = type === "audio" && !isDeleted;
+  const signedAudioUrl = isAudio
+    ? await resolveVoiceCommentAudioUrl(row)
+    : null;
+
   return {
     id: row.id,
     postId: row.post_id,
     parentCommentId: row.parent_comment_id,
     rootCommentId: row.root_comment_id,
     depth: Number(row.depth),
+    type,
     content: isDeleted ? "" : row.content,
+    audioUrl: signedAudioUrl,
+    audioMimeType: isAudio ? row.audio_mime_type ?? null : null,
+    audioByteSize: isAudio && row.audio_byte_size != null ? Number(row.audio_byte_size) : null,
+    audioDurationSeconds:
+      isAudio && row.audio_duration_seconds != null
+        ? Number(row.audio_duration_seconds)
+        : null,
+    audioWaveform: isAudio ? parseAudioWaveform(row.audio_waveform) : null,
     isDeleted,
     author:
       row.author_username !== null
@@ -226,7 +354,7 @@ async function fetchCommentItem(
   if (!res.rows[0]) {
     throw new AppError("Comment not found", 404, "COMMENT_NOT_FOUND");
   }
-  return mapCommentRow(res.rows[0], viewerUserId);
+  return mapAndSignCommentRow(res.rows[0], viewerUserId);
 }
 
 async function fetchPostCommentCount(postId: string): Promise<number> {
@@ -253,14 +381,21 @@ function emitCommentNotifications(
     actorName: string;
     postId: string;
     commentId: string;
+    isVoice?: boolean;
   }
 ): void {
   const io = getSocketIO();
-  const titles: Record<CommentNotificationType, string> = {
-    post_comment: "commented on your post",
-    comment_reply: "replied to your comment",
-    comment_mention: "mentioned you in a comment",
-  };
+  const titles: Record<CommentNotificationType, string> = input.isVoice
+    ? {
+        post_comment: "commented with a voice note on your post",
+        comment_reply: "replied with a voice note to your comment",
+        comment_mention: "mentioned you in a comment",
+      }
+    : {
+        post_comment: "commented on your post",
+        comment_reply: "replied to your comment",
+        comment_mention: "mentioned you in a comment",
+      };
 
   for (const notification of created) {
     io?.to(`user:${notification.recipientId}`).emit("notification:new", {
@@ -398,6 +533,11 @@ export async function createPostComment(
     }
     recipients.delete(userId);
 
+    const blockedMap = await getBlockedStatusMapForUser(userId);
+    for (const blockedId of blockedMap.keys()) {
+      recipients.delete(blockedId);
+    }
+
     const createdNotifications: CreatedNotification[] = [];
     const recipientEntries = Array.from(recipients.entries());
     if (recipientEntries.length > 0) {
@@ -489,7 +629,9 @@ export async function listPostComments(
 
   const total = Number(countRes.rows[0]?.total ?? 0);
   return {
-    items: rowsRes.rows.map((row) => mapCommentRow(row, viewerUserId)),
+    items: await Promise.all(
+      rowsRes.rows.map((row) => mapAndSignCommentRow(row, viewerUserId))
+    ),
     commentCount: Number(post.comment_count ?? 0),
     pagination: {
       page,
@@ -541,7 +683,9 @@ export async function listPostCommentReplies(
 
   const total = Number(countRes.rows[0]?.total ?? 0);
   return {
-    items: rowsRes.rows.map((row) => mapCommentRow(row, viewerUserId)),
+    items: await Promise.all(
+      rowsRes.rows.map((row) => mapAndSignCommentRow(row, viewerUserId))
+    ),
     pagination: {
       page,
       limit,
@@ -562,9 +706,10 @@ export async function updatePostComment(
   await withTransaction(async (client) => {
     const res = await client.query<{
       user_id: string;
+      type: PostCommentType;
       deleted_at: Date | null;
     }>(
-      `SELECT user_id, deleted_at FROM post_comments
+      `SELECT user_id, type, deleted_at FROM post_comments
        WHERE id = $1 AND post_id = $2
        FOR UPDATE`,
       [commentId, postId]
@@ -578,6 +723,13 @@ export async function updatePostComment(
     }
     if (row.deleted_at !== null) {
       throw new AppError("Cannot edit a deleted comment", 400, "COMMENT_DELETED");
+    }
+    if (row.type === "audio") {
+      throw new AppError(
+        "Voice comments cannot be edited",
+        400,
+        "CANNOT_EDIT_VOICE_COMMENT"
+      );
     }
 
     await client.query(
@@ -616,10 +768,12 @@ export async function deletePostComment(
   const outcome = await withTransaction(async (client) => {
     const res = await client.query<{
       user_id: string;
+      type: PostCommentType;
+      audio_public_id: string | null;
       deleted_at: Date | null;
       post_author_id: string;
     }>(
-      `SELECT c.user_id, c.deleted_at, s.user_id AS post_author_id
+      `SELECT c.user_id, c.type, c.audio_public_id, c.deleted_at, s.user_id AS post_author_id
        FROM post_comments c
        JOIN user_statuses s ON s.id = c.post_id
        WHERE c.id = $1 AND c.post_id = $2
@@ -661,8 +815,16 @@ export async function deletePostComment(
       commentCount = Number(countRes.rows[0]?.comment_count ?? commentCount);
     }
 
-    return { commentCount, transitioned: decremented };
+    return {
+      commentCount,
+      transitioned: decremented,
+      audioPublicId: decremented && row.type === "audio" ? row.audio_public_id : null,
+    };
   });
+
+  if (outcome.audioPublicId && isB2Configured()) {
+    void deleteB2File(outcome.audioPublicId).catch(() => {});
+  }
 
   getSocketIO()?.emit("post:comment:updated", {
     postId,
@@ -672,6 +834,444 @@ export async function deletePostComment(
   });
 
   return { postId, commentId, commentCount: outcome.commentCount, isDeleted: true };
+}
+
+interface VoiceCommentUploadTokenPayload {
+  sub: string;
+  postId: string;
+  publicId: string;
+  mimeType: string;
+  maxBytes: number;
+  purpose: "voice_comment_upload";
+}
+
+function normalizeVoiceCommentAudioMetadata(
+  rawContentType: string | undefined,
+  fileName?: string | null
+): string {
+  const base =
+    (rawContentType || "")
+      .split(";")[0]
+      ?.trim()
+      .toLowerCase() || "";
+  if (!ALLOWED_VOICE_COMMENT_MIMES.has(base)) {
+    throw new AppError(
+      "Unsupported voice comment audio format",
+      400,
+      "UNSUPPORTED_VOICE_COMMENT_AUDIO"
+    );
+  }
+  const cleanName = (fileName || "").trim();
+  if (cleanName) {
+    const baseName = cleanName.split(/[\\/]/).pop() ?? cleanName;
+    const dotIdx = baseName.lastIndexOf(".");
+    if (dotIdx >= 0 && dotIdx < baseName.length - 1) {
+      const ext = baseName.slice(dotIdx + 1).toLowerCase();
+      if (!ALLOWED_VOICE_COMMENT_EXTENSIONS.has(ext)) {
+        throw new AppError(
+          "Unsupported voice comment audio file extension",
+          400,
+          "UNSUPPORTED_VOICE_COMMENT_AUDIO_EXTENSION"
+        );
+      }
+    }
+  }
+  return base;
+}
+
+function signVoiceCommentUploadToken(payload: VoiceCommentUploadTokenPayload): string {
+  return jwt.sign(payload, config.jwt.secret, {
+    algorithm: "HS256",
+    expiresIn: "15m",
+  });
+}
+
+function verifyVoiceCommentUploadToken(
+  token: string,
+  expectedUserId: string,
+  expectedPostId: string
+): VoiceCommentUploadTokenPayload {
+  try {
+    const decoded = jwt.verify(token, config.jwt.secret);
+    if (
+      typeof decoded === "string" ||
+      decoded.purpose !== "voice_comment_upload" ||
+      decoded.sub !== expectedUserId ||
+      decoded.postId !== expectedPostId ||
+      typeof decoded.publicId !== "string" ||
+      !decoded.publicId
+    ) {
+      throw new AppError(
+        "Invalid voice comment upload authorization token",
+        400,
+        "INVALID_VOICE_UPLOAD_TOKEN"
+      );
+    }
+    return decoded as VoiceCommentUploadTokenPayload;
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw new AppError(
+      "Invalid or expired voice comment upload authorization token",
+      400,
+      "INVALID_VOICE_UPLOAD_TOKEN"
+    );
+  }
+}
+
+async function assertNotBlocked(userA: string, userB: string): Promise<void> {
+  if (userA === userB) return;
+  const rel = await getRelationshipBetweenUsers(userA, userB);
+  if (rel?.status === "blocked") {
+    throw new AppError(
+      "You cannot comment on this content due to block settings",
+      403,
+      "USER_BLOCKED"
+    );
+  }
+}
+
+export async function authorizeVoiceCommentUpload(
+  userId: string,
+  postId: string,
+  input: AuthorizeVoiceCommentInput
+): Promise<AuthorizeVoiceCommentResult> {
+  const normalizedMime = normalizeVoiceCommentAudioMetadata(
+    input.mimeType,
+    input.fileName
+  );
+  if (input.byteSize <= 0 || input.byteSize > MAX_VOICE_COMMENT_BYTES) {
+    throw new AppError(
+      "Voice comment audio exceeds maximum size of 1 MB",
+      413,
+      "VOICE_COMMENT_TOO_LARGE"
+    );
+  }
+  if (
+    input.durationSeconds <= 0 ||
+    input.durationSeconds > MAX_VOICE_COMMENT_DURATION_SECONDS
+  ) {
+    throw new AppError(
+      `Voice comment duration cannot exceed ${MAX_VOICE_COMMENT_DURATION_SECONDS} seconds`,
+      400,
+      "VOICE_COMMENT_TOO_LONG"
+    );
+  }
+
+  const postRes = await query<PostGateRow>(POST_GATE_SQL, [postId, userId]);
+  const post = postRes.rows[0];
+  if (!post) {
+    throw new AppError("Post not found", 404, "POST_NOT_FOUND");
+  }
+  await assertNotBlocked(userId, post.author_id);
+
+  if (input.parentCommentId) {
+    const parentRes = await query<{
+      id: string;
+      user_id: string;
+      depth: number;
+    }>(
+      `SELECT id, user_id, depth FROM post_comments WHERE id = $1 AND post_id = $2`,
+      [input.parentCommentId, postId]
+    );
+    const parent = parentRes.rows[0];
+    if (!parent) {
+      throw new AppError(
+        "Parent comment does not belong to this post",
+        400,
+        "INVALID_PARENT_COMMENT"
+      );
+    }
+    if (parent.depth + 1 > MAX_STORED_DEPTH) {
+      throw new AppError(
+        "Comment is nested too deeply",
+        400,
+        "MAX_COMMENT_DEPTH_EXCEEDED"
+      );
+    }
+    await assertNotBlocked(userId, parent.user_id);
+  }
+
+  if (!isB2Configured()) {
+    throw new AppError(
+      "Backblaze B2 storage is required for voice comment uploads.",
+      503,
+      "B2_STORAGE_REQUIRED"
+    );
+  }
+
+  const publicId = crypto.randomUUID();
+  const folder = `${VOICE_COMMENT_PREFIX}/${userId}`;
+  const objectKey = `${folder}/${publicId}`;
+  const uploadUrl = await getB2SignedUploadUrl(objectKey, normalizedMime, {
+    expiresInSeconds: 900,
+  });
+  const publicUrl = getPublicFileUrl(objectKey);
+  const uploadToken = signVoiceCommentUploadToken({
+    sub: userId,
+    postId,
+    publicId,
+    mimeType: normalizedMime,
+    maxBytes: input.byteSize,
+    purpose: "voice_comment_upload",
+  });
+
+  return {
+    uploadUrl,
+    folder,
+    publicId,
+    uploadToken,
+    publicUrl,
+  };
+}
+
+export async function createVoiceComment(
+  userId: string,
+  postId: string,
+  input: CreateVoiceCommentInput
+): Promise<CreatePostCommentResult> {
+  const token = verifyVoiceCommentUploadToken(input.uploadToken, userId, postId);
+  const expectedObjectKey = `${VOICE_COMMENT_PREFIX}/${userId}/${token.publicId}`;
+  if (input.publicId !== expectedObjectKey) {
+    throw new AppError(
+      "Uploaded voice comment key does not match authorization",
+      400,
+      "INVALID_VOICE_UPLOAD_TOKEN"
+    );
+  }
+  if (
+    typeof token.maxBytes === "number" &&
+    input.bytes > token.maxBytes
+  ) {
+    throw new AppError(
+      "Uploaded voice comment exceeds authorized byte size",
+      400,
+      "INVALID_VOICE_UPLOAD_TOKEN"
+    );
+  }
+
+  const normalizedMime = normalizeVoiceCommentAudioMetadata(
+    input.mimeType,
+    input.fileName
+  );
+  if (input.bytes <= 0 || input.bytes > MAX_VOICE_COMMENT_BYTES) {
+    throw new AppError(
+      "Voice comment audio exceeds maximum size of 1 MB",
+      413,
+      "VOICE_COMMENT_TOO_LARGE"
+    );
+  }
+  if (
+    input.durationSeconds <= 0 ||
+    input.durationSeconds > MAX_VOICE_COMMENT_DURATION_SECONDS
+  ) {
+    throw new AppError(
+      `Voice comment duration cannot exceed ${MAX_VOICE_COMMENT_DURATION_SECONDS} seconds`,
+      400,
+      "VOICE_COMMENT_TOO_LONG"
+    );
+  }
+  if (!isValidB2MediaUrl(input.secureUrl, expectedObjectKey)) {
+    throw new AppError(
+      "Audio URL must be a valid Backblaze B2 HTTPS URL for the authorized upload",
+      400,
+      "INVALID_AUDIO_URL"
+    );
+  }
+
+  const canonicalAudioUrl = isB2Configured()
+    ? getPublicFileUrl(expectedObjectKey)
+    : input.secureUrl;
+
+  const waveform = Array.isArray(input.waveform)
+    ? input.waveform
+        .slice(0, 64)
+        .map((v) =>
+          Number(Math.min(1, Math.max(0.08, Number(v) || 0.08)).toFixed(3))
+        )
+    : null;
+
+  let outcome: {
+    commentId: string;
+    commentCount: number;
+    createdNotifications: CreatedNotification[];
+  };
+
+  try {
+    outcome = await withTransaction(async (client) => {
+      const postRes = await client.query<PostGateRow>(
+        `${POST_GATE_SQL} FOR UPDATE OF s`,
+        [postId, userId]
+      );
+      const post = postRes.rows[0];
+      if (!post) {
+        throw new AppError("Post not found", 404, "POST_NOT_FOUND");
+      }
+      await assertNotBlocked(userId, post.author_id);
+
+      let parent: {
+        id: string;
+        user_id: string;
+        root_comment_id: string;
+        depth: number;
+      } | null = null;
+      let depth = 0;
+      let rootCommentId: string | null = null;
+
+      if (input.parentCommentId) {
+        const parentRes = await client.query<{
+          id: string;
+          user_id: string;
+          root_comment_id: string;
+          depth: number;
+        }>(
+          `SELECT id, user_id, root_comment_id, depth
+           FROM post_comments
+           WHERE id = $1 AND post_id = $2
+           FOR UPDATE`,
+          [input.parentCommentId, postId]
+        );
+        parent = parentRes.rows[0] ?? null;
+        if (!parent) {
+          throw new AppError(
+            "Parent comment does not belong to this post",
+            400,
+            "INVALID_PARENT_COMMENT"
+          );
+        }
+        depth = parent.depth + 1;
+        if (depth > MAX_STORED_DEPTH) {
+          throw new AppError(
+            "Comment is nested too deeply",
+            400,
+            "MAX_COMMENT_DEPTH_EXCEEDED"
+          );
+        }
+        await assertNotBlocked(userId, parent.user_id);
+        rootCommentId = parent.root_comment_id;
+      }
+
+      const commentId = crypto.randomUUID();
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO post_comments (
+           id,
+           post_id,
+           user_id,
+           parent_comment_id,
+           root_comment_id,
+           type,
+           content,
+           audio_public_id,
+           audio_url,
+           audio_mime_type,
+           audio_byte_size,
+           audio_duration_seconds,
+           audio_waveform,
+           depth
+         )
+         VALUES ($1, $2, $3, $4, $5, 'audio', '', $6, $7, $8, $9, $10, $11::jsonb, $12)
+         RETURNING id`,
+        [
+          commentId,
+          postId,
+          userId,
+          input.parentCommentId ?? null,
+          rootCommentId ?? commentId,
+          expectedObjectKey,
+          canonicalAudioUrl,
+          normalizedMime,
+          input.bytes,
+          input.durationSeconds,
+          waveform ? JSON.stringify(waveform) : null,
+          depth,
+        ]
+      );
+      if (!inserted.rows[0]) {
+        throw new AppError(
+          "Failed to create voice comment",
+          500,
+          "COMMENT_CREATE_FAILED"
+        );
+      }
+
+      const countRes = await client.query<{ comment_count: number }>(
+        `UPDATE user_statuses
+         SET comment_count = comment_count + 1
+         WHERE id = $1 AND deleted_at IS NULL
+         RETURNING comment_count`,
+        [postId]
+      );
+      const commentCount = Number(countRes.rows[0]?.comment_count ?? 0);
+
+      const recipients = new Map<string, CommentNotificationType>();
+      if (parent) {
+        recipients.set(parent.user_id, "comment_reply");
+      } else {
+        recipients.set(post.author_id, "post_comment");
+      }
+      recipients.delete(userId);
+
+      const blockedMap = await getBlockedStatusMapForUser(userId);
+      for (const blockedId of blockedMap.keys()) {
+        recipients.delete(blockedId);
+      }
+
+      const createdNotifications: CreatedNotification[] = [];
+      const recipientEntries = Array.from(recipients.entries());
+      if (recipientEntries.length > 0) {
+        const notificationResult = await client.query<{
+          id: string;
+          created_at: Date;
+          recipient_id: string;
+          type: CommentNotificationType;
+        }>(
+          `INSERT INTO notifications (recipient_id, actor_id, type, status_id, comment_id)
+           SELECT t.recipient_id, $2, t.type, $3, $4
+           FROM unnest($1::uuid[], $5::text[]) AS t(recipient_id, type)
+           RETURNING id, created_at, recipient_id, type`,
+          [
+            recipientEntries.map(([r]) => r),
+            userId,
+            postId,
+            commentId,
+            recipientEntries.map(([, t]) => t),
+          ]
+        );
+        for (const row of notificationResult.rows) {
+          createdNotifications.push({
+            id: row.id,
+            createdAt: row.created_at,
+            recipientId: row.recipient_id,
+            type: row.type,
+          });
+        }
+      }
+
+      return { commentId, commentCount, createdNotifications };
+    });
+  } catch (error) {
+    if (isB2Configured()) {
+      await deleteB2File(expectedObjectKey).catch(() => {});
+    }
+    throw error;
+  }
+
+  const comment = await fetchCommentItem(outcome.commentId, postId, userId);
+
+  emitCommentNotifications(outcome.createdNotifications, {
+    actorId: userId,
+    actorName: comment.author?.name ?? "Someone",
+    postId,
+    commentId: outcome.commentId,
+    isVoice: true,
+  });
+  getSocketIO()?.emit("post:comment:updated", {
+    postId,
+    commentId: outcome.commentId,
+    commentCount: outcome.commentCount,
+    action: "created",
+  });
+
+  return { comment, commentCount: outcome.commentCount };
 }
 
 async function fetchPostCommentCountInTx(
