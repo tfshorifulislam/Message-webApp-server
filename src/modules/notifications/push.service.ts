@@ -684,9 +684,7 @@ export async function sendMessagePushNotification(input: {
           ? "Sent a voice message"
           : input.messageType === "file"
             ? "Sent a file"
-            : input.isEncrypted
-              ? "New encrypted message"
-              : input.content.trim().slice(0, 120) || "New message";
+            : "New encrypted message";
 
     const jobs: EnqueueJob[] = validRows.map((row) => {
       const prefs = resolvePushPreferences(row.privacy_settings);

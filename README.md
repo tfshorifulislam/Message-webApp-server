@@ -1,6 +1,6 @@
-# Callink Server
+# QMeet Server
 
-Production-ready backend for the **Callink** real-time web messaging application, built with Node.js, Express, TypeScript, raw PostgreSQL (`pg` connection pool), Google OAuth 2.0, JWT HttpOnly cookies, and Socket.IO.
+Production-ready backend for the **QMeet** real-time web messaging application, built with Node.js, Express, TypeScript, raw PostgreSQL (`pg` connection pool), Google OAuth 2.0, JWT HttpOnly cookies, and Socket.IO.
 
 ## Technology Stack
 

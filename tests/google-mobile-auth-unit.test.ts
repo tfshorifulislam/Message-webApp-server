@@ -240,4 +240,24 @@ describe("Native Mobile Google Sign-In (POST /api/auth/google/mobile)", () => {
     // authRateLimiter + validate + handleGoogleMobileAuth
     expect(mobileLayer?.route?.stack.length).toBeGreaterThanOrEqual(3);
   });
+
+  it("allows only qmeet: mobile OAuth redirect URIs and rejects legacy schemes", async () => {
+    const { isAllowedMobileRedirectUri } = await import(
+      "../src/modules/auth/auth.controller"
+    );
+
+    expect(isAllowedMobileRedirectUri("qmeet://auth/callback")).toBe(true);
+    expect(isAllowedMobileRedirectUri("  qmeet://auth/callback  ")).toBe(true);
+
+    expect(isAllowedMobileRedirectUri("callink://auth/callback")).toBe(false);
+    expect(isAllowedMobileRedirectUri("exp://127.0.0.1:8081")).toBe(false);
+    expect(isAllowedMobileRedirectUri("exps://example.com")).toBe(false);
+    expect(isAllowedMobileRedirectUri("https://evil.com/auth/callback")).toBe(
+      false
+    );
+    expect(isAllowedMobileRedirectUri("")).toBe(false);
+    expect(isAllowedMobileRedirectUri(null)).toBe(false);
+    expect(isAllowedMobileRedirectUri(undefined)).toBe(false);
+    expect(isAllowedMobileRedirectUri("not-a-valid-url")).toBe(false);
+  });
 });

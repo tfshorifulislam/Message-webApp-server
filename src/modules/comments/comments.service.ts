@@ -415,7 +415,7 @@ function emitCommentNotifications(
     void sendPushToUsers(
       created.map((n) => n.recipientId),
       {
-        title: "Callink",
+        title: "QMeet",
         body: `${input.actorName} ${titles[created[0].type]}`,
         data: {
           type: created[0].type,

@@ -31,17 +31,13 @@ function isMatchingState(cookieState: string, queryState: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function isAllowedMobileRedirectUri(raw: unknown): raw is string {
+export function isAllowedMobileRedirectUri(raw: unknown): raw is string {
   if (typeof raw !== "string" || !raw.trim()) {
     return false;
   }
   try {
     const parsed = new URL(raw.trim());
-    return (
-      parsed.protocol === "callink:" ||
-      parsed.protocol === "exp:" ||
-      parsed.protocol === "exps:"
-    );
+    return parsed.protocol === "qmeet:";
   } catch {
     return false;
   }

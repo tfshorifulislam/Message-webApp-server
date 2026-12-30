@@ -34,7 +34,14 @@ export const userIdParamSchema = z.object({
   userId: z.string().uuid("Invalid user ID"),
 });
 
-export const replenishPreKeysSchema = z.object({
-  signedPreKey: signedPreKeySchema.optional(),
-  oneTimePreKeys: z.array(preKeySchema).min(1).max(200),
-});
+export const replenishPreKeysSchema = z
+  .object({
+    signedPreKey: signedPreKeySchema.optional(),
+    oneTimePreKeys: z.array(preKeySchema).max(200).optional().default([]),
+  })
+  .refine(
+    (data) => Boolean(data.signedPreKey) || data.oneTimePreKeys.length > 0,
+    {
+      message: "Provide a signedPreKey or at least one one-time prekey",
+    }
+  );

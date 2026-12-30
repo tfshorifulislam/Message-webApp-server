@@ -91,10 +91,12 @@ export const sendMessageSchema = z.object({
     .max(5000, "Message is too long"),
   messageType: z.enum(["text", "image", "file"]).optional().default("text"),
   replyToId: z.string().uuid("Invalid reply message ID").optional(),
-  isEncrypted: z.boolean().optional().default(false),
+  isEncrypted: z.literal(true, {
+    message: "End-to-end encryption is required",
+  }),
   encryptionVersion: z.number().int().min(1).max(10).optional(),
-  senderDeviceId: z.number().int().min(1).optional(),
-  encryptedEnvelopes: z.array(encryptedEnvelopeSchema).max(200).optional(),
+  senderDeviceId: z.number().int().min(1),
+  encryptedEnvelopes: z.array(encryptedEnvelopeSchema).min(1).max(200),
   attachmentToken: z.string().min(1).max(4000).optional(),
   /** Client-generated idempotency key for optimistic-send retries. */
   clientMessageId: z.string().uuid("Invalid client message ID").optional(),
@@ -106,10 +108,12 @@ export const editMessageSchema = z.object({
     .trim()
     .min(1, "Message content cannot be empty")
     .max(5000, "Message is too long"),
-  isEncrypted: z.boolean().optional().default(false),
+  isEncrypted: z.literal(true, {
+    message: "End-to-end encryption is required",
+  }),
   encryptionVersion: z.number().int().min(1).max(10).optional(),
-  senderDeviceId: z.number().int().min(1).optional(),
-  encryptedEnvelopes: z.array(encryptedEnvelopeSchema).max(200).optional(),
+  senderDeviceId: z.number().int().min(1),
+  encryptedEnvelopes: z.array(encryptedEnvelopeSchema).min(1).max(200),
   attachmentToken: z.string().min(1).max(4000).optional(),
 });
 

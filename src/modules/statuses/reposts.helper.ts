@@ -296,7 +296,7 @@ export async function createRepost(
     });
 
     void sendPushToUsers([target.user_id], {
-      title: "Callink",
+      title: "QMeet",
       body: isQuote
         ? `${outcome.actorName} quoted your post`
         : `${outcome.actorName} reposted your post`,

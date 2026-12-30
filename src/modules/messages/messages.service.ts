@@ -1486,6 +1486,19 @@ async function sendMessageInternal(
 ): Promise<MessageResponse> {
   const timingStartedAt = Date.now();
 
+  if (
+    !input.isEncrypted ||
+    !input.senderDeviceId ||
+    !Array.isArray(input.encryptedEnvelopes) ||
+    input.encryptedEnvelopes.length === 0
+  ) {
+    throw new AppError(
+      "End-to-end encryption is required for messages",
+      400,
+      "E2EE_REQUIRED"
+    );
+  }
+
   const verifiedAttachment = input.attachmentToken
     ? verifyAttachmentUploadToken(input.attachmentToken, conversationId, senderId)
     : null;
@@ -1784,6 +1797,19 @@ export async function editMessage(
     encryptedEnvelopes?: EncryptedEnvelope[];
   }
 ): Promise<MessageResponse> {
+  if (
+    !e2ee?.isEncrypted ||
+    !e2ee.senderDeviceId ||
+    !Array.isArray(e2ee.encryptedEnvelopes) ||
+    e2ee.encryptedEnvelopes.length === 0
+  ) {
+    throw new AppError(
+      "End-to-end encryption is required for message edits",
+      400,
+      "E2EE_REQUIRED"
+    );
+  }
+
   if (messageBatcher.isFlushingMessage(messageId)) {
     await messageBatcher.waitForActiveFlush();
   }
@@ -2551,6 +2577,14 @@ export async function sendVoiceMessage(
     clientMessageId?: string;
   }
 ): Promise<MessageResponse> {
+  const legacyUnencryptedVoiceDisabled = true;
+  if (legacyUnencryptedVoiceDisabled) {
+    throw new AppError(
+      "Unencrypted voice messages are disabled. Use end-to-end encrypted attachments.",
+      410,
+      "E2EE_REQUIRED"
+    );
+  }
 
   if (!Buffer.isBuffer(input.audioBuffer) || input.audioBuffer.length === 0) {
     throw new AppError("Voice recording cannot be empty", 400, "EMPTY_VOICE_AUDIO");
@@ -3610,6 +3644,14 @@ export async function forwardMessage(
   senderId: string,
   targetConversationIds: string[]
 ): Promise<MessageResponse[]> {
+  const serverForwardDisabled = true;
+  if (serverForwardDisabled) {
+    throw new AppError(
+      "Server-side forwarding is disabled for end-to-end encrypted messages. Forward via client-side re-encryption.",
+      410,
+      "E2EE_FORWARD_CLIENT_REQUIRED"
+    );
+  }
   const source = await getMessageAccessRow(sourceMessageId, senderId);
   if (source.deleted_at) {
     throw new AppError("Cannot forward a deleted message", 400, "MESSAGE_DELETED");

@@ -700,7 +700,7 @@ export async function getPendingIncomingCallForUser(userId: string): Promise<{
 
   const caller: CallParticipantProfile = session.callerProfile ?? {
     id: session.callerId,
-    name: "Callink User",
+    name: "QMeet User",
     username: "",
     avatarUrl: null,
   };

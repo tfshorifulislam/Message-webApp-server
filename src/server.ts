@@ -52,7 +52,7 @@ async function startServer(): Promise<void> {
   startPushDeliveryWorker();
 
   httpServer.listen(config.port, () => {
-    console.log(`Callink server listening on ${config.backendUrl} (port ${config.port})`);
+    console.log(`QMeet server listening on ${config.backendUrl} (port ${config.port})`);
   });
 
   let shutdownPromise: Promise<void> | null = null;
