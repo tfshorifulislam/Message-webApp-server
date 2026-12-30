@@ -17,6 +17,18 @@ export interface PostMention {
   username: string;
 }
 
+export interface PostRepostInfo {
+  id: string;
+  user: {
+    id: string;
+    name: string;
+    username: string;
+    avatarUrl: string | null;
+  };
+  quoteText: string | null;
+  createdAt: string;
+}
+
 export interface StatusItem {
   id: string;
   userId: string;
@@ -45,14 +57,25 @@ export interface StatusItem {
   commentCount: number;
   reactedByMe: boolean;
   savedByMe?: boolean;
+  repostCount?: number;
+  repostedByMe?: boolean;
+  repost?: PostRepostInfo | null;
   author: StatusAuthor;
   mentionedUsers?: PostMention[];
 }
 
 export const MAX_DAILY_POST_EDITS = 5;
 export const MAX_DAILY_POST_SAVES = 10;
+export const MAX_DAILY_POST_REPOSTS = 15;
+export const MAX_DAILY_POST_QUOTE_REPOSTS = 15;
 
 export interface PostSaveQuota {
+  limit: number;
+  used: number;
+  remaining: number;
+}
+
+export interface PostRepostQuota {
   limit: number;
   used: number;
   remaining: number;

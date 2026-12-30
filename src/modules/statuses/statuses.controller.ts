@@ -2,6 +2,11 @@ import { Request, Response } from "express";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import {
+  createRepost,
+  listUserReposts,
+  undoRepost,
+} from "./reposts.helper";
+import {
   listSavedStatuses,
   saveStatus,
   unsaveStatus,
@@ -275,6 +280,68 @@ export const listSavedStatusesHandler = asyncHandler(
     const page = Number(req.query.page ?? 1) || 1;
     const limit = Number(req.query.limit ?? 20) || 20;
     const result = await listSavedStatuses(authUser.id, { page, limit });
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const repostStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = req.params.statusId as string;
+    const quoteText =
+      typeof req.body?.quoteText === "string" ? req.body.quoteText : undefined;
+    const result = await createRepost(statusId, authUser.id, { quoteText });
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const quoteRepostStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = req.params.statusId as string;
+    const quoteText = String(req.body?.quoteText ?? "");
+    const result = await createRepost(statusId, authUser.id, {
+      quoteText,
+      requireQuote: true,
+    });
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const undoRepostStatusHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const statusId = req.params.statusId as string;
+    const result = await undoRepost(statusId, authUser.id);
+    res.status(200).json({
+      success: true,
+      data: result,
+    });
+  }
+);
+
+export const listRepostsHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const page = Number(req.query.page ?? 1) || 1;
+    const limit = Number(req.query.limit ?? 20) || 20;
+    const targetUserId =
+      typeof req.query.userId === "string" && req.query.userId.trim()
+        ? req.query.userId.trim()
+        : authUser.id;
+    const result = await listUserReposts(authUser.id, targetUserId, {
+      page,
+      limit,
+    });
     res.status(200).json({
       success: true,
       data: result,

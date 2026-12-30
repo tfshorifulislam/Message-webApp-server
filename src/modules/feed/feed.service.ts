@@ -14,6 +14,10 @@ import {
 } from "../statuses/statuses.service";
 import { attachMentionsToStatuses } from "../statuses/mentions.helper";
 import { attachSavedStateToStatuses } from "../statuses/saved-posts.helper";
+import {
+  attachRepostStateToStatuses,
+  fetchHomeFeedReposts,
+} from "../statuses/reposts.helper";
 import type { StatusType } from "../statuses/statuses.types";
 import {
   applyRefreshSessionRanking,
@@ -824,7 +828,8 @@ async function pickSponsoredItems(args: {
   );
   const signedWithLove = await applyPendingLoveOverlay(signedPicked, args.userId);
   const withMentions = await attachMentionsToStatuses(signedWithLove);
-  return attachSavedStateToStatuses(withMentions, args.userId);
+  const withSaved = await attachSavedStateToStatuses(withMentions, args.userId);
+  return attachRepostStateToStatuses(withSaved, args.userId);
 }
 
 function mergeSponsoredIntoOrganic(
@@ -1014,7 +1019,8 @@ export async function getPersonalizedFeed(
       );
       const organicWithLove = await applyPendingLoveOverlay(mapped, userId);
       const withMentions = await attachMentionsToStatuses(organicWithLove);
-      const organicItems = await attachSavedStateToStatuses(withMentions, userId);
+      const withSaved = await attachSavedStateToStatuses(withMentions, userId);
+      const organicItems = await attachRepostStateToStatuses(withSaved, userId);
 
       if (sponsoredItems.length > 0) {
         const newlyServed = sponsoredItems
@@ -1176,7 +1182,23 @@ export async function getPersonalizedFeed(
     );
     const organicWithLove = await applyPendingLoveOverlay(mapped, userId);
     const withMentions = await attachMentionsToStatuses(organicWithLove);
-    const organicItems = await attachSavedStateToStatuses(withMentions, userId);
+    const withSaved = await attachSavedStateToStatuses(withMentions, userId);
+    let organicItems = await attachRepostStateToStatuses(withSaved, userId);
+    if (feedSurface === "feed:all" && !options.type) {
+      const seenIds = new Set(organicItems.map((i) => i.id));
+      const feedReposts = await fetchHomeFeedReposts(userId, seenIds, 4).catch(
+        () => []
+      );
+      if (feedReposts.length > 0) {
+        organicItems = [
+          ...feedReposts.map((item) => ({
+            ...item,
+            feedSource: "mutual" as const,
+          })),
+          ...organicItems,
+        ];
+      }
+    }
 
     const newlyServedSponsored = sponsoredItems
       .map((s) => s.sponsoredCampaignId)

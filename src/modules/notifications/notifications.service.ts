@@ -202,7 +202,13 @@ export async function createCommentNotification(
   input: {
     recipientId: string;
     actorId: string;
-    type: "post_comment" | "comment_reply" | "comment_mention" | "post_mention";
+    type:
+      | "post_comment"
+      | "comment_reply"
+      | "comment_mention"
+      | "post_mention"
+      | "post_repost"
+      | "post_quote_repost";
     statusId: string;
     commentId: string | null;
   }

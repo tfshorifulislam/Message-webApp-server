@@ -20,7 +20,11 @@ CREATE TABLE IF NOT EXISTS users (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   post_save_date DATE,
-  post_save_count INTEGER NOT NULL DEFAULT 0
+  post_save_count INTEGER NOT NULL DEFAULT 0,
+  post_repost_date DATE,
+  post_repost_count INTEGER NOT NULL DEFAULT 0,
+  post_quote_repost_date DATE,
+  post_quote_repost_count INTEGER NOT NULL DEFAULT 0
 );
 
 -- User relationships table (persistent state separate from conversations)
@@ -254,6 +258,21 @@ CREATE TABLE IF NOT EXISTS saved_posts (
 
 CREATE INDEX IF NOT EXISTS idx_saved_posts_user_created
   ON saved_posts (user_id, created_at DESC, status_id DESC);
+
+CREATE TABLE IF NOT EXISTS reposts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+  quote_text VARCHAR(500),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, status_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reposts_user_created
+  ON reposts (user_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_reposts_status_id
+  ON reposts (status_id);
 
 CREATE INDEX IF NOT EXISTS idx_user_statuses_user_id
   ON user_statuses (user_id, created_at DESC)

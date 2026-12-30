@@ -3,7 +3,9 @@ export type NotificationType =
   | "post_comment"
   | "comment_reply"
   | "comment_mention"
-  | "post_mention";
+  | "post_mention"
+  | "post_repost"
+  | "post_quote_repost";
 
 export interface NotificationActor {
   id: string;

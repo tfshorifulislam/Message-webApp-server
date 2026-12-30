@@ -11,6 +11,7 @@ import {
 } from "../statuses/statuses.service";
 import { attachMentionsToStatuses } from "../statuses/mentions.helper";
 import { attachSavedStateToStatuses } from "../statuses/saved-posts.helper";
+import { attachRepostStateToStatuses } from "../statuses/reposts.helper";
 import type { StatusItem } from "../statuses/statuses.types";
 
 export type SearchTabType = "top" | "people" | "posts" | "hashtags";
@@ -249,7 +250,8 @@ async function searchPosts(
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
     const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
     const withMentions = await attachMentionsToStatuses(withLove);
-    const items = await attachSavedStateToStatuses(withMentions, viewerUserId);
+    const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
+    const items = await attachRepostStateToStatuses(withSaved, viewerUserId);
     return {
       items,
       total: Number(countRes.rows[0]?.count ?? 0),
@@ -382,7 +384,8 @@ export async function getPostsByHashtag(
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
     const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
     const withMentions = await attachMentionsToStatuses(withLove);
-    const items = await attachSavedStateToStatuses(withMentions, viewerUserId);
+    const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
+    const items = await attachRepostStateToStatuses(withSaved, viewerUserId);
     return {
       hashtag: tag,
       items,

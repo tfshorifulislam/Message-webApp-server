@@ -3,6 +3,7 @@ import { authenticate } from "../../middleware/auth.middleware";
 import {
   mediaUploadRateLimiter,
   postCreateRateLimiter,
+  postRepostRateLimiter,
   postSaveRateLimiter,
 } from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
@@ -19,10 +20,14 @@ import {
   getStatusImageHandler,
   listMyStatusesHandler,
   listPublicStatusesHandler,
+  listRepostsHandler,
   listSavedStatusesHandler,
+  quoteRepostStatusHandler,
+  repostStatusHandler,
   saveStatusHandler,
   shareStatusHandler,
   toggleStatusReactionHandler,
+  undoRepostStatusHandler,
   unsaveStatusHandler,
 } from "./statuses.controller";
 import {
@@ -34,6 +39,8 @@ import {
   editStatusCaptionSchema,
   listMyStatusesQuerySchema,
   listStatusesQuerySchema,
+  quoteRepostStatusSchema,
+  repostStatusSchema,
   shareStatusSchema,
   statusIdParamSchema,
   toggleStatusReactionSchema,
@@ -59,6 +66,12 @@ router.get(
   "/saved",
   validate({ query: listMyStatusesQuerySchema }),
   listSavedStatusesHandler
+);
+
+router.get(
+  "/reposts",
+  validate({ query: listMyStatusesQuerySchema }),
+  listRepostsHandler
 );
 
 router.post(
@@ -155,6 +168,27 @@ router.delete(
   postSaveRateLimiter,
   validate({ params: statusIdParamSchema }),
   unsaveStatusHandler
+);
+
+router.post(
+  "/:statusId/repost",
+  postRepostRateLimiter,
+  validate({ params: statusIdParamSchema, body: repostStatusSchema }),
+  repostStatusHandler
+);
+
+router.post(
+  "/:statusId/quote",
+  postRepostRateLimiter,
+  validate({ params: statusIdParamSchema, body: quoteRepostStatusSchema }),
+  quoteRepostStatusHandler
+);
+
+router.delete(
+  "/:statusId/repost",
+  postRepostRateLimiter,
+  validate({ params: statusIdParamSchema }),
+  undoRepostStatusHandler
 );
 
 export default router;

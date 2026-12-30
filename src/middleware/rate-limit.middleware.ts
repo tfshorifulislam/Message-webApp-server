@@ -142,6 +142,14 @@ export const postSaveRateLimiter = createUserRateLimiter({
   message: "Too many save requests, please slow down",
 });
 
+export const postRepostRateLimiter = createUserRateLimiter({
+  keyPrefix: "rl:user:post-repost:",
+  windowMs: ONE_MINUTE_MS,
+  max: 30,
+  code: "REPOST_RATE_LIMIT_EXCEEDED",
+  message: "Too many repost requests, please slow down",
+});
+
 export const searchRateLimiter = createUserRateLimiter({
   keyPrefix: "rl:user:search:",
   windowMs: ONE_MINUTE_MS,

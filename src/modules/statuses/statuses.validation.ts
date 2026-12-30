@@ -237,3 +237,21 @@ export const createAudioStatusSchema = z.object({
     .max(64)
     .optional(),
 });
+
+export const repostStatusSchema = z
+  .object({
+    quoteText: z
+      .string()
+      .trim()
+      .max(500, "Quote text cannot exceed 500 characters")
+      .optional(),
+  })
+  .default({});
+
+export const quoteRepostStatusSchema = z.object({
+  quoteText: z
+    .string()
+    .trim()
+    .min(1, "Quote text is required")
+    .max(500, "Quote text cannot exceed 500 characters"),
+});

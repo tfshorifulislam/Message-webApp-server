@@ -42,6 +42,7 @@ import {
   syncPostMentions,
 } from "./mentions.helper";
 import { attachSavedStateToStatuses } from "./saved-posts.helper";
+import { attachRepostStateToStatuses } from "./reposts.helper";
 import {
     MAX_STATUS_AUDIO_BYTES,
     MAX_STATUS_AUDIO_DURATION_SECONDS,
@@ -806,7 +807,8 @@ export async function listPublicStatuses(options: {
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
     const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
     const withMentions = await attachMentionsToStatuses(withLove);
-    const items = await attachSavedStateToStatuses(withMentions, viewerUserId);
+    const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
+    const items = await attachRepostStateToStatuses(withSaved, viewerUserId);
 
     return {
       items,
@@ -884,7 +886,8 @@ export async function listMyStatuses(
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
     const withLove = await applyPendingLoveOverlay(mapped, userId);
     const withMentions = await attachMentionsToStatuses(withLove);
-    const items = await attachSavedStateToStatuses(withMentions, userId);
+    const withSaved = await attachSavedStateToStatuses(withMentions, userId);
+    const items = await attachRepostStateToStatuses(withSaved, userId);
 
     return {
       items,
@@ -965,8 +968,9 @@ export async function getStatusById(
     const mapped = await mapAndSignStatusRow(res.rows[0]);
     const overlaid = await applyPendingLoveOverlay([mapped], viewerUserId);
     const withMentions = await attachMentionsToStatuses(overlaid);
-    const [withSaved] = await attachSavedStateToStatuses(withMentions, viewerUserId);
-    return withSaved;
+    const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
+    const [withRepost] = await attachRepostStateToStatuses(withSaved, viewerUserId);
+    return withRepost;
   });
 }
 
