@@ -311,9 +311,9 @@ export async function assertAuthorizedE2eePeer(
            AND (c.request_status IS NULL OR c.request_status != 'rejected')
        ) AS has_shared_conversation,
        EXISTS (
-         SELECT 1 FROM mutual_friendships mf
-         WHERE (mf.user_one_id = $1 AND mf.user_two_id = $2)
-            OR (mf.user_one_id = $2 AND mf.user_two_id = $1)
+         SELECT 1 FROM user_follows uf
+         WHERE (uf.follower_id = $1 AND uf.following_id = $2)
+            OR (uf.follower_id = $2 AND uf.following_id = $1)
        ) AS is_mutual`,
     [requesterUserId, targetUserId]
   );

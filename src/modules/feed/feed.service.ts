@@ -361,10 +361,9 @@ async function fetchFeedCandidates(
   const res = await query<FeedCandidateRow>(
     `
     WITH mutual_authors AS (
-      SELECT
-        CASE WHEN mf.user_one_id = $1 THEN mf.user_two_id ELSE mf.user_one_id END AS author_id
-      FROM mutual_friendships mf
-      WHERE mf.user_one_id = $1 OR mf.user_two_id = $1
+      SELECT uf.following_id AS author_id
+      FROM user_follows uf
+      WHERE uf.follower_id = $1
     )
     SELECT * FROM (
       (
@@ -708,9 +707,9 @@ async function fetchMutualEngagement(
 
   const res = await query<{ status_id: string; engagers: number | string }>(
     `WITH mutual_authors AS (
-       SELECT CASE WHEN mf.user_one_id = $1 THEN mf.user_two_id ELSE mf.user_one_id END AS author_id
-       FROM mutual_friendships mf
-       WHERE mf.user_one_id = $1 OR mf.user_two_id = $1
+       SELECT uf.following_id AS author_id
+       FROM user_follows uf
+       WHERE uf.follower_id = $1
      ),
      engagers AS (
        SELECT sr.status_id, sr.user_id

@@ -54,13 +54,13 @@ export async function resolveDashboardPeriod(input: {
  * - views: organic feed impressions received on the user's posts
  *   (feed_impressions is PK (viewer, post), so a viewer can never
  *   double-count a view; the owner's own impressions are excluded).
- * - newMutuals: mutual_friendships created inside the period.
+ * - newFollowers: user_follows created inside the period.
  */
 export async function getDashboardInsights(
   userId: string,
   period: DashboardPeriod
 ): Promise<DashboardInsights> {
-  const [viewsRes, mutualsRes, userRes] = await Promise.all([
+  const [viewsRes, followersRes, userRes] = await Promise.all([
     query<{ count: string }>(
       `SELECT COUNT(*)::text AS count
        FROM feed_impressions fi
@@ -73,10 +73,10 @@ export async function getDashboardInsights(
     ),
     query<{ count: string }>(
       `SELECT COUNT(*)::text AS count
-       FROM mutual_friendships mf
-       WHERE (mf.user_one_id = $1 OR mf.user_two_id = $1)
-         AND mf.created_at >= $2
-         AND mf.created_at < $3`,
+       FROM user_follows uf
+       WHERE uf.following_id = $1
+         AND uf.created_at >= $2
+         AND uf.created_at < $3`,
       [userId, period.from, period.to]
     ),
     query<{ verified_until: Date | null; expires_at: Date | null }>(
@@ -90,7 +90,7 @@ export async function getDashboardInsights(
 
   return {
     views: Number(viewsRes.rows[0]?.count ?? 0),
-    newMutuals: Number(mutualsRes.rows[0]?.count ?? 0),
+    newFollowers: Number(followersRes.rows[0]?.count ?? 0),
     periodStart: period.from.toISOString(),
     periodEnd: period.to.toISOString(),
     // Effective verification only: the paid monthly subscription

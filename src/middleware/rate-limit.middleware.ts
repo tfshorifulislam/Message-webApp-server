@@ -190,3 +190,38 @@ export const feedReadRateLimiter = createUserRateLimiter({
   message: "Too many feed requests, please slow down",
 });
 
+export const FOLLOW_RATE_LIMIT_MAX = 5;
+export const FOLLOW_RATE_LIMIT_WINDOW_MS = ONE_MINUTE_MS;
+
+export const followRateLimiter = rateLimit({
+  windowMs: FOLLOW_RATE_LIMIT_WINDOW_MS,
+  max: FOLLOW_RATE_LIMIT_MAX,
+  standardHeaders: true,
+  legacyHeaders: false,
+  passOnStoreError: true,
+  store: new PostgresRateLimitStore("rl:user:follow:"),
+  keyGenerator: (req: Request): string => {
+    if (req.user?.id) {
+      return `user:${req.user.id}`;
+    }
+    return `ip:${ipKeyGenerator(req.ip || "unknown")}`;
+  },
+  handler: (req: Request, res) => {
+    const resetTime = (
+      req as Request & { rateLimit?: { resetTime?: Date } }
+    ).rateLimit?.resetTime;
+    const retryAfterSeconds = resetTime
+      ? Math.max(1, Math.ceil((resetTime.getTime() - Date.now()) / 1000))
+      : Math.ceil(FOLLOW_RATE_LIMIT_WINDOW_MS / 1000);
+    res.setHeader("Retry-After", String(retryAfterSeconds));
+    res.status(429).json({
+      success: false,
+      error: {
+        code: "FOLLOW_RATE_LIMIT_EXCEEDED",
+        message: "Too many follow requests, please try again later",
+        retryAfterSeconds,
+      },
+    });
+  },
+});
+

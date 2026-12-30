@@ -28,8 +28,8 @@ export const REQUIRED_TABLES = [
   "call_participants",
   "user_statuses",
   "status_reactions",
-  "friendship_requests",
-  "mutual_friendships",
+  "user_follows",
+  "user_follow_weekly_quotas",
   "rate_limit_counters",
   "post_comments",
   "post_comment_mentions",
@@ -117,9 +117,15 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       ALTER TABLE users
         ADD COLUMN IF NOT EXISTS name_updated_at TIMESTAMPTZ;
       ALTER TABLE users
-        ADD COLUMN IF NOT EXISTS username_updated_at TIMESTAMPTZ;
+        ADD COLUMN IF NOT EXISTS username_updated_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS followers_count INTEGER NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS following_count INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE users DROP CONSTRAINT IF EXISTS users_post_edit_count_nonneg;
       ALTER TABLE users ADD CONSTRAINT users_post_edit_count_nonneg CHECK (post_edit_count >= 0);
+      ALTER TABLE users DROP CONSTRAINT IF EXISTS users_followers_count_nonneg;
+      ALTER TABLE users ADD CONSTRAINT users_followers_count_nonneg CHECK (followers_count >= 0);
+      ALTER TABLE users DROP CONSTRAINT IF EXISTS users_following_count_nonneg;
+      ALTER TABLE users ADD CONSTRAINT users_following_count_nonneg CHECK (following_count >= 0);
       CREATE INDEX IF NOT EXISTS idx_users_verified_until
         ON users (verified_until);
       CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
@@ -612,50 +618,33 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
     `,
   },
   {
-    table: "friendship_requests",
+    table: "user_follows",
     sql: `
-      CREATE TABLE IF NOT EXISTS friendship_requests (
+      CREATE TABLE IF NOT EXISTS user_follows (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        sender_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        recipient_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        status VARCHAR(20) NOT NULL DEFAULT 'pending'
-          CHECK (status IN ('pending', 'accepted', 'rejected', 'cancelled')),
-        responded_at TIMESTAMPTZ,
+        follower_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        following_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        CONSTRAINT friendship_requests_not_self CHECK (sender_id <> recipient_id)
+        CONSTRAINT user_follows_not_self CHECK (follower_id <> following_id),
+        CONSTRAINT user_follows_unique_pair UNIQUE (follower_id, following_id)
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_friendship_requests_pending_pair
-        ON friendship_requests (
-          LEAST(sender_id::text, recipient_id::text),
-          GREATEST(sender_id::text, recipient_id::text)
-        )
-        WHERE status = 'pending';
-      CREATE INDEX IF NOT EXISTS idx_friendship_requests_recipient_status
-        ON friendship_requests (recipient_id, status, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_friendship_requests_sender_status
-        ON friendship_requests (sender_id, status, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_friendship_requests_sender_cancelled_responded
-        ON friendship_requests (sender_id, responded_at DESC)
-        WHERE status = 'cancelled';
+      CREATE INDEX IF NOT EXISTS idx_user_follows_follower_created
+        ON user_follows (follower_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_user_follows_following_created
+        ON user_follows (following_id, created_at DESC);
     `,
   },
   {
-    table: "mutual_friendships",
+    table: "user_follow_weekly_quotas",
     sql: `
-      CREATE TABLE IF NOT EXISTS mutual_friendships (
-        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        user_one_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        user_two_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        accepted_request_id UUID REFERENCES friendship_requests(id) ON DELETE SET NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        CONSTRAINT mutual_friendships_canonical_pair CHECK (user_one_id < user_two_id),
-        CONSTRAINT mutual_friendships_unique_pair UNIQUE (user_one_id, user_two_id)
+      CREATE TABLE IF NOT EXISTS user_follow_weekly_quotas (
+        user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        week_start TIMESTAMPTZ NOT NULL,
+        used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
-      CREATE INDEX IF NOT EXISTS idx_mutual_friendships_user_one
-        ON mutual_friendships (user_one_id);
-      CREATE INDEX IF NOT EXISTS idx_mutual_friendships_user_two
-        ON mutual_friendships (user_two_id);
+      CREATE INDEX IF NOT EXISTS idx_user_follow_weekly_quotas_week_start
+        ON user_follow_weekly_quotas (week_start);
     `,
   },
   {
@@ -872,7 +861,10 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       );
       ALTER TABLE notifications DROP CONSTRAINT IF EXISTS notifications_type_check;
       ALTER TABLE notifications ADD CONSTRAINT notifications_type_check
-        CHECK (type IN ('status_like', 'post_comment', 'comment_reply', 'comment_mention', 'post_mention', 'post_repost', 'post_quote_repost'));
+        CHECK (type IN ('status_like', 'post_comment', 'comment_reply', 'comment_mention', 'post_mention', 'post_repost', 'post_quote_repost', 'follow', 'follow_back'));
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_follow_unread_unique
+        ON notifications (recipient_id, actor_id, type)
+        WHERE type IN ('follow', 'follow_back') AND read_at IS NULL;
       ALTER TABLE notifications
         ADD COLUMN IF NOT EXISTS comment_id UUID REFERENCES post_comments(id) ON DELETE CASCADE;
       CREATE INDEX IF NOT EXISTS idx_notifications_recipient_unread_created

@@ -14,7 +14,7 @@ import type {
  *  3. Verified account (paid monthly Verified Profile subscription,
  *     `users.verified_until` in the future).
  */
-export const REQUIRED_MUTUALS = 100;
+export const REQUIRED_FOLLOWERS = 100;
 export const REQUIRED_ACCOUNT_AGE_DAYS = 90;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -54,10 +54,10 @@ const REQUEST_COLUMNS = `
 export async function getMonetizationEligibility(
   userId: string
 ): Promise<MonetizationEligibility> {
-  const [mutualsRes, userRes, subscriptionRes] = await Promise.all([
+  const [followersRes, userRes, subscriptionRes] = await Promise.all([
     query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM mutual_friendships
-       WHERE user_one_id = $1 OR user_two_id = $1`,
+      `SELECT COUNT(*)::text AS count FROM user_follows
+       WHERE following_id = $1`,
       [userId]
     ),
     query<{ created_at: Date; verified_until: Date | null }>(
@@ -70,7 +70,7 @@ export async function getMonetizationEligibility(
     ),
   ]);
 
-  const mutuals = Number(mutualsRes.rows[0]?.count ?? 0);
+  const followers = Number(followersRes.rows[0]?.count ?? 0);
   const createdAt = userRes.rows[0]?.created_at;
   const accountAgeDays = createdAt
     ? Math.max(0, Math.floor((Date.now() - createdAt.getTime()) / DAY_MS))
@@ -93,11 +93,11 @@ export async function getMonetizationEligibility(
 
   const criteria: MonetizationCriterion[] = [
     {
-      key: "mutuals",
-      label: `${REQUIRED_MUTUALS.toLocaleString("en-US")} Mutuals`,
-      current: mutuals,
-      required: REQUIRED_MUTUALS,
-      met: mutuals >= REQUIRED_MUTUALS,
+      key: "followers",
+      label: `${REQUIRED_FOLLOWERS.toLocaleString("en-US")} Followers`,
+      current: followers,
+      required: REQUIRED_FOLLOWERS,
+      met: followers >= REQUIRED_FOLLOWERS,
     },
     {
       key: "account_age",
@@ -116,8 +116,8 @@ export async function getMonetizationEligibility(
   ];
 
   return {
-    mutuals,
-    requiredMutuals: REQUIRED_MUTUALS,
+    followers,
+    requiredFollowers: REQUIRED_FOLLOWERS,
     accountAgeDays,
     requiredAccountAgeDays: REQUIRED_ACCOUNT_AGE_DAYS,
     isVerified,

@@ -290,7 +290,7 @@ describe("Hardening: Migration Ordering & Read-Only Startup Schema Verification"
     );
     expect(ordered[0]).toBe("001_initial_schema.sql");
     expect(ordered[ordered.length - 1]).toBe(
-      "052_reels_feed_indexes.sql"
+      "059_follow_rate_limit_and_weekly_quota.sql"
     );
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qmeet-mig-"));

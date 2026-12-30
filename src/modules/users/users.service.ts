@@ -183,19 +183,22 @@ function mapOwnProfile(row: UserRow): OwnUserProfile {
   };
 }
 
-/** Accepted-Mutual total for a profile owner, using the same rule as
- * the All Mutual list total (`listMutualFriends`): rows in
- * `mutual_friendships` only — pending/cancelled requests live in
- * `friendship_requests` and are never counted. Viewer-independent:
- * the count always belongs to `userId`, whoever is asking. */
-async function getMutualCountForUser(userId: string): Promise<number> {
-  const result = await query<{ total: string }>(
-    `SELECT COUNT(*)::text AS total
-     FROM mutual_friendships
-     WHERE user_one_id = $1 OR user_two_id = $1`,
+async function getFollowCountsForUser(
+  userId: string
+): Promise<{ followersCount: number; followingCount: number }> {
+  const result = await query<{
+    followers_count: number;
+    following_count: number;
+  }>(
+    `SELECT followers_count, following_count
+     FROM users
+     WHERE id = $1`,
     [userId]
   );
-  return Number(result.rows[0]?.total ?? 0);
+  return {
+    followersCount: Number(result.rows[0]?.followers_count ?? 0),
+    followingCount: Number(result.rows[0]?.following_count ?? 0),
+  };
 }
 
 export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
@@ -228,9 +231,10 @@ export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
     throw new AppError("User not found", 404, "USER_NOT_FOUND");
   }
 
+  const counts = await getFollowCountsForUser(user.id);
   return {
     ...mapOwnProfile(user),
-    mutualCount: await getMutualCountForUser(user.id),
+    ...counts,
   };
 }
 
@@ -376,9 +380,10 @@ export async function updateOwnProfile(
     }
   });
 
+  const counts = await getFollowCountsForUser(updated.id);
   return {
     ...mapOwnProfile(updated),
-    mutualCount: await getMutualCountForUser(updated.id),
+    ...counts,
   };
 }
 
@@ -449,9 +454,10 @@ export async function getUserByUsername(
     throw new AppError("User not found", 404, "USER_NOT_FOUND");
   }
 
+  const counts = await getFollowCountsForUser(user.id);
   return {
     ...mapPublicUser(user, blockMap?.get(user.id), currentUserId),
-    mutualCount: await getMutualCountForUser(user.id),
+    ...counts,
   };
 }
 

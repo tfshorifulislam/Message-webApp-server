@@ -17,10 +17,10 @@ export interface PublicUser {
   bio: string;
   online: boolean;
   lastSeen: string | null;
-  /** Profile owner's accepted-Mutual total. Populated on profile
-   * endpoints only (`GET /users/me`, `PATCH /users/me`,
-   * `GET /users/:username`); absent on search/contacts/list payloads. */
-  mutualCount?: number;
+  /** Profile owner's follower and following counts. Populated on profile
+   * endpoints (`GET /users/me`, `PATCH /users/me`, `GET /users/:username`). */
+  followersCount?: number;
+  followingCount?: number;
   /** Effective Verified Profile status: true only while the paid monthly
    * subscription is active (`users.verified_until` in the future,
    * backend time). Expired subscriptions always read false. */
