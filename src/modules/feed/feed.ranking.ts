@@ -10,6 +10,8 @@
 export const FEED_RANKING_WEIGHTS = {
   /** Flat boost for posts authored by mutual friends. */
   mutual: 40,
+  /** Boost for posts from Spaces the viewer currently belongs to. */
+  joinedSpace: 26,
   /** Points per matched explicit interest (capped). */
   explicitInterestMatch: 25,
   explicitInterestMatchCap: 2,
@@ -17,12 +19,18 @@ export const FEED_RANKING_WEIGHTS = {
   learnedTopicMatch: 12,
   /** Distinct weighted learned-term matches needed for the full boost. */
   learnedTopicMatchesForFullBoost: 2,
+  /** Penalty per matched negative-feedback topic (capped). */
+  negativeTopicPenalty: 10,
+  negativeTopicPenaltyCap: 20,
   /** Points per past reaction to the author (capped). */
   authorInteraction: 6,
   authorInteractionCap: 5,
   /** Points per past comment on the author's posts (capped). */
   authorCommentInteraction: 9,
   authorCommentInteractionCap: 4,
+  /** Points per past reaction/comment in the post's Space (capped). */
+  spaceInteraction: 5,
+  spaceInteractionCap: 4,
   /** Points per distinct mutual friend who reacted to / commented on the post (capped). */
   mutualEngagement: 8,
   mutualEngagementCap: 3,
@@ -31,6 +39,10 @@ export const FEED_RANKING_WEIGHTS = {
    * never interacted with, so relevant new creators can be discovered.
    */
   discoveryRelevance: 5,
+  /** Small boost for fresh low-engagement posts from emerging/new creators. */
+  emergingCreatorBoost: 4,
+  /** Gentle penalty for posts already seen in a prior session without engagement. */
+  viewedPenalty: 6,
   /** Penalty for posts by authors the viewer has explicitly reported. */
   reportedAuthorPenalty: 40,
   /** Scaled by log1p(reactionCount) / log1p(engagementQualityScale). */
@@ -41,22 +53,27 @@ export const FEED_RANKING_WEIGHTS = {
   recencyHalfLifeHours: 8,
   /**
    * Diversity penalties applied by diversifyRankedEntries: each additional
-   * post by the same author (or of the same type) already placed higher in
-   * the ranking lowers this post's score, interleaving creators and types
-   * instead of stacking one author's posts consecutively.
+   * post by the same author, Space, or type already placed higher in the
+   * ranking lowers this post's score, interleaving creators, Spaces, and
+   * media types instead of stacking one author or Space consecutively.
    */
   sameAuthorPenaltyPerPost: 4,
   sameAuthorPenaltyCap: 20,
+  sameSpacePenaltyPerPost: 4,
+  sameSpacePenaltyCap: 20,
   sameTypePenaltyPerPost: 1,
   sameTypePenaltyCap: 10,
   /** Controlled per-session score variation across refresh operations. */
   refreshVariation: 7.5,
-  /** Max score gap tolerated to break consecutive posts from the same author. */
+  /** Max score gap tolerated to break consecutive posts from the same author or Space. */
   authorStreakBreakMaxGap: 25,
+  spaceStreakBreakMaxGap: 18,
 } as const;
 
 export interface FeedCandidateSignals {
   isMutual: boolean;
+  /** True when the post belongs to a Space the viewer currently joined. */
+  isJoinedSpace?: boolean;
   /** First matched explicit interest, if any. */
   explicitInterestMatch: string | null;
   /** Number of matched explicit interests (before capping). */
@@ -68,10 +85,22 @@ export interface FeedCandidateSignals {
    * hasLearnedTopicMatch (one match) when omitted by older callers.
    */
   learnedTopicMatchStrength?: number;
+  /** Graded negative-feedback topic match strength. */
+  negativeTopicMatchStrength?: number;
   /** How many statuses by this author the viewer reacted to in the past. */
   authorInteractionCount: number;
   /** How many statuses by this author the viewer commented on (decayed). */
   authorCommentCount?: number;
+  /** How many statuses in this Space the viewer reacted/commented on (decayed). */
+  spaceInteractionCount?: number;
+  /** Explicit user feedback adjustment for this author (+ for show_more, - for show_less/not_interested). */
+  authorFeedbackScore?: number;
+  /** Explicit user feedback adjustment for this Space. */
+  spaceFeedbackScore?: number;
+  /** True when the viewer already saw this post in a prior session without engaging. */
+  isPreviouslyViewed?: boolean;
+  /** True when this is a fresh low-engagement post from an emerging/unfollowed creator. */
+  isEmergingCreator?: boolean;
   /** Distinct mutual friends who reacted to or commented on this post. */
   mutualEngagementCount?: number;
   /** True when the viewer has reported this author. */
@@ -101,6 +130,10 @@ export function scoreFeedCandidate(signals: FeedCandidateSignals): number {
     score += w.mutual;
   }
 
+  if (signals.isJoinedSpace) {
+    score += w.joinedSpace;
+  }
+
   score +=
     w.explicitInterestMatch *
     Math.min(signals.explicitInterestMatchCount, w.explicitInterestMatchCap);
@@ -114,6 +147,14 @@ export function scoreFeedCandidate(signals: FeedCandidateSignals): number {
       Math.min(1, learnedMatches / w.learnedTopicMatchesForFullBoost);
   }
 
+  const negativeTopicMatches = signals.negativeTopicMatchStrength ?? 0;
+  if (negativeTopicMatches > 0) {
+    score -= Math.min(
+      w.negativeTopicPenaltyCap,
+      negativeTopicMatches * w.negativeTopicPenalty
+    );
+  }
+
   const authorComments = signals.authorCommentCount ?? 0;
   score +=
     w.authorInteraction *
@@ -123,13 +164,22 @@ export function scoreFeedCandidate(signals: FeedCandidateSignals): number {
     Math.min(authorComments, w.authorCommentInteractionCap);
 
   score +=
+    w.spaceInteraction *
+    Math.min(signals.spaceInteractionCount ?? 0, w.spaceInteractionCap);
+
+  score += signals.authorFeedbackScore ?? 0;
+  score += signals.spaceFeedbackScore ?? 0;
+
+  score +=
     w.mutualEngagement *
     Math.min(signals.mutualEngagementCount ?? 0, w.mutualEngagementCap);
 
   // Relevant content from a never-interacted-with creator gets a small
   // discovery boost; established affinity above still wins on its own.
   if (
-    (signals.explicitInterestMatchCount > 0 || learnedMatches > 0) &&
+    (signals.explicitInterestMatchCount > 0 ||
+      learnedMatches > 0 ||
+      signals.isJoinedSpace) &&
     signals.authorInteractionCount === 0 &&
     authorComments === 0
   ) {
@@ -138,6 +188,10 @@ export function scoreFeedCandidate(signals: FeedCandidateSignals): number {
 
   if (signals.isReportedAuthor) {
     score -= w.reportedAuthorPenalty;
+  }
+
+  if (signals.isPreviouslyViewed) {
+    score -= w.viewedPenalty;
   }
 
   const engagementScale = Math.log1p(w.engagementQualityScale);
@@ -150,6 +204,12 @@ export function scoreFeedCandidate(signals: FeedCandidateSignals): number {
     Math.min(1, Math.log1p(effectiveEngagement) / engagementScale) *
     w.engagementQuality;
   score += engagement;
+
+  // Give fresh low-engagement posts from unfollowed/new creators a fair
+  // chance in discovery so popularity alone does not dominate.
+  if (signals.isEmergingCreator) {
+    score += w.emergingCreatorBoost;
+  }
 
   // Recency is quantized to whole hours so a candidate's score is stable
   // across consecutive paginated requests. A continuously decaying score
@@ -166,6 +226,13 @@ export function classifyFeedCandidate(
 ): FeedClassification {
   if (signals.isMutual) {
     return { feedSource: "mutual" };
+  }
+
+  if (signals.isJoinedSpace) {
+    return {
+      feedSource: "recommended",
+      recommendationReason: "From a Space you joined",
+    };
   }
 
   if (signals.explicitInterestMatch) {
@@ -233,18 +300,19 @@ export interface DiversifiableEntry {
   createdAtMs: number;
   id: string;
   authorId: string;
+  spaceId?: string | null;
   type: string;
 }
 
 /**
- * Applies diminishing same-author / same-type penalties based on each
- * entry's rank among the base-scored candidates. The first post by an
- * author (and of a type) keeps its score; each later one is penalized a
+ * Applies diminishing same-author / same-Space / same-type penalties based on
+ * each entry's rank among the base-scored candidates. The first post by an
+ * author (or Space, or type) keeps its score; each later one is penalized a
  * little more (capped), so sorting by the adjusted score interleaves
- * creators and media types instead of stacking one author's posts
- * consecutively. Because the penalty depends only on the candidate set
- * (not on page boundaries), the adjusted score can safely be stored in
- * the existing (score, createdAtMs, id) cursor: pagination order is the
+ * creators, Spaces, and media types instead of stacking one author or Space
+ * consecutively. Because the penalty depends only on the candidate set (not
+ * on page boundaries), the adjusted score can safely be stored in the
+ * existing (score, createdAtMs, id) cursor: pagination order is the
  * adjusted-score order on every request.
  */
 export interface DiversifyOptions {
@@ -258,13 +326,19 @@ export function diversifyRankedEntries<T extends DiversifiableEntry>(
   const w = FEED_RANKING_WEIGHTS;
   const sorted = [...entries].sort(compareRankedCandidates);
   const authorSeen = new Map<string, number>();
+  const spaceSeen = new Map<string, number>();
   const typeSeen = new Map<string, number>();
   const disableTypePenalty = options?.disableTypePenalty ?? false;
 
   return sorted.map((entry) => {
     const authorRank = authorSeen.get(entry.authorId) ?? 0;
+    const spaceKey = entry.spaceId ?? null;
+    const spaceRank = spaceKey ? (spaceSeen.get(spaceKey) ?? 0) : 0;
     const typeRank = disableTypePenalty ? 0 : (typeSeen.get(entry.type) ?? 0);
     authorSeen.set(entry.authorId, authorRank + 1);
+    if (spaceKey) {
+      spaceSeen.set(spaceKey, spaceRank + 1);
+    }
     if (!disableTypePenalty) {
       typeSeen.set(entry.type, typeRank + 1);
     }
@@ -272,8 +346,12 @@ export function diversifyRankedEntries<T extends DiversifiableEntry>(
     const typePenalty = disableTypePenalty
       ? 0
       : Math.min(w.sameTypePenaltyCap, w.sameTypePenaltyPerPost * typeRank);
+    const spacePenalty = spaceKey
+      ? Math.min(w.sameSpacePenaltyCap, w.sameSpacePenaltyPerPost * spaceRank)
+      : 0;
     const penalty =
       Math.min(w.sameAuthorPenaltyCap, w.sameAuthorPenaltyPerPost * authorRank) +
+      spacePenalty +
       typePenalty;
     if (penalty === 0) return entry;
     return { ...entry, score: round6(entry.score - penalty) };
@@ -337,15 +415,28 @@ export function applyRefreshSessionRanking<T extends DiversifiableEntry>(
   const remaining = [...diversified];
   const placed: T[] = [];
   let lastAuthorId: string | null = null;
+  let lastSpaceId: string | null = null;
 
   while (remaining.length > 0) {
     let chosenIndex = 0;
-    if (lastAuthorId !== null && remaining[0].authorId === lastAuthorId) {
-      const topScore = remaining[0].score;
+    const head = remaining[0];
+    const repeatsAuthor = lastAuthorId !== null && head.authorId === lastAuthorId;
+    const repeatsSpace =
+      lastSpaceId !== null &&
+      head.spaceId !== null &&
+      head.spaceId !== undefined &&
+      head.spaceId === lastSpaceId;
+
+    if (repeatsAuthor || repeatsSpace) {
+      const topScore = head.score;
+      const gapLimit = repeatsAuthor
+        ? maxStreakBreakGap
+        : w.spaceStreakBreakMaxGap;
       const altIdx = remaining.findIndex(
         (candidate) =>
-          candidate.authorId !== lastAuthorId &&
-          topScore - candidate.score <= maxStreakBreakGap
+          (lastAuthorId === null || candidate.authorId !== lastAuthorId) &&
+          (lastSpaceId === null || candidate.spaceId !== lastSpaceId) &&
+          topScore - candidate.score <= gapLimit
       );
       if (altIdx > 0) {
         chosenIndex = altIdx;
@@ -354,6 +445,7 @@ export function applyRefreshSessionRanking<T extends DiversifiableEntry>(
     const [picked] = remaining.splice(chosenIndex, 1);
     placed.push(picked);
     lastAuthorId = picked.authorId;
+    lastSpaceId = picked.spaceId ?? null;
   }
 
   let prevScore = Number.POSITIVE_INFINITY;
@@ -408,6 +500,8 @@ export function normalizeTopics(
 export interface StatusTopicSource {
   type: string;
   textContent: string | null;
+  spaceName?: string | null;
+  spaceDescription?: string | null;
 }
 
 export interface ExtractedTopics {
@@ -432,8 +526,16 @@ export function extractStatusTopics(source: StatusTopicSource): ExtractedTopics 
     if (normalized) phrases.add(normalized);
   };
   addPhrase(source.type);
+  addPhrase(source.spaceName);
 
-  const text = (source.textContent ?? "").toLowerCase().slice(0, MAX_TEXT_TOPIC_CHARS);
+  const combinedText = [
+    source.textContent ?? "",
+    source.spaceName ?? "",
+    source.spaceDescription ?? "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const text = combinedText.toLowerCase().slice(0, MAX_TEXT_TOPIC_CHARS);
   const tokens = new Set<string>();
   const hashtags = new Set<string>();
   const hashtagPattern = /#([\p{L}\p{N}_-]+)/gu;
@@ -589,4 +691,13 @@ export function countLearnedTopicMatches(
     }
   }
   return total;
+}
+
+/**
+ * Extracts up to 15 compact topic terms from a post for storing on
+ * feed_feedback rows without re-reading or re-tokenizing on every feed load.
+ */
+export function extractFeedbackTopics(source: StatusTopicSource): string[] {
+  const topics = extractStatusTopics(source);
+  return [...learnedWeightedTerms(topics).keys()].slice(0, 15);
 }

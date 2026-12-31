@@ -6,6 +6,7 @@ import {
   fetchSponsoredCandidates,
   SPONSORED_PER_PAGE,
 } from "../ads/ads.service";
+type SponsoredCandidate = Awaited<ReturnType<typeof fetchSponsoredCandidates>>[number];
 import {
   applyPendingLoveOverlay,
   mapAndSignStatusRow,
@@ -13,15 +14,16 @@ import {
   StatusRow,
 } from "../statuses/statuses.service";
 import { attachMentionsToStatuses } from "../statuses/mentions.helper";
-import { attachSpaceToStatuses } from "../spaces/spaces.helper";
 import { attachPollsToStatuses } from "../polls/polls.helper";
 import { fetchHomeFeedReposts } from "../statuses/reposts.helper";
+import { MAX_FEED_LIMIT } from "./feed.validation";
 import type { StatusType } from "../statuses/statuses.types";
 import {
   applyRefreshSessionRanking,
   classifyFeedCandidate,
   compareRankedCandidates,
   countLearnedTopicMatches,
+  extractFeedbackTopics,
   extractStatusTopics,
   findTopicMatches,
   FeedCandidateSignals,
@@ -34,6 +36,8 @@ import {
   topicsIntersectTerms,
 } from "./feed.ranking";
 import {
+  FeedFeedbackResult,
+  FeedFeedbackType,
   FeedItem,
   FeedPage,
   FeedPreferences,
@@ -55,17 +59,26 @@ import {
  */
 
 export const MUTUAL_CANDIDATE_LIMIT = 150;
+export const SPACE_CANDIDATE_LIMIT = 120;
 export const PUBLIC_CANDIDATE_LIMIT = 200;
 export const VIEWER_HISTORY_LIMIT = 500;
 export const COMMENT_HISTORY_LIMIT = 250;
 export const VIEW_HISTORY_LIMIT = 250;
+export const FEEDBACK_HISTORY_LIMIT = 200;
+export const IMPRESSION_PENALTY_LIMIT = 200;
 
 /** Half-life (days) for recency decay of like/comment/view affinity. */
 const AFFINITY_HALF_LIFE_DAYS = 30;
 /** Relative weight of each interaction kind when learning interests. */
 const HISTORY_KIND_WEIGHTS = { like: 1, comment: 1.5 } as const;
 
-type FeedCandidateRow = StatusRow & { is_mutual: boolean };
+type FeedCandidateRow = StatusRow & {
+  is_mutual: boolean;
+  is_joined_space?: boolean;
+  space_id?: string | null;
+  space_name?: string | null;
+  space_description?: string | null;
+};
 
 interface RankedEntry {
   row: FeedCandidateRow;
@@ -76,6 +89,7 @@ interface RankedEntry {
   createdAtMs: number;
   id: string;
   authorId: string;
+  spaceId?: string | null;
   type: string;
 }
 
@@ -296,6 +310,7 @@ const CANDIDATE_BASE_COLUMNS = `
   s.audio_duration_seconds,
   s.audio_waveform,
   s.visibility,
+  s.space_id,
   s.created_at,
   u.name AS author_name,
   u.username AS author_username,
@@ -320,12 +335,20 @@ const STATUS_SELECT_COLUMNS = `${CANDIDATE_BASE_COLUMNS},
     WHERE rp2.status_id = s.id AND rp2.user_id = $1::uuid
   )) AS reposted_by_me`;
 
-/** Eligibility shared by feed candidates and hide checks. */
+/** Eligibility shared by feed candidates and hide/feedback checks. */
 const FEED_ELIGIBILITY = `
   s.deleted_at IS NULL
   AND s.visibility = 'public'
+  AND (s.expires_at IS NULL OR s.expires_at > NOW())
   AND (s.type <> 'video' OR s.video_url IS NOT NULL)
   AND u.is_active = TRUE
+  AND (
+    COALESCE((u.privacy_settings->>'privateAccount')::boolean, FALSE) = FALSE
+    OR ($1::uuid IS NOT NULL AND EXISTS (
+      SELECT 1 FROM user_follows uf_priv
+      WHERE uf_priv.follower_id = $1::uuid AND uf_priv.following_id = s.user_id
+    ))
+  )
   AND ($1::uuid IS NULL OR NOT EXISTS (
     SELECT 1 FROM user_relationships ur
     WHERE ur.status = 'blocked'
@@ -359,6 +382,7 @@ async function fetchFeedCandidates(
   const params: Array<string | number | Date> = [
     userId,
     MUTUAL_CANDIDATE_LIMIT,
+    SPACE_CANDIDATE_LIMIT,
     PUBLIC_CANDIDATE_LIMIT,
   ];
   const typeCondition = type ? `AND s.type = $${params.push(type)}` : "";
@@ -372,12 +396,24 @@ async function fetchFeedCandidates(
       SELECT uf.following_id AS author_id
       FROM user_follows uf
       WHERE uf.follower_id = $1
+    ),
+    joined_spaces AS (
+      SELECT sm.space_id
+      FROM space_memberships sm
+      WHERE sm.user_id = $1
     )
     SELECT * FROM (
       (
-        SELECT ${CANDIDATE_BASE_COLUMNS}, TRUE AS is_mutual
+        SELECT ${CANDIDATE_BASE_COLUMNS},
+          TRUE AS is_mutual,
+          (s.space_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM joined_spaces js WHERE js.space_id = s.space_id
+          )) AS is_joined_space,
+          sp.name AS space_name,
+          sp.description AS space_description
         FROM user_statuses s
         JOIN users u ON u.id = s.user_id
+        LEFT JOIN spaces sp ON sp.id = s.space_id
         WHERE ${FEED_ELIGIBILITY}
           AND s.user_id <> $1
           AND s.user_id IN (SELECT author_id FROM mutual_authors)
@@ -390,11 +426,17 @@ async function fetchFeedCandidates(
       )
       UNION ALL
       (
-        SELECT ${CANDIDATE_BASE_COLUMNS}, FALSE AS is_mutual
+        SELECT ${CANDIDATE_BASE_COLUMNS},
+          FALSE AS is_mutual,
+          TRUE AS is_joined_space,
+          sp.name AS space_name,
+          sp.description AS space_description
         FROM user_statuses s
         JOIN users u ON u.id = s.user_id
+        JOIN spaces sp ON sp.id = s.space_id
         WHERE ${FEED_ELIGIBILITY}
           AND s.user_id <> $1
+          AND s.space_id IN (SELECT space_id FROM joined_spaces)
           AND NOT EXISTS (SELECT 1 FROM mutual_authors ma WHERE ma.author_id = s.user_id)
           ${FEED_NOT_HIDDEN}
           ${FEED_NOT_LIVE_CAMPAIGN}
@@ -402,6 +444,30 @@ async function fetchFeedCandidates(
           ${anchorCondition}
         ORDER BY s.created_at DESC
         LIMIT $3
+      )
+      UNION ALL
+      (
+        SELECT ${CANDIDATE_BASE_COLUMNS},
+          FALSE AS is_mutual,
+          FALSE AS is_joined_space,
+          sp.name AS space_name,
+          sp.description AS space_description
+        FROM user_statuses s
+        JOIN users u ON u.id = s.user_id
+        LEFT JOIN spaces sp ON sp.id = s.space_id
+        WHERE ${FEED_ELIGIBILITY}
+          AND s.user_id <> $1
+          AND NOT EXISTS (SELECT 1 FROM mutual_authors ma WHERE ma.author_id = s.user_id)
+          AND (
+            s.space_id IS NULL
+            OR NOT EXISTS (SELECT 1 FROM joined_spaces js WHERE js.space_id = s.space_id)
+          )
+          ${FEED_NOT_HIDDEN}
+          ${FEED_NOT_LIVE_CAMPAIGN}
+          ${typeCondition}
+          ${anchorCondition}
+        ORDER BY s.created_at DESC
+        LIMIT $4
       )
     ) AS candidates`,
     params
@@ -418,9 +484,11 @@ async function fetchStatusesByIds(
   const params: Array<string | string[]> = [userId, ids];
   const typeCondition = type ? `AND s.type = $${params.push(type)}` : "";
   const res = await query<StatusRow>(
-    `SELECT ${STATUS_SELECT_COLUMNS}
+    `SELECT ${STATUS_SELECT_COLUMNS},
+       sp.name AS space_name
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
+     LEFT JOIN spaces sp ON sp.id = s.space_id
      WHERE s.id = ANY($2::uuid[])
        AND ${FEED_ELIGIBILITY}
        AND s.user_id <> $1
@@ -462,9 +530,11 @@ async function fetchTailCandidates(
   const limitParam = params.push(options.limit);
 
   const res = await query<StatusRow>(
-    `SELECT ${STATUS_SELECT_COLUMNS}
+    `SELECT ${STATUS_SELECT_COLUMNS},
+       sp.name AS space_name
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
+     LEFT JOIN spaces sp ON sp.id = s.space_id
      WHERE ${FEED_ELIGIBILITY}
        AND s.user_id <> $1
        AND s.created_at <= $2
@@ -602,10 +672,12 @@ async function appendServedSponsoredIds(
 
 interface ViewerHistoryRow {
   author_id: string;
+  space_id: string | null;
   kind: "like" | "comment";
   interacted_at: Date;
   type: string;
   text_content: string | null;
+  space_name: string | null;
 }
 
 interface ViewerHistory {
@@ -613,6 +685,7 @@ interface ViewerHistory {
   authorAffinity: Map<string, number>;
   authorLikeAffinity: Map<string, number>;
   authorCommentAffinity: Map<string, number>;
+  spaceAffinity: Map<string, number>;
   learnedTerms: Set<string>;
   learnedMultiWordTerms: string[];
   learnedTermWeights: Map<string, number>;
@@ -622,60 +695,182 @@ interface ViewerHistory {
  * Bounded slices of the viewer's existing interaction history: recent
  * reactions and comments (deleted comments excluded). Each interaction decays with a 30-day half-life so
  * recent behavior gradually outweighs old behavior, and contributes
- * kind-weighted terms (hashtags, music phrases, content words) to the
- * learned interest profile. Interactions the viewer merely did not have
- * (no row in any slice) never penalize anyone: there is no impression
- * data to infer ignores from.
+ * kind-weighted terms (hashtags, Space names, content words) to the
+ * learned interest profile.
  */
-async function fetchViewerHistory(userId: string): Promise<ViewerHistory> {
-  const res = await query<ViewerHistoryRow>(
-    `WITH interactions AS (
-       (SELECT s.user_id AS author_id, 'like' AS kind, sr.created_at AS interacted_at,
-               s.type, s.text_content
-        FROM status_reactions sr
-        JOIN user_statuses s ON s.id = sr.status_id
-        WHERE sr.user_id = $1
-        ORDER BY sr.created_at DESC
-        LIMIT $2)
-       UNION ALL
-       (SELECT s.user_id, 'comment', pc.created_at,
-               s.type, s.text_content
-        FROM post_comments pc
-        JOIN user_statuses s ON s.id = pc.post_id
-        WHERE pc.user_id = $1 AND pc.deleted_at IS NULL
-        ORDER BY pc.created_at DESC
-        LIMIT $3)
-     )
-     SELECT author_id, kind, interacted_at, type, text_content
-     FROM interactions`,
-    [userId, VIEWER_HISTORY_LIMIT, COMMENT_HISTORY_LIMIT]
+/**
+ * Loads bounded viewer interaction history (likes/comments), explicit feedback,
+ * and un-engaged impressions in ONE SQL statement (4 indexed UNION ALL branches)
+ * to minimize Neon round-trips and concurrent pool connection pressure.
+ */
+async function fetchViewerSignals(userId: string): Promise<{
+  history: ViewerHistory;
+  feedback: ViewerFeedbackSignals;
+}> {
+  const res = await query<{
+    row_kind: "like" | "comment" | "feedback" | "impression";
+    status_id: string | null;
+    author_id: string | null;
+    space_id: string | null;
+    type: StatusType | null;
+    text_content: string | null;
+    space_name: string | null;
+    feedback_type: FeedFeedbackType | null;
+    topics: string[] | null;
+    interacted_at: Date;
+  }>(
+    `(SELECT 'like'::text AS row_kind,
+             sr.status_id,
+             s.user_id AS author_id,
+             s.space_id,
+             s.type,
+             s.text_content,
+             sp.name AS space_name,
+             NULL::varchar AS feedback_type,
+             NULL::text[] AS topics,
+             sr.created_at AS interacted_at
+      FROM status_reactions sr
+      JOIN user_statuses s ON s.id = sr.status_id
+      LEFT JOIN spaces sp ON sp.id = s.space_id
+      WHERE sr.user_id = $1
+      ORDER BY sr.created_at DESC
+      LIMIT $2)
+     UNION ALL
+     (SELECT 'comment'::text AS row_kind,
+             pc.post_id AS status_id,
+             s.user_id AS author_id,
+             s.space_id,
+             s.type,
+             s.text_content,
+             sp.name AS space_name,
+             NULL::varchar AS feedback_type,
+             NULL::text[] AS topics,
+             pc.created_at AS interacted_at
+      FROM post_comments pc
+      JOIN user_statuses s ON s.id = pc.post_id
+      LEFT JOIN spaces sp ON sp.id = s.space_id
+      WHERE pc.user_id = $1 AND pc.deleted_at IS NULL
+      ORDER BY pc.created_at DESC
+      LIMIT $3)
+     UNION ALL
+     (SELECT 'feedback'::text AS row_kind,
+             ff.status_id,
+             ff.author_id,
+             ff.space_id,
+             NULL::varchar AS type,
+             NULL::text AS text_content,
+             NULL::text AS space_name,
+             ff.feedback_type,
+             ff.topics,
+             ff.created_at AS interacted_at
+      FROM feed_feedback ff
+      WHERE ff.user_id = $1
+      ORDER BY ff.created_at DESC
+      LIMIT $4)
+     UNION ALL
+     (SELECT 'impression'::text AS row_kind,
+             fi.status_id,
+             NULL::uuid AS author_id,
+             NULL::uuid AS space_id,
+             NULL::varchar AS type,
+             NULL::text AS text_content,
+             NULL::text AS space_name,
+             NULL::varchar AS feedback_type,
+             NULL::text[] AS topics,
+             fi.impressed_at AS interacted_at
+      FROM feed_impressions fi
+      WHERE fi.user_id = $1
+        AND NOT EXISTS (
+          SELECT 1 FROM status_reactions sr
+          WHERE sr.status_id = fi.status_id AND sr.user_id = $1
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM post_comments pc
+          WHERE pc.post_id = fi.status_id AND pc.user_id = $1 AND pc.deleted_at IS NULL
+        )
+      ORDER BY fi.impressed_at DESC
+      LIMIT $5)`,
+    [
+      userId,
+      VIEWER_HISTORY_LIMIT,
+      COMMENT_HISTORY_LIMIT,
+      FEEDBACK_HISTORY_LIMIT,
+      IMPRESSION_PENALTY_LIMIT,
+    ]
   );
 
   const authorAffinity = new Map<string, number>();
   const authorLikeAffinity = new Map<string, number>();
   const authorCommentAffinity = new Map<string, number>();
+  const spaceAffinity = new Map<string, number>();
   const learnedTermWeights = new Map<string, number>();
+
+  const authorFeedbackScore = new Map<string, number>();
+  const spaceFeedbackScore = new Map<string, number>();
+  const positiveTermWeights = new Map<string, number>();
+  const negativeTermWeights = new Map<string, number>();
+  const viewedPostIds = new Set<string>();
   const nowMs = Date.now();
 
-  const addAffinity = (map: Map<string, number>, authorId: string, value: number) => {
-    map.set(authorId, (map.get(authorId) ?? 0) + value);
+  const addAffinity = (map: Map<string, number>, key: string, value: number) => {
+    map.set(key, (map.get(key) ?? 0) + value);
   };
 
   for (const row of res?.rows ?? []) {
+    if (row.row_kind === "impression") {
+      if (row.status_id) viewedPostIds.add(row.status_id);
+      continue;
+    }
+
     const ageDays = Math.max(
       0,
       (nowMs - new Date(row.interacted_at).getTime()) / 86_400_000
     );
     const decay = Math.pow(0.5, ageDays / AFFINITY_HALF_LIFE_DAYS);
-    const kindWeight = HISTORY_KIND_WEIGHTS[row.kind];
 
-    if (row.kind === "like") addAffinity(authorLikeAffinity, row.author_id, decay);
+    if (row.row_kind === "feedback") {
+      if (!row.feedback_type) continue;
+      if (row.author_id) {
+        const prev = authorFeedbackScore.get(row.author_id) ?? 0;
+        const next = prev + FEEDBACK_AUTHOR_WEIGHTS[row.feedback_type] * decay;
+        authorFeedbackScore.set(row.author_id, Math.max(-35, Math.min(24, next)));
+      }
+      if (row.space_id) {
+        const prev = spaceFeedbackScore.get(row.space_id) ?? 0;
+        const next = prev + FEEDBACK_SPACE_WEIGHTS[row.feedback_type] * decay;
+        spaceFeedbackScore.set(row.space_id, Math.max(-24, Math.min(18, next)));
+      }
+      for (const rawTopic of row.topics ?? []) {
+        const topic = rawTopic.trim().toLowerCase();
+        if (!topic) continue;
+        if (row.feedback_type === "show_more") {
+          positiveTermWeights.set(
+            topic,
+            (positiveTermWeights.get(topic) ?? 0) + 1.5 * decay
+          );
+        } else {
+          negativeTermWeights.set(
+            topic,
+            (negativeTermWeights.get(topic) ?? 0) + 1.2 * decay
+          );
+        }
+      }
+      continue;
+    }
+
+    if (!row.author_id || !row.type) continue;
+    const kindWeight = HISTORY_KIND_WEIGHTS[row.row_kind];
+    if (row.row_kind === "like") addAffinity(authorLikeAffinity, row.author_id, decay);
     else addAffinity(authorCommentAffinity, row.author_id, decay);
     addAffinity(authorAffinity, row.author_id, decay * kindWeight);
+    if (row.space_id) {
+      addAffinity(spaceAffinity, row.space_id, decay * kindWeight);
+    }
 
     const topics = extractStatusTopics({
       type: row.type,
       textContent: row.text_content,
+      spaceName: row.space_name,
     });
     for (const [term, factor] of learnedWeightedTerms(topics)) {
       learnedTermWeights.set(
@@ -691,13 +886,64 @@ async function fetchViewerHistory(userId: string): Promise<ViewerHistory> {
   );
 
   return {
-    authorAffinity,
-    authorLikeAffinity,
-    authorCommentAffinity,
-    learnedTerms,
-    learnedMultiWordTerms,
-    learnedTermWeights,
+    history: {
+      authorAffinity,
+      authorLikeAffinity,
+      authorCommentAffinity,
+      spaceAffinity,
+      learnedTerms,
+      learnedMultiWordTerms,
+      learnedTermWeights,
+    },
+    feedback: {
+      authorFeedbackScore,
+      spaceFeedbackScore,
+      positiveTermWeights,
+      negativeTermWeights,
+      negativeMultiWordTerms: [...negativeTermWeights.keys()].filter((t) =>
+        t.includes(" ")
+      ),
+      viewedPostIds,
+    },
   };
+}
+
+interface ViewerFeedbackSignals {
+  authorFeedbackScore: Map<string, number>;
+  spaceFeedbackScore: Map<string, number>;
+  positiveTermWeights: Map<string, number>;
+  negativeTermWeights: Map<string, number>;
+  negativeMultiWordTerms: string[];
+  viewedPostIds: Set<string>;
+}
+
+const FEEDBACK_AUTHOR_WEIGHTS: Record<FeedFeedbackType, number> = {
+  show_more: 12,
+  show_less: -16,
+  not_interested: -22,
+};
+
+const FEEDBACK_SPACE_WEIGHTS: Record<FeedFeedbackType, number> = {
+  show_more: 8,
+  show_less: -12,
+  not_interested: -15,
+};
+
+async function recordFeedImpressions(
+  userId: string,
+  statusIds: string[]
+): Promise<void> {
+  if (statusIds.length === 0) return;
+  try {
+    await query(
+      `INSERT INTO feed_impressions (user_id, status_id)
+       SELECT $1, UNNEST($2::uuid[])
+       ON CONFLICT (user_id, status_id) DO NOTHING`,
+      [userId, statusIds]
+    );
+  } catch {
+    // Non-fatal
+  }
 }
 
 /**
@@ -743,16 +989,38 @@ async function fetchMutualEngagement(
   return engagement;
 }
 
-/** Authors the viewer has explicitly reported (user-level reports). */
-async function fetchReportedAuthorIds(userId: string): Promise<Set<string>> {
-  const res = await query<{ reported_user_id: string }>(
-    `SELECT DISTINCT reported_user_id
-     FROM user_reports
-     WHERE reporter_id = $1
-     LIMIT 500`,
+/**
+ * Fetches feed preferences and reported authors in a single SQL round-trip
+ * to stay well within the per-request query cap on initial feed loads.
+ */
+async function fetchFeedPreferencesAndReportedAuthors(userId: string): Promise<{
+  preferences: FeedPreferences;
+  reportedAuthorIds: Set<string>;
+}> {
+  const res = await query<{
+    interests: string[] | null;
+    excluded_topics: string[] | null;
+    reported_author_ids: string[] | null;
+  }>(
+    `SELECT
+       (SELECT interests FROM feed_preferences WHERE user_id = $1) AS interests,
+       (SELECT excluded_topics FROM feed_preferences WHERE user_id = $1) AS excluded_topics,
+       ARRAY(
+         SELECT DISTINCT reported_user_id
+         FROM user_reports
+         WHERE reporter_id = $1
+         LIMIT 500
+       ) AS reported_author_ids`,
     [userId]
   );
-  return new Set(res.rows.map((row) => row.reported_user_id));
+  const row = res?.rows?.[0];
+  return {
+    preferences: {
+      interests: row?.interests ?? [],
+      excludedTopics: row?.excluded_topics ?? [],
+    },
+    reportedAuthorIds: new Set(row?.reported_author_ids ?? []),
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -771,14 +1039,25 @@ async function pickSponsoredItems(args: {
   organicCandidateIds: string[];
   excludeCampaignIds: string[];
   maxSponsored: number;
+  skipHydration?: boolean;
+  prefetchedCandidates?: SponsoredCandidate[];
 }): Promise<FeedItem[]> {
   if (args.maxSponsored <= 0) return [];
-  const candidates = await fetchSponsoredCandidates(args.userId, {
-    type: args.type,
-    excludeStatusIds: args.organicCandidateIds,
-    excludeCampaignIds: args.excludeCampaignIds,
-    limit: 20,
-  });
+  let candidates: SponsoredCandidate[];
+  if (args.prefetchedCandidates) {
+    const excludeSet = new Set(args.organicCandidateIds);
+    const excludeCampaignSet = new Set(args.excludeCampaignIds);
+    candidates = args.prefetchedCandidates.filter(
+      (c) => !excludeSet.has(c.row.id) && !excludeCampaignSet.has(c.campaignId)
+    );
+  } else {
+    candidates = await fetchSponsoredCandidates(args.userId, {
+      type: args.type,
+      excludeStatusIds: args.organicCandidateIds,
+      excludeCampaignIds: args.excludeCampaignIds,
+      limit: 20,
+    });
+  }
   if (candidates.length === 0) return [];
 
   const scored: Array<{
@@ -835,6 +1114,7 @@ async function pickSponsoredItems(args: {
     }))
   );
   const signedWithLove = await applyPendingLoveOverlay(signedPicked, args.userId);
+  if (args.skipHydration) return signedWithLove;
   return attachMentionsAndPolls(signedWithLove, args.userId);
 }
 
@@ -904,22 +1184,44 @@ async function attachMentionsAndPolls<T extends FeedItem>(
   viewerUserId?: string
 ): Promise<T[]> {
   if (items.length === 0) return items;
-  const [withMentions, withPolls, withSpaces] = await Promise.all([
+  const [withMentions, withPolls] = await Promise.all([
     attachMentionsToStatuses(items),
     attachPollsToStatuses(items, viewerUserId),
-    attachSpaceToStatuses(items),
   ]);
   const pollById = new Map(withPolls.map((item) => [item.id, item.poll]));
-  const spaceById = new Map(withSpaces.map((item) => [item.id, item.space ?? null]));
   return withMentions.map((item) => {
     const poll = pollById.get(item.id);
-    const space = spaceById.get(item.id) ?? null;
     return {
       ...item,
       ...(poll !== undefined ? { poll } : {}),
-      space,
     };
   });
+}
+
+const IN_FLIGHT_FEED_MAX_ENTRIES = 1_000;
+const inFlightFeedRequests = new Map<string, Promise<FeedPage>>();
+
+const MAX_CONCURRENT_FEED_EXECUTIONS = Math.max(
+  1,
+  Number.parseInt(process.env.FEED_MAX_CONCURRENT_EXECUTIONS ?? "10", 10) || 10
+);
+let activeFeedExecutions = 0;
+const feedExecutionWaiters: Array<() => void> = [];
+
+async function withFeedConcurrencySlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeFeedExecutions >= MAX_CONCURRENT_FEED_EXECUTIONS) {
+    await new Promise<void>((resolve) => {
+      feedExecutionWaiters.push(resolve);
+    });
+  }
+  activeFeedExecutions += 1;
+  try {
+    return await fn();
+  } finally {
+    activeFeedExecutions = Math.max(0, activeFeedExecutions - 1);
+    const next = feedExecutionWaiters.shift();
+    if (next) next();
+  }
 }
 
 function mergeSponsoredIntoOrganic(
@@ -945,22 +1247,39 @@ export async function getPersonalizedFeed(
     surface?: "feed" | "reels";
   }
 ): Promise<FeedPage> {
-  const { limit } = options;
+  const limit = Math.max(
+    1,
+    Math.min(MAX_FEED_LIMIT, Math.floor(Number(options.limit) || 20))
+  );
   const feedSurface =
     options.surface === "reels"
       ? "reels"
       : options.type
         ? `feed:${options.type}`
         : "feed:all";
-  const cursorPosition = options.cursor
-    ? decodeFeedCursor(options.cursor, { userId, feedSurface })
-    : null;
-  const sessionAnchorMs = cursorPosition?.anchorMs ?? Date.now();
-  const sessionSeed =
-    cursorPosition?.sessionSeed ??
-    (options.seed?.trim() || randomBytes(8).toString("hex"));
+  const normalizedSeed = options.seed?.trim() || undefined;
+  const coalesceKey =
+    options.cursor || normalizedSeed
+      ? `${userId}:${feedSurface}:${limit}:${options.cursor ?? `init:${normalizedSeed}`}`
+      : null;
 
-  return runWithLoveReadConsistency(async () => {
+  if (coalesceKey) {
+    const existing = inFlightFeedRequests.get(coalesceKey);
+    if (existing) {
+      return existing;
+    }
+  }
+
+  const run = withFeedConcurrencySlot(async (): Promise<FeedPage> => {
+    const cursorPosition = options.cursor
+      ? decodeFeedCursor(options.cursor, { userId, feedSurface })
+      : null;
+    const sessionAnchorMs = cursorPosition?.anchorMs ?? Date.now();
+    const sessionSeed =
+      cursorPosition?.sessionSeed ??
+      (normalizedSeed || randomBytes(8).toString("hex"));
+
+    return runWithLoveReadConsistency(async () => {
     const maxSponsored = limit > 1 ? SPONSORED_PER_PAGE : 0;
 
     // ----------------------------------------------------------------
@@ -1067,6 +1386,7 @@ export async function getPersonalizedFeed(
               ),
               excludeCampaignIds: session.servedSponsoredIds,
               maxSponsored: Math.min(maxSponsored, limit - 1),
+              skipHydration: true,
             })
           : [];
 
@@ -1106,27 +1426,27 @@ export async function getPersonalizedFeed(
         }))
       );
       const organicWithLove = await applyPendingLoveOverlay(mapped, userId);
-      const organicItems = await attachMentionsAndPolls(
-        organicWithLove,
-        userId
-      );
+      const merged =
+        organicWithLove.length > 0 && sponsoredItems.length > 0
+          ? mergeSponsoredIntoOrganic(organicWithLove, sponsoredItems)
+          : organicWithLove;
 
-      if (sponsoredItems.length > 0) {
-        const newlyServed = sponsoredItems
-          .map((s) => s.sponsoredCampaignId)
-          .filter((id): id is string => Boolean(id));
-        await appendServedSponsoredIds(
-          userId,
-          feedSurface,
-          sessionSeed,
-          newlyServed
-        );
-      }
+      const newlyServed = sponsoredItems
+        .map((s) => s.sponsoredCampaignId)
+        .filter((id): id is string => Boolean(id));
 
-      const items =
-        organicItems.length > 0 && sponsoredItems.length > 0
-          ? mergeSponsoredIntoOrganic(organicItems, sponsoredItems)
-          : organicItems;
+      const [items] = await Promise.all([
+        attachMentionsAndPolls(merged, userId),
+        newlyServed.length > 0
+          ? appendServedSponsoredIds(userId, feedSurface, sessionSeed, newlyServed)
+          : Promise.resolve(),
+        feedSurface.startsWith("feed") && selectedEntries.length > 0
+          ? recordFeedImpressions(
+              userId,
+              selectedEntries.map((e) => e.row.id)
+            )
+          : Promise.resolve(),
+      ]);
 
       const nextCursor =
         hasMoreOrganic && selectedEntries.length > 0
@@ -1151,17 +1471,50 @@ export async function getPersonalizedFeed(
     // ----------------------------------------------------------------
     // Initial request (no cursor): rank head and persist frozen session
     // ----------------------------------------------------------------
-    const [preferences, reportedAuthorIds, candidates, viewerHistory] =
+    const [
+      { preferences, reportedAuthorIds },
+      candidates,
+      { history: viewerHistory, feedback: feedbackSignals },
+    ] = await Promise.all([
+      fetchFeedPreferencesAndReportedAuthors(userId),
+      fetchFeedCandidates(userId, options.type),
+      fetchViewerSignals(userId),
+    ]);
+    const [mutualEngagement, prefetchedSponsored, rawFeedReposts] =
       await Promise.all([
-        getFeedPreferences(userId),
-        fetchReportedAuthorIds(userId),
-        fetchFeedCandidates(userId, options.type),
-        fetchViewerHistory(userId),
+        fetchMutualEngagement(
+          userId,
+          candidates.map((row) => row.id)
+        ),
+        candidates.length > 0 && maxSponsored > 0
+          ? fetchSponsoredCandidates(userId, {
+              type: options.type,
+              excludeCampaignIds: [],
+              limit: 20,
+            }).catch(() => [] as SponsoredCandidate[])
+          : Promise.resolve([] as SponsoredCandidate[]),
+        feedSurface === "feed:all" && !options.type
+          ? fetchHomeFeedReposts(userId, new Set(), 4, {
+              skipAttachmentHydration: true,
+            }).catch(() => [])
+          : Promise.resolve([] as FeedItem[]),
       ]);
-    const mutualEngagement = await fetchMutualEngagement(
-      userId,
-      candidates.map((row) => row.id)
-    );
+
+    const combinedLearnedWeights = new Map(viewerHistory.learnedTermWeights);
+    for (const [term, weight] of feedbackSignals.positiveTermWeights) {
+      combinedLearnedWeights.set(
+        term,
+        (combinedLearnedWeights.get(term) ?? 0) + weight
+      );
+    }
+    const combinedMultiWordTerms = [
+      ...new Set([
+        ...viewerHistory.learnedMultiWordTerms,
+        ...[...feedbackSignals.positiveTermWeights.keys()].filter((t) =>
+          t.includes(" ")
+        ),
+      ]),
+    ];
 
     const entries: RankedEntry[] = [];
 
@@ -1169,6 +1522,8 @@ export async function getPersonalizedFeed(
       const topics = extractStatusTopics({
         type: row.type,
         textContent: row.text_content,
+        spaceName: row.space_name,
+        spaceDescription: row.space_description,
       });
 
       const isExcluded = preferences.excludedTopics.some((topic) =>
@@ -1180,24 +1535,53 @@ export async function getPersonalizedFeed(
       const createdAtMs = new Date(row.created_at).getTime();
       const learnedTopicMatchStrength = countLearnedTopicMatches(
         topics,
-        viewerHistory.learnedTermWeights,
-        viewerHistory.learnedMultiWordTerms
+        combinedLearnedWeights,
+        combinedMultiWordTerms
       );
+      const negativeTopicMatchStrength = countLearnedTopicMatches(
+        topics,
+        feedbackSignals.negativeTermWeights,
+        feedbackSignals.negativeMultiWordTerms
+      );
+      const spaceId = row.space_id ?? null;
+      const reactionCount = Number(row.reaction_count ?? 0);
+      const commentCount = Number(row.comment_count ?? 0);
+      const ageHours = Math.max(0, (sessionAnchorMs - createdAtMs) / 3_600_000);
+      const authorFeedbackScore =
+        feedbackSignals.authorFeedbackScore.get(row.user_id) ?? 0;
+      const isReportedAuthor = reportedAuthorIds.has(row.user_id);
+      const effectiveEngagement = reactionCount + 2 * commentCount;
       const signals: FeedCandidateSignals = {
         isMutual: Boolean(row.is_mutual),
+        isJoinedSpace: Boolean(row.is_joined_space),
         explicitInterestMatch: explicitMatches[0] ?? null,
         explicitInterestMatchCount: explicitMatches.length,
         hasLearnedTopicMatch: learnedTopicMatchStrength > 0,
         learnedTopicMatchStrength,
+        negativeTopicMatchStrength,
         authorInteractionCount:
           viewerHistory.authorLikeAffinity.get(row.user_id) ?? 0,
         authorCommentCount:
           viewerHistory.authorCommentAffinity.get(row.user_id) ?? 0,
+        spaceInteractionCount: spaceId
+          ? (viewerHistory.spaceAffinity.get(spaceId) ?? 0)
+          : 0,
+        authorFeedbackScore,
+        spaceFeedbackScore: spaceId
+          ? (feedbackSignals.spaceFeedbackScore.get(spaceId) ?? 0)
+          : 0,
+        isPreviouslyViewed: feedbackSignals.viewedPostIds.has(row.id),
+        isEmergingCreator:
+          !row.is_mutual &&
+          !isReportedAuthor &&
+          authorFeedbackScore >= 0 &&
+          effectiveEngagement <= 10 &&
+          ageHours <= 72,
         mutualEngagementCount: mutualEngagement.get(row.id) ?? 0,
-        isReportedAuthor: reportedAuthorIds.has(row.user_id),
-        reactionCount: Number(row.reaction_count ?? 0),
-        commentCount: Number(row.comment_count ?? 0),
-        ageHours: Math.max(0, (sessionAnchorMs - createdAtMs) / 3_600_000),
+        isReportedAuthor,
+        reactionCount,
+        commentCount,
+        ageHours,
       };
 
       const score = scoreFeedCandidate(signals);
@@ -1208,6 +1592,7 @@ export async function getPersonalizedFeed(
         createdAtMs,
         id: row.id,
         authorId: row.user_id,
+        spaceId,
         type: row.type,
         row,
         feedSource: classification.feedSource,
@@ -1241,6 +1626,8 @@ export async function getPersonalizedFeed(
             organicCandidateIds: orderedIds,
             excludeCampaignIds: [],
             maxSponsored: Math.min(maxSponsored, limit - 1),
+            skipHydration: true,
+            prefetchedCandidates: prefetchedSponsored,
           })
         : [];
 
@@ -1249,92 +1636,87 @@ export async function getPersonalizedFeed(
         ? Math.max(1, limit - sponsoredItems.length)
         : 0;
     const page = initialPool.slice(0, organicTake);
-
-    let hasMoreOrganic = ranked.length > page.length;
-    if (
-      !hasMoreOrganic &&
-      page.length > 0 &&
-      candidates.length >= MUTUAL_CANDIDATE_LIMIT
-    ) {
-      hasMoreOrganic = await hasMoreTailCandidates(userId, {
-        type: options.type,
-        anchorMs: effectiveAnchorMs,
-        excludeIds: orderedIds,
-      });
-    }
-
     const seenIds = new Set(page.map((e) => e.id));
-    const [hydratedOrganic, feedReposts] = await Promise.all([
-      (async () => {
-        const [engagementMap, mapped] = await Promise.all([
-          fetchViewerStatusEngagement(userId, page.map((e) => e.id)),
-          Promise.all(
-            page.map(async (entry) => ({
-              ...(await mapAndSignStatusRow(entry.row)),
-              feedSource: entry.feedSource,
-              ...(entry.recommendationReason
-                ? { recommendationReason: entry.recommendationReason }
-                : {}),
-            }))
-          ),
-        ]);
-        const withEngagement = mapped.map((item) => {
-          const eng = engagementMap.get(item.id);
-          return eng
-            ? {
-                ...item,
-                reactedByMe: eng.reactedByMe,
-                savedByMe: eng.savedByMe,
-                repostCount: eng.repostCount,
-                repostedByMe: eng.repostedByMe,
-              }
-            : item;
-        });
-        const organicWithLove = await applyPendingLoveOverlay(
-          withEngagement,
-          userId
-        );
-        return attachMentionsAndPolls(organicWithLove, userId);
-      })(),
-      feedSurface === "feed:all" && !options.type
-        ? fetchHomeFeedReposts(userId, seenIds, 4).catch(() => [])
-        : Promise.resolve([] as FeedItem[]),
-    ]);
-
-    const organicItems =
-      feedReposts.length > 0
-        ? [
-            ...feedReposts.map((item) => ({
-              ...item,
-              feedSource: "mutual" as const,
-            })),
-            ...hydratedOrganic,
-          ]
-        : hydratedOrganic;
-
+    const feedReposts = rawFeedReposts.filter((item) => !seenIds.has(item.id));
     const newlyServedSponsored = sponsoredItems
       .map((s) => s.sponsoredCampaignId)
       .filter((id): id is string => Boolean(id));
 
-    if (hasMoreOrganic) {
-      await saveFeedSession({
-        userId,
-        feedSurface,
-        sessionSeed,
-        anchorMs: effectiveAnchorMs,
-        orderedIds,
-        feedSources: ranked.map((e) => e.feedSource),
-        recommendationReasons: ranked.map(
-          (e) => e.recommendationReason ?? ""
-        ),
-        servedSponsoredIds: newlyServedSponsored,
-      });
-    }
+    const needTailCheck =
+      ranked.length <= page.length &&
+      page.length > 0 &&
+      candidates.length >= MUTUAL_CANDIDATE_LIMIT;
 
-    const items =
-      organicItems.length > 0 && sponsoredItems.length > 0
-        ? mergeSponsoredIntoOrganic(organicItems, sponsoredItems)
-        : organicItems;
+    const preMergedBase: FeedItem[] = [
+      ...feedReposts.map((item) => ({
+        ...item,
+        feedSource: "mutual" as const,
+      })),
+      ...(await Promise.all(
+        page.map(async (entry) => ({
+          ...(await mapAndSignStatusRow(entry.row)),
+          feedSource: entry.feedSource,
+          ...(entry.recommendationReason
+            ? { recommendationReason: entry.recommendationReason }
+            : {}),
+        }))
+      )),
+    ];
+    const preMerged =
+      preMergedBase.length > 0 && sponsoredItems.length > 0
+        ? mergeSponsoredIntoOrganic(preMergedBase, sponsoredItems)
+        : preMergedBase;
+
+    const hasMoreOrganic =
+      ranked.length > page.length ||
+      (needTailCheck
+        ? await hasMoreTailCandidates(userId, {
+            type: options.type,
+            anchorMs: effectiveAnchorMs,
+            excludeIds: orderedIds,
+          })
+        : false);
+
+    // Run final engagement lookup, mention/poll hydration, session save, and
+    // impression recording in ONE parallel round-trip.
+    const [engagementMap, hydratedWithMentionsAndPolls] = await Promise.all([
+      fetchViewerStatusEngagement(userId, page.map((e) => e.id)),
+      attachMentionsAndPolls(preMerged, userId),
+      hasMoreOrganic
+        ? saveFeedSession({
+            userId,
+            feedSurface,
+            sessionSeed,
+            anchorMs: effectiveAnchorMs,
+            orderedIds,
+            feedSources: ranked.map((e) => e.feedSource),
+            recommendationReasons: ranked.map(
+              (e) => e.recommendationReason ?? ""
+            ),
+            servedSponsoredIds: newlyServedSponsored,
+          })
+        : Promise.resolve(),
+      feedSurface.startsWith("feed") && page.length > 0
+        ? recordFeedImpressions(
+            userId,
+            page.map((e) => e.id)
+          )
+        : Promise.resolve(),
+    ]);
+
+    const withEngagement = hydratedWithMentionsAndPolls.map((item) => {
+      const eng = engagementMap.get(item.id);
+      return eng
+        ? {
+            ...item,
+            reactedByMe: eng.reactedByMe,
+            savedByMe: eng.savedByMe,
+            repostCount: eng.repostCount,
+            repostedByMe: eng.repostedByMe,
+          }
+        : item;
+    });
+    const items = await applyPendingLoveOverlay(withEngagement, userId);
 
     const nextCursor =
       hasMoreOrganic && page.length > 0
@@ -1353,6 +1735,21 @@ export async function getPersonalizedFeed(
       hasMore: hasMoreOrganic,
     };
   });
+  });
+
+  if (coalesceKey) {
+    if (inFlightFeedRequests.size >= IN_FLIGHT_FEED_MAX_ENTRIES) {
+      inFlightFeedRequests.clear();
+    }
+    inFlightFeedRequests.set(coalesceKey, run);
+  }
+  try {
+    return await run;
+  } finally {
+    if (coalesceKey && inFlightFeedRequests.get(coalesceKey) === run) {
+      inFlightFeedRequests.delete(coalesceKey);
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1366,14 +1763,30 @@ export async function getPersonalizedFeed(
  * `$1` is the viewer id, `$2` the candidate id list.
  */
 const ACCESSIBLE_POSTS_CTE = `
-  SELECT s.id
+  SELECT
+    s.id,
+    s.user_id AS author_id,
+    s.space_id,
+    s.type,
+    s.text_content,
+    sp.name AS space_name,
+    sp.description AS space_description
   FROM user_statuses s
   JOIN users u ON u.id = s.user_id
+  LEFT JOIN spaces sp ON sp.id = s.space_id
   WHERE s.id = ANY($2::uuid[])
     AND s.deleted_at IS NULL
     AND s.visibility = 'public'
+    AND (s.expires_at IS NULL OR s.expires_at > NOW())
     AND u.is_active = TRUE
     AND s.user_id <> $1
+    AND (
+      COALESCE((u.privacy_settings->>'privateAccount')::boolean, FALSE) = FALSE
+      OR EXISTS (
+        SELECT 1 FROM user_follows uf_priv
+        WHERE uf_priv.follower_id = $1 AND uf_priv.following_id = s.user_id
+      )
+    )
     AND NOT EXISTS (
       SELECT 1 FROM user_relationships ur
       WHERE ur.status = 'blocked'
@@ -1403,4 +1816,54 @@ export async function hideFeedPost(
   );
 
   return { postId, hidden: true };
+}
+
+export async function submitFeedFeedback(
+  userId: string,
+  postId: string,
+  feedbackType: FeedFeedbackType
+): Promise<FeedFeedbackResult> {
+  const accessible = await query<{
+    id: string;
+    author_id: string;
+    space_id: string | null;
+    type: string;
+    text_content: string | null;
+    space_name: string | null;
+    space_description: string | null;
+  }>(ACCESSIBLE_POSTS_CTE, [userId, [postId]]);
+
+  const post = accessible.rows[0];
+  if (!post) {
+    throw new AppError("Post not found", 404, "POST_NOT_FOUND");
+  }
+
+  const topics = extractFeedbackTopics({
+    type: post.type,
+    textContent: post.text_content,
+    spaceName: post.space_name,
+    spaceDescription: post.space_description,
+  });
+
+  await query(
+    `INSERT INTO feed_feedback (user_id, status_id, author_id, space_id, feedback_type, topics)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (user_id, status_id) DO UPDATE SET
+       feedback_type = EXCLUDED.feedback_type,
+       topics = EXCLUDED.topics,
+       created_at = NOW()`,
+    [userId, postId, post.author_id, post.space_id, feedbackType, topics]
+  );
+
+  const hidden = feedbackType === "not_interested";
+  if (hidden) {
+    await query(
+      `INSERT INTO feed_hidden_posts (user_id, status_id)
+       VALUES ($1, $2)
+       ON CONFLICT (user_id, status_id) DO NOTHING`,
+      [userId, postId]
+    );
+  }
+
+  return { postId, feedbackType, hidden };
 }

@@ -29,3 +29,11 @@ export interface HidePostResult {
   postId: string;
   hidden: true;
 }
+
+export type FeedFeedbackType = "not_interested" | "show_more" | "show_less";
+
+export interface FeedFeedbackResult {
+  postId: string;
+  feedbackType: FeedFeedbackType;
+  hidden: boolean;
+}

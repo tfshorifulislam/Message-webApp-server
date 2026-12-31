@@ -5,8 +5,10 @@ import {
   getFeedPreferences,
   getPersonalizedFeed,
   hideFeedPost,
+  submitFeedFeedback,
   updateFeedPreferences,
 } from "./feed.service";
+import type { FeedFeedbackType } from "./feed.types";
 import type { ReelsQuery } from "./feed.validation";
 
 export const getFeedHandler = asyncHandler(
@@ -61,6 +63,18 @@ export const hideFeedPostHandler = asyncHandler(
     const result = await hideFeedPost(
       authUser.id,
       String(req.params.postId)
+    );
+    res.status(200).json({ success: true, data: result });
+  }
+);
+
+export const submitFeedFeedbackHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const result = await submitFeedFeedback(
+      authUser.id,
+      String(req.params.postId),
+      req.body.feedbackType as FeedFeedbackType
     );
     res.status(200).json({ success: true, data: result });
   }

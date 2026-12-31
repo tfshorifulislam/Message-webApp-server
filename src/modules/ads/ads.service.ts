@@ -662,6 +662,8 @@ const SPONSORED_SELECT_COLUMNS = `
   s.audio_duration_seconds,
   s.audio_waveform,
   s.visibility,
+  s.space_id,
+  sp.name AS space_name,
   s.created_at,
   u.name AS author_name,
   u.username AS author_username,
@@ -729,6 +731,7 @@ export async function fetchSponsoredCandidates(
      FROM ad_campaigns c
      JOIN user_statuses s ON s.id = c.post_id
      JOIN users u ON u.id = s.user_id
+     LEFT JOIN spaces sp ON sp.id = s.space_id
      WHERE c.status = 'active'
        AND c.start_at <= NOW() AND c.end_at > NOW()
        AND c.advertiser_id <> $1

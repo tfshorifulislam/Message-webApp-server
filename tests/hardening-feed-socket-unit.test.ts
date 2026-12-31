@@ -131,22 +131,18 @@ describe("Hardening: Feed Media Signing Optimization", () => {
     }));
 
     mockQuery
-      // getFeedPreferences
-      .mockResolvedValueOnce({ rows: [] })
-      // fetchReportedAuthorIds
+      // fetchFeedPreferencesAndReportedAuthors
       .mockResolvedValueOnce({ rows: [] })
       // fetchFeedCandidates
       .mockResolvedValueOnce({ rows: candidates })
-      // fetchViewerHistory
+      // fetchViewerSignals
       .mockResolvedValueOnce({ rows: [] })
       // fetchMutualEngagement
       .mockResolvedValueOnce({ rows: [] })
-      // fetchViewerStatusEngagement
-      .mockResolvedValueOnce({ rows: [] })
       // fetchHomeFeedReposts
       .mockResolvedValueOnce({ rows: [] })
-      // saveFeedSession
-      .mockResolvedValueOnce({ rows: [] });
+      // fetchViewerStatusEngagement / saveFeedSession / recordFeedImpressions
+      .mockResolvedValue({ rows: [] });
 
     const page = await getPersonalizedFeed("viewer-1", { limit: 3 });
 
@@ -232,7 +228,7 @@ describe("Hardening: Feed Media Signing Optimization", () => {
       if (normalized.includes("status_reactions sr") && normalized.includes("WHERE status_id = ANY")) {
         return { rows: [] };
       }
-      if (normalized.startsWith("WITH interactions AS")) {
+      if (normalized.includes("'like'::text AS row_kind")) {
         if (!flushPromise) {
           flushPromise = messageBatcher.flush();
           await flushPromise;
@@ -378,9 +374,18 @@ describe("Hardening: Targeted Socket Broadcasts for Status Reactions", () => {
   });
 });
 
+const VALID_MINIMAL_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64"
+);
+
 describe("Hardening: B2 Orphan Cleanup on Failed DB Insert", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockQuery.mockReset();
+    mockWithTransaction.mockReset();
+    mockUploadImage.mockReset();
+    mockDeleteB2File.mockReset();
     mockDeleteB2File.mockResolvedValue({ deleted: true });
   });
 
@@ -394,7 +399,7 @@ describe("Hardening: B2 Orphan Cleanup on Failed DB Insert", () => {
 
     await expect(
       createImageStatus("u1", {
-        fileBuffer: Buffer.from("abc"),
+        fileBuffer: VALID_MINIMAL_PNG,
         fileName: "a.png",
         mimeType: "image/png",
         caption: "Hello",

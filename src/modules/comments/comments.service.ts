@@ -437,12 +437,13 @@ export async function createPostComment(
   input: CreatePostCommentInput
 ): Promise<CreatePostCommentResult> {
   const content = assertValidContent(input.content);
+  const blockedMap = await getBlockedStatusMapForUser(userId);
 
   const outcome = await withTransaction(async (client) => {
-    const postRes = await client.query<PostGateRow>(
-      `${POST_GATE_SQL} FOR UPDATE OF s`,
-      [postId, userId]
-    );
+    const postRes = await client.query<PostGateRow>(POST_GATE_SQL, [
+      postId,
+      userId,
+    ]);
     const post = postRes.rows[0];
     if (!post) {
       throw new AppError("Post not found", 404, "POST_NOT_FOUND");
@@ -512,15 +513,6 @@ export async function createPostComment(
     const mentionedUsers = await resolveMentionUsers(client, content, userId);
     await insertMentions(client, commentId, mentionedUsers);
 
-    const countRes = await client.query<{ comment_count: number }>(
-      `UPDATE user_statuses
-       SET comment_count = comment_count + 1
-       WHERE id = $1 AND deleted_at IS NULL
-       RETURNING comment_count`,
-      [postId]
-    );
-    const commentCount = Number(countRes.rows[0]?.comment_count ?? 0);
-
     // One notification per recipient. Precedence: mention > reply > post owner.
     const recipients = new Map<string, CommentNotificationType>();
     if (parent) {
@@ -532,8 +524,6 @@ export async function createPostComment(
       recipients.set(mentioned.id, "comment_mention");
     }
     recipients.delete(userId);
-
-    const blockedMap = await getBlockedStatusMapForUser(userId);
     for (const blockedId of blockedMap.keys()) {
       recipients.delete(blockedId);
     }
@@ -568,6 +558,20 @@ export async function createPostComment(
         });
       }
     }
+
+    // Increment comment_count at the end of the transaction so the user_statuses
+    // row lock is held only until COMMIT rather than across all prior round-trips.
+    const countRes = await client.query<{ comment_count: number }>(
+      `UPDATE user_statuses
+       SET comment_count = comment_count + 1
+       WHERE id = $1 AND deleted_at IS NULL
+       RETURNING comment_count`,
+      [postId]
+    );
+    if (!countRes.rows[0]) {
+      throw new AppError("Post not found", 404, "POST_NOT_FOUND");
+    }
+    const commentCount = Number(countRes.rows[0].comment_count ?? 0);
 
     return { commentId, commentCount, createdNotifications };
   });
@@ -1108,17 +1112,25 @@ export async function createVoiceComment(
     createdNotifications: CreatedNotification[];
   };
 
+  const blockedMap = await getBlockedStatusMapForUser(userId);
+
   try {
     outcome = await withTransaction(async (client) => {
-      const postRes = await client.query<PostGateRow>(
-        `${POST_GATE_SQL} FOR UPDATE OF s`,
-        [postId, userId]
-      );
+      const postRes = await client.query<PostGateRow>(POST_GATE_SQL, [
+        postId,
+        userId,
+      ]);
       const post = postRes.rows[0];
       if (!post) {
         throw new AppError("Post not found", 404, "POST_NOT_FOUND");
       }
-      await assertNotBlocked(userId, post.author_id);
+      if (blockedMap.has(post.author_id)) {
+        throw new AppError(
+          "You cannot interact with this user",
+          403,
+          "USER_BLOCKED"
+        );
+      }
 
       let parent: {
         id: string;
@@ -1158,7 +1170,13 @@ export async function createVoiceComment(
             "MAX_COMMENT_DEPTH_EXCEEDED"
           );
         }
-        await assertNotBlocked(userId, parent.user_id);
+        if (blockedMap.has(parent.user_id)) {
+          throw new AppError(
+            "You cannot interact with this user",
+            403,
+            "USER_BLOCKED"
+          );
+        }
         rootCommentId = parent.root_comment_id;
       }
 
@@ -1205,15 +1223,6 @@ export async function createVoiceComment(
         );
       }
 
-      const countRes = await client.query<{ comment_count: number }>(
-        `UPDATE user_statuses
-         SET comment_count = comment_count + 1
-         WHERE id = $1 AND deleted_at IS NULL
-         RETURNING comment_count`,
-        [postId]
-      );
-      const commentCount = Number(countRes.rows[0]?.comment_count ?? 0);
-
       const recipients = new Map<string, CommentNotificationType>();
       if (parent) {
         recipients.set(parent.user_id, "comment_reply");
@@ -1221,8 +1230,6 @@ export async function createVoiceComment(
         recipients.set(post.author_id, "post_comment");
       }
       recipients.delete(userId);
-
-      const blockedMap = await getBlockedStatusMapForUser(userId);
       for (const blockedId of blockedMap.keys()) {
         recipients.delete(blockedId);
       }
@@ -1257,6 +1264,18 @@ export async function createVoiceComment(
           });
         }
       }
+
+      const countRes = await client.query<{ comment_count: number }>(
+        `UPDATE user_statuses
+         SET comment_count = comment_count + 1
+         WHERE id = $1 AND deleted_at IS NULL
+         RETURNING comment_count`,
+        [postId]
+      );
+      if (!countRes.rows[0]) {
+        throw new AppError("Post not found", 404, "POST_NOT_FOUND");
+      }
+      const commentCount = Number(countRes.rows[0].comment_count ?? 0);
 
       return { commentId, commentCount, createdNotifications };
     });

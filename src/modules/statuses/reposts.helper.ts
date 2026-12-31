@@ -404,6 +404,8 @@ export async function listUserReposts(
        s.audio_duration_seconds,
        s.audio_waveform,
        s.visibility,
+       s.space_id,
+       sp.name AS space_name,
        s.expires_at,
        s.created_at,
        u.name AS author_name,
@@ -426,6 +428,7 @@ export async function listUserReposts(
      JOIN users ru ON ru.id = rp.user_id AND ru.is_active = TRUE
      JOIN user_statuses s ON s.id = rp.status_id
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+     LEFT JOIN spaces sp ON sp.id = s.space_id
      WHERE rp.user_id = $2
        AND s.deleted_at IS NULL
        AND s.visibility = 'public'
@@ -489,7 +492,8 @@ export async function listUserReposts(
 export async function fetchHomeFeedReposts(
   viewerUserId: string,
   excludeStatusIds: Set<string>,
-  limit = 6
+  limit = 6,
+  options?: { skipAttachmentHydration?: boolean }
 ): Promise<StatusItem[]> {
   const hasViewer = Boolean(viewerUserId);
   const viewerParam = hasViewer ? viewerUserId : null;
@@ -519,6 +523,8 @@ export async function fetchHomeFeedReposts(
        s.audio_duration_seconds,
        s.audio_waveform,
        s.visibility,
+       s.space_id,
+       sp.name AS space_name,
        s.expires_at,
        s.created_at,
        u.name AS author_name,
@@ -543,6 +549,7 @@ export async function fetchHomeFeedReposts(
      JOIN users ru ON ru.id = rp.user_id AND ru.is_active = TRUE
      JOIN user_statuses s ON s.id = rp.status_id
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+     LEFT JOIN spaces sp ON sp.id = s.space_id
      WHERE s.deleted_at IS NULL
        AND s.visibility = 'public'
        AND (s.type <> 'video' OR s.video_url IS NOT NULL)
@@ -590,20 +597,19 @@ export async function fetchHomeFeedReposts(
     mapped,
     hasViewer ? viewerUserId : undefined
   );
-  const [withMentions, withPolls, withSpaces] = await Promise.all([
+  if (options?.skipAttachmentHydration) {
+    return withLove;
+  }
+  const [withMentions, withPolls] = await Promise.all([
     attachMentionsToStatuses(withLove),
     attachPollsToStatuses(withLove, hasViewer ? viewerUserId : undefined),
-    attachSpaceToStatuses(withLove),
   ]);
   const pollById = new Map(withPolls.map((item) => [item.id, item.poll]));
-  const spaceById = new Map(withSpaces.map((item) => [item.id, item.space ?? null]));
   return withMentions.map((item) => {
     const poll = pollById.get(item.id);
-    const space = spaceById.get(item.id) ?? null;
     return {
       ...item,
       ...(poll !== undefined ? { poll } : {}),
-      space,
     };
   });
 }

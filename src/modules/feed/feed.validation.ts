@@ -31,3 +31,7 @@ export const updateFeedPreferencesSchema = z.object({
   interests: topicListSchema(MAX_INTERESTS, "interests").optional(),
   excludedTopics: topicListSchema(MAX_EXCLUDED_TOPICS, "excludedTopics").optional(),
 });
+
+export const feedFeedbackBodySchema = z.object({
+  feedbackType: z.enum(["not_interested", "show_more", "show_less"]),
+});
