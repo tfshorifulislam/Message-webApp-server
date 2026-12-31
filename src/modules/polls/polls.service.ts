@@ -13,7 +13,6 @@ import { buildPollData, type PollJoinedRow } from "./polls.helper";
 import type {
   PollData,
   PollDurationHours,
-  PollResultsData,
 } from "./polls.types";
 
 async function assertPollAccessible(
@@ -156,26 +155,6 @@ export async function getPollById(
 ): Promise<PollData> {
   await assertPollAccessible(pollId, viewerUserId);
   return fetchPollDataInternal(pollId, viewerUserId);
-}
-
-export async function getPollResults(
-  pollId: string,
-  viewerUserId: string
-): Promise<PollResultsData> {
-  const poll = await getPollById(pollId, viewerUserId);
-  return {
-    pollId: poll.id,
-    statusId: poll.statusId,
-    question: poll.question,
-    options: poll.options,
-    totalVotes: poll.totalVotes,
-    expiresAt: poll.expiresAt,
-    isClosed: poll.isClosed,
-    isExpired: poll.isExpired,
-    closedAt: poll.closedAt,
-    hasVoted: poll.hasVoted,
-    userVotedOptionId: poll.userVotedOptionId,
-  };
 }
 
 export async function voteOnPoll(

@@ -1,7 +1,10 @@
 import { query, withTransaction } from "../../config/database";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
-import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
+import {
+  getBlockedStatusMapForUser,
+  getRelationshipBetweenUsers,
+} from "../relationships/relationships.queries";
 import { computePostEditQuota } from "../statuses/statuses.types";
 import {
   isVerifiedUntilActive,
@@ -410,13 +413,14 @@ export async function searchUsers(
     );
   }
 
-  const pattern = `%${cleaned}%`;
+  const escaped = cleaned.replace(/[\\%_]/g, "\\$&");
+  const pattern = `%${escaped}%`;
   const result = await query<UserRow>(
     `SELECT id, name, email, username, avatar_url, bio, is_verified, verified_until, last_seen, created_at
      FROM users
      WHERE id != $1
        AND is_active = TRUE
-       AND (LOWER(username) LIKE LOWER($2) OR LOWER(name) LIKE LOWER($2))
+       AND (LOWER(username) LIKE LOWER($2) ESCAPE '\\' OR LOWER(name) LIKE LOWER($2) ESCAPE '\\')
      ORDER BY
        CASE WHEN LOWER(username) = LOWER($3) THEN 0 ELSE 1 END,
         name ASC
@@ -445,18 +449,19 @@ export async function getUserByUsername(
     throw new AppError("User not found", 404, "USER_NOT_FOUND");
   }
 
-  const blockMap =
+  const [relationship, counts] = await Promise.all([
     currentUserId && currentUserId !== user.id
-      ? await getBlockedStatusMapForUser(currentUserId)
-      : undefined;
+      ? getRelationshipBetweenUsers(currentUserId, user.id)
+      : Promise.resolve(null),
+    getFollowCountsForUser(user.id),
+  ]);
 
-  if (blockMap?.get(user.id)) {
+  if (relationship?.status === "blocked") {
     throw new AppError("User not found", 404, "USER_NOT_FOUND");
   }
 
-  const counts = await getFollowCountsForUser(user.id);
   return {
-    ...mapPublicUser(user, blockMap?.get(user.id), currentUserId),
+    ...mapPublicUser(user, undefined, currentUserId),
     ...counts,
   };
 }

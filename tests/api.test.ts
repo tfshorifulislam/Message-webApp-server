@@ -446,9 +446,10 @@ describe("Callink Backend Integration Tests", () => {
 
       expect(updateRes.status).toBe(200);
       expect(updateRes.body.data.bio).toBe("Hello from Callink!");
-      // Fresh accounts have no accepted Mutuals yet: owner count is 0,
+      // Fresh accounts have no followers/following yet: owner counts are 0,
       // present on both own-profile and public-profile payloads.
-      expect(updateRes.body.data.mutualCount).toBe(0);
+      expect(updateRes.body.data.followersCount).toBe(0);
+      expect(updateRes.body.data.followingCount).toBe(0);
 
       const lookupRes = await request(app)
         .get(`/api/users/${userA.username}`)
@@ -456,7 +457,7 @@ describe("Callink Backend Integration Tests", () => {
 
       expect(lookupRes.status).toBe(200);
       expect(lookupRes.body.data.id).toBe(userA.id);
-      expect(lookupRes.body.data.mutualCount).toBe(0);
+      expect(lookupRes.body.data.followersCount).toBe(0);
 
       // The count belongs to the profile owner (userA), whoever asks:
       // userB viewing userA sees the same 0, not userB's own total.
@@ -465,7 +466,7 @@ describe("Callink Backend Integration Tests", () => {
         .set("Cookie", userB.cookieHeader);
 
       expect(lookupByOther.status).toBe(200);
-      expect(lookupByOther.body.data.mutualCount).toBe(0);
+      expect(lookupByOther.body.data.followersCount).toBe(0);
     });
 
     it("enforces 200-character bio limit, preserves line breaks, and allows clearing bio", async () => {
@@ -564,21 +565,41 @@ describe("Callink Backend Integration Tests", () => {
   });
 
   describe("Messages & Authorization", () => {
+    const makeEnvelopes = (body: string) => [
+      { recipientUserId: userA.id, recipientDeviceId: 101, type: 9, body: `${body}:a` },
+      { recipientUserId: userB.id, recipientDeviceId: 201, type: 3, body: `${body}:b` },
+    ];
+
     it("sends, paginates, edits, marks read, and deletes messages", async () => {
       const send1 = await request(app)
         .post(`/api/conversations/${conversationId}/messages`)
         .set("Cookie", userA.cookieHeader)
         .set("x-csrf-token", userA.csrf)
-        .send({ content: "First message" });
+        .send({
+          content: "[Encrypted message]",
+          isEncrypted: true,
+          encryptionVersion: 1,
+          senderDeviceId: 101,
+          encryptedEnvelopes: makeEnvelopes("first"),
+        });
 
       expect(send1.status).toBe(201);
+      expect(send1.body.data.isEncrypted).toBe(true);
+      expect(send1.body.data.content).toBe("[Encrypted message]");
       messageId = send1.body.data.id;
 
       const send2 = await request(app)
         .post(`/api/conversations/${conversationId}/messages`)
         .set("Cookie", userA.cookieHeader)
         .set("x-csrf-token", userA.csrf)
-        .send({ content: "Second message", replyToId: messageId });
+        .send({
+          content: "[Encrypted message]",
+          replyToId: messageId,
+          isEncrypted: true,
+          encryptionVersion: 1,
+          senderDeviceId: 101,
+          encryptedEnvelopes: makeEnvelopes("second"),
+        });
 
       expect(send2.status).toBe(201);
       expect(send2.body.data.replyToId).toBe(messageId);
@@ -595,7 +616,13 @@ describe("Callink Backend Integration Tests", () => {
         .patch(`/api/messages/${messageId}`)
         .set("Cookie", userB.cookieHeader)
         .set("x-csrf-token", userB.csrf)
-        .send({ content: "Hacked" });
+        .send({
+          content: "[Encrypted message]",
+          isEncrypted: true,
+          encryptionVersion: 1,
+          senderDeviceId: 201,
+          encryptedEnvelopes: makeEnvelopes("hacked"),
+        });
 
       expect(forbiddenEdit.status).toBe(403);
 
@@ -603,10 +630,17 @@ describe("Callink Backend Integration Tests", () => {
         .patch(`/api/messages/${messageId}`)
         .set("Cookie", userA.cookieHeader)
         .set("x-csrf-token", userA.csrf)
-        .send({ content: "Edited first message" });
+        .send({
+          content: "[Encrypted message]",
+          isEncrypted: true,
+          encryptionVersion: 1,
+          senderDeviceId: 101,
+          encryptedEnvelopes: makeEnvelopes("edited"),
+        });
 
       expect(editRes.status).toBe(200);
-      expect(editRes.body.data.content).toBe("Edited first message");
+      expect(editRes.body.data.content).toBe("[Encrypted message]");
+      expect(editRes.body.data.isEncrypted).toBe(true);
 
       const readRes = await request(app)
         .patch(`/api/messages/${messageId}/read`)
@@ -666,9 +700,9 @@ describe("Callink Backend Integration Tests", () => {
       const socketB = await connectClient(signAuthToken({ sub: userB.id, email: userB.email }));
 
       try {
-        const receivedMessage = new Promise<{ id: string; content: string }>((resolve) => {
+        const receivedMessage = new Promise<{ id: string; content: string; isEncrypted: boolean }>((resolve) => {
           socketB.on("message:new", (msg) => {
-            if (msg.content === "Hello via Socket.IO") {
+            if (msg.conversationId === conversationId && msg.isEncrypted) {
               resolve(msg);
             }
           });
@@ -677,7 +711,17 @@ describe("Callink Backend Integration Tests", () => {
         const sendAck = await new Promise<{ ok: boolean; data: { id: string } }>((resolve) => {
           socketA.emit(
             "message:send",
-            { conversationId, content: "Hello via Socket.IO" },
+            {
+              conversationId,
+              content: "[Encrypted message]",
+              isEncrypted: true,
+              encryptionVersion: 1,
+              senderDeviceId: 101,
+              encryptedEnvelopes: [
+                { recipientUserId: userA.id, recipientDeviceId: 101, type: 9, body: "sock:a" },
+                { recipientUserId: userB.id, recipientDeviceId: 201, type: 3, body: "sock:b" },
+              ],
+            },
             (ack: { ok: boolean; data: { id: string } }) => resolve(ack)
           );
         });

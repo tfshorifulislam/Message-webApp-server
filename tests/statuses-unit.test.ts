@@ -133,7 +133,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: [rateLimitCounters.get(key)!] };
     }
 
-    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, background_color, visibility, expires_at )")) {
+    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, background_color, visibility, expires_at, space_id )")) {
       seq += 1;
       const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
       const now = new Date();
@@ -156,7 +156,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: [{ id }] };
     }
 
-    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, image_public_id, image_url, image_mime_type, image_byte_size, visibility, expires_at )")) {
+    if (normalized.startsWith("INSERT INTO user_statuses ( user_id, type, text_content, image_public_id, image_url, image_mime_type, image_byte_size, visibility, expires_at, space_id )")) {
       seq += 1;
       const id = `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`;
       const now = new Date();

@@ -101,7 +101,9 @@ describe("Multi-device E2EE delivery & Socket.IO auth/reconnection", () => {
       const userB = await createUser("b");
       const [first, second] = userA.id < userB.id ? [userA, userB] : [userB, userA];
       await pool.query(
-        `INSERT INTO mutual_friendships (user_one_id, user_two_id) VALUES ($1, $2)`,
+        `INSERT INTO user_follows (follower_id, following_id)
+         VALUES ($1, $2), ($2, $1)
+         ON CONFLICT DO NOTHING`,
         [first.id, second.id]
       );
 

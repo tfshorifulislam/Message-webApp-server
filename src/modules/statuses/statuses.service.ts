@@ -262,6 +262,8 @@ export interface StatusRow {
   saved_by_me?: boolean;
   repost_count?: number | string;
   reposted_by_me?: boolean;
+  space_id?: string | null;
+  space_name?: string | null;
 }
 
 async function buildMediaUrl(
@@ -395,6 +397,14 @@ export function mapStatusRow(row: StatusRow): StatusItem {
       : {}),
     ...(row.reposted_by_me !== undefined
       ? { repostedByMe: Boolean(row.reposted_by_me) }
+      : {}),
+    ...(row.space_id !== undefined
+      ? {
+          space:
+            row.space_id && row.space_name
+              ? { id: row.space_id, name: row.space_name }
+              : null,
+        }
       : {}),
     author: {
       id: row.user_id,
@@ -835,9 +845,12 @@ export async function listPublicStatuses(options: {
          ${reactedExpr} AS reacted_by_me,
          ${savedExpr} AS saved_by_me,
          (SELECT COUNT(*)::int FROM reposts rp WHERE rp.status_id = s.id) AS repost_count,
-         ${repostedExpr} AS reposted_by_me
+         ${repostedExpr} AS reposted_by_me,
+         sp.id AS space_id,
+         sp.name AS space_name
        FROM user_statuses s
        JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+       LEFT JOIN spaces sp ON sp.id = s.space_id
        WHERE ${whereClause}
        ORDER BY s.created_at DESC
        LIMIT ${limitParam} OFFSET ${offsetParam}`,
@@ -846,9 +859,15 @@ export async function listPublicStatuses(options: {
 
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
     const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
-    const withMentions = await attachMentionsToStatuses(withLove);
-    const withPolls = await attachPollsToStatuses(withMentions, viewerUserId);
-    const items = await attachSpaceToStatuses(withPolls);
+    const [withMentions, withPolls] = await Promise.all([
+      attachMentionsToStatuses(withLove),
+      attachPollsToStatuses(withLove, viewerUserId),
+    ]);
+    const pollsById = new Map(withPolls.map((item) => [item.id, item.poll]));
+    const items = withMentions.map((item) => ({
+      ...item,
+      poll: pollsById.get(item.id) ?? null,
+    }));
 
     return {
       items,
@@ -911,9 +930,15 @@ export async function listMyStatuses(
          (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
          s.comment_count,
          EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1) AS reacted_by_me,
+         EXISTS (SELECT 1 FROM saved_posts sp2 WHERE sp2.status_id = s.id AND sp2.user_id = $1) AS saved_by_me,
+         (SELECT COUNT(*)::int FROM reposts rp WHERE rp.status_id = s.id) AS repost_count,
+         EXISTS (SELECT 1 FROM reposts rp2 WHERE rp2.status_id = s.id AND rp2.user_id = $1) AS reposted_by_me,
+         sp.id AS space_id,
+         sp.name AS space_name,
          COUNT(*) OVER()::int AS total_count
        FROM user_statuses s
        JOIN users u ON u.id = s.user_id
+       LEFT JOIN spaces sp ON sp.id = s.space_id
          WHERE s.user_id = $1
            AND s.deleted_at IS NULL
          ORDER BY s.created_at DESC
@@ -925,11 +950,15 @@ export async function listMyStatuses(
     const totalPages = Math.max(1, Math.ceil(total / limit));
     const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
     const withLove = await applyPendingLoveOverlay(mapped, userId);
-    const withMentions = await attachMentionsToStatuses(withLove);
-    const withSaved = await attachSavedStateToStatuses(withMentions, userId);
-    const withRepost = await attachRepostStateToStatuses(withSaved, userId);
-    const withPolls = await attachPollsToStatuses(withRepost, userId);
-    const items = await attachSpaceToStatuses(withPolls);
+    const [withMentions, withPolls] = await Promise.all([
+      attachMentionsToStatuses(withLove),
+      attachPollsToStatuses(withLove, userId),
+    ]);
+    const pollsById = new Map(withPolls.map((item) => [item.id, item.poll]));
+    const items = withMentions.map((item) => ({
+      ...item,
+      poll: pollsById.get(item.id) ?? null,
+    }));
 
     return {
       items,
@@ -949,9 +978,29 @@ export async function getStatusById(
 ): Promise<StatusItem> {
   return runWithLoveReadConsistency(async () => {
     const params: unknown[] = [statusId];
-    const reactedExpr = viewerUserId
-      ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $${params.push(viewerUserId)})`
+    const viewerParam = viewerUserId ? `$${params.push(viewerUserId)}` : null;
+    const reactedExpr = viewerParam
+      ? `EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = ${viewerParam})`
       : "FALSE";
+    const savedExpr = viewerParam
+      ? `EXISTS (SELECT 1 FROM saved_posts sp2 WHERE sp2.status_id = s.id AND sp2.user_id = ${viewerParam})`
+      : "FALSE";
+    const repostedExpr = viewerParam
+      ? `EXISTS (SELECT 1 FROM reposts rp2 WHERE rp2.status_id = s.id AND rp2.user_id = ${viewerParam})`
+      : "FALSE";
+    const blockWhere = viewerParam
+      ? `AND (
+           s.user_id = ${viewerParam}
+           OR NOT EXISTS (
+             SELECT 1 FROM user_relationships ur
+             WHERE ur.status = 'blocked'
+               AND (
+                 (ur.user_one_id = ${viewerParam} AND ur.user_two_id = s.user_id)
+                 OR (ur.user_two_id = ${viewerParam} AND ur.user_one_id = s.user_id)
+               )
+           )
+         )`
+      : "";
 
     const res = await query<StatusRow>(
       `SELECT
@@ -986,12 +1035,19 @@ export async function getStatusById(
          u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified, u.verified_until AS author_verified_until,
          (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
          s.comment_count,
-         ${reactedExpr} AS reacted_by_me
+         ${reactedExpr} AS reacted_by_me,
+         ${savedExpr} AS saved_by_me,
+         (SELECT COUNT(*)::int FROM reposts rp WHERE rp.status_id = s.id) AS repost_count,
+         ${repostedExpr} AS reposted_by_me,
+         sp.id AS space_id,
+         sp.name AS space_name
         FROM user_statuses s
         JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+        LEFT JOIN spaces sp ON sp.id = s.space_id
          WHERE s.id = $1
            AND s.deleted_at IS NULL
-           AND s.visibility = 'public'`,
+           AND s.visibility = 'public'
+           ${blockWhere}`,
       params
     );
 
@@ -999,22 +1055,16 @@ export async function getStatusById(
       throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
     }
 
-    if (viewerUserId) {
-      const blockMap = await getBlockedStatusMapForUser(viewerUserId);
-      const authorId = res.rows[0].user_id;
-      if (blockMap.get(authorId)) {
-        throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
-      }
-    }
-
     const mapped = await mapAndSignStatusRow(res.rows[0]);
     const overlaid = await applyPendingLoveOverlay([mapped], viewerUserId);
-    const withMentions = await attachMentionsToStatuses(overlaid);
-    const withSaved = await attachSavedStateToStatuses(withMentions, viewerUserId);
-    const withRepost = await attachRepostStateToStatuses(withSaved, viewerUserId);
-    const [withPoll] = await attachPollsToStatuses(withRepost, viewerUserId);
-    const [withSpace] = await attachSpaceToStatuses([withPoll]);
-    return withSpace;
+    const [withMentions, withPolls] = await Promise.all([
+      attachMentionsToStatuses(overlaid),
+      attachPollsToStatuses(overlaid, viewerUserId),
+    ]);
+    return {
+      ...withMentions[0],
+      poll: withPolls[0]?.poll ?? null,
+    };
   });
 }
 

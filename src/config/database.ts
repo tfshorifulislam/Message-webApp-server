@@ -76,16 +76,22 @@ export async function withTransaction<T>(
   callback: (client: PoolClient) => Promise<T>
 ): Promise<T> {
   const client = await pool.connect();
+  let destroyOnRelease = false;
   try {
     await client.query("BEGIN");
     const result = await callback(client);
     await client.query("COMMIT");
     return result;
   } catch (error) {
-    await client.query("ROLLBACK");
+    try {
+      await client.query("ROLLBACK");
+    } catch (rollbackError) {
+      destroyOnRelease = true;
+      console.error("[DB] Rollback failed after transaction error:", rollbackError);
+    }
     throw error;
   } finally {
-    client.release();
+    client.release(destroyOnRelease);
   }
 }
 

@@ -86,10 +86,6 @@ export const addParticipantsSchema = z.object({
     .max(50, "Too many members"),
 });
 
-export const updateParticipantRoleSchema = z.object({
-  role: z.enum(["admin", "member"]),
-});
-
 export const pinConversationSchema = z.object({
   pinned: z.boolean(),
 });

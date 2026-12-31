@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mockQuery = vi.fn();
+const mockQuery = vi.fn(async () => ({ rows: [] as unknown[] }));
 const mockGetSignedUploadUrl = vi.fn();
 const mockGetPublicFileUrl = vi.fn();
 const mockGetWorkerFileUrl = vi.fn();

@@ -313,45 +313,64 @@ describe("Voice Messaging Service (unit)", () => {
     expect(() => normalizeVoiceMimeType("application/javascript")).toThrowError();
   });
 
-  it("stores audio securely, broadcasts message:new over Socket.IO, restricts playback access to participants, and forbids editing", async () => {
+  it("rejects legacy unencrypted sendVoiceMessage while preserving historical voice playback and edit restrictions", async () => {
     const audioPayload = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
-    const created = await sendVoiceMessage("conv-ab", USER_A, {
-      audioBuffer: audioPayload,
-      mimeType: "audio/webm;codecs=opus",
-      durationMs: 4200,
-      waveform: [0.2, 0.7, 0.5],
-    });
+    await expect(
+      sendVoiceMessage("conv-ab", USER_A, {
+        audioBuffer: audioPayload,
+        mimeType: "audio/webm;codecs=opus",
+        durationMs: 4200,
+        waveform: [0.2, 0.7, 0.5],
+      })
+    ).rejects.toMatchObject({ statusCode: 410, code: "E2EE_REQUIRED" });
 
-    expect(created.messageType).toBe("voice");
-    expect(created.voice).toMatchObject({
-      mimeType: "audio/webm",
-      durationMs: 4200,
-      byteSize: 8,
-      waveform: [0.2, 0.7, 0.5],
+    // Seed historical voice message & verify backward-compatible participant playback
+    const now = new Date();
+    messages.push({
+      id: "msg-voice-1",
+      conversation_id: "conv-ab",
+      sender_id: USER_A,
+      reply_to_id: null,
+      content: "Voice message",
+      message_type: "voice",
+      created_at: now,
+      updated_at: now,
+      deleted_at: null,
     });
-    expect(emittedEvents).toEqual([
-      {
-        room: "conversation:conv-ab",
-        event: "message:new",
-        payload: created,
-      },
-    ]);
+    voiceRows.push({
+      id: "voice-1",
+      message_id: "msg-voice-1",
+      conversation_id: "conv-ab",
+      sender_id: USER_A,
+      mime_type: "audio/webm",
+      byte_size: 8,
+      duration_ms: 4200,
+      waveform: [0.2, 0.7, 0.5],
+      audio_data: audioPayload,
+    });
 
     const history = await getConversationMessages("conv-ab", USER_B, 1, 20);
-    expect(history.items[0].voice?.id).toBe(created.voice?.id);
+    expect(history.items[0].voice?.id).toBe("voice-1");
 
-    const fetchedByPeer = await getVoiceRecordingForUser(created.voice!.id, USER_B);
+    const fetchedByPeer = await getVoiceRecordingForUser("voice-1", USER_B);
     expect(fetchedByPeer.audioData.equals(audioPayload)).toBe(true);
 
     await expect(
-      getVoiceRecordingForUser(created.voice!.id, USER_OUTSIDER)
+      getVoiceRecordingForUser("voice-1", USER_OUTSIDER)
     ).rejects.toMatchObject({
       statusCode: 404,
       code: "VOICE_NOT_FOUND",
     });
 
     await expect(
-      editMessage(created.id, USER_A, "Attempted edit")
+      editMessage("msg-voice-1", USER_A, "[Encrypted message]", {
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: [
+          { recipientUserId: USER_B, recipientDeviceId: 201, type: 3, body: "enc" },
+        ],
+      })
     ).rejects.toMatchObject({
       statusCode: 400,
       code: "VOICE_MESSAGE_NOT_EDITABLE",
@@ -359,21 +378,21 @@ describe("Voice Messaging Service (unit)", () => {
 
     messages[0].deleted_at = new Date();
     await expect(
-      getVoiceRecordingForUser(created.voice!.id, USER_B)
+      getVoiceRecordingForUser("voice-1", USER_B)
     ).rejects.toMatchObject({
       statusCode: 404,
       code: "VOICE_NOT_FOUND",
     });
   });
 
-  it("enforces voice size, emptiness, and blocked relationship guards", async () => {
+  it("rejects all unencrypted voice upload inputs with 410 E2EE_REQUIRED", async () => {
     await expect(
       sendVoiceMessage("conv-ab", USER_A, {
         audioBuffer: Buffer.alloc(0),
         mimeType: "audio/webm",
         durationMs: 1000,
       })
-    ).rejects.toMatchObject({ statusCode: 400, code: "EMPTY_VOICE_AUDIO" });
+    ).rejects.toMatchObject({ statusCode: 410, code: "E2EE_REQUIRED" });
 
     await expect(
       sendVoiceMessage("conv-ab", USER_A, {
@@ -381,7 +400,7 @@ describe("Voice Messaging Service (unit)", () => {
         mimeType: "audio/webm",
         durationMs: 1000,
       })
-    ).rejects.toMatchObject({ statusCode: 413, code: "VOICE_TOO_LARGE" });
+    ).rejects.toMatchObject({ statusCode: 410, code: "E2EE_REQUIRED" });
 
     relationships.get("rel-ab")!.status = "blocked";
     await expect(
@@ -390,6 +409,6 @@ describe("Voice Messaging Service (unit)", () => {
         mimeType: "audio/mp4",
         durationMs: 1500,
       })
-    ).rejects.toMatchObject({ statusCode: 403, code: "RELATIONSHIP_BLOCKED" });
+    ).rejects.toMatchObject({ statusCode: 410, code: "E2EE_REQUIRED" });
   });
 });

@@ -19,7 +19,6 @@ import {
   setConversationMuted,
   setConversationPinned,
   updateGroupConversation,
-  updateGroupParticipantRole,
 } from "./conversations.service";
 
 export const listConversationsHandler = asyncHandler(async (req: Request, res: Response) => {
@@ -137,25 +136,6 @@ export const removeParticipantHandler = asyncHandler(async (req: Request, res: R
     message: "Member removed from group",
   });
 });
-
-export const updateParticipantRoleHandler = asyncHandler(
-  async (req: Request, res: Response) => {
-    const authUser = getAuthenticatedUser(req);
-    const conversationId = String(req.params.conversationId);
-    const userId = String(req.params.userId);
-    const participants = await updateGroupParticipantRole(
-      conversationId,
-      authUser.id,
-      userId,
-      req.body.role
-    );
-
-    res.status(200).json({
-      success: true,
-      data: participants,
-    });
-  }
-);
 
 export const leaveGroupHandler = asyncHandler(async (req: Request, res: Response) => {
   const authUser = getAuthenticatedUser(req);

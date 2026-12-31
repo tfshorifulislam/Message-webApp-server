@@ -121,9 +121,9 @@ vi.mock("../src/config/database", () => ({
       return { rows };
     }
 
-    if (normalized.startsWith("SELECT status FROM user_relationships WHERE pair_key = $1")) {
+    if (normalized.includes("FROM user_relationships WHERE pair_key = $1")) {
       const rel = findRelByPairKey(String(params[0]));
-      return { rows: rel ? [{ status: rel.status }] : [] };
+      return { rows: rel ? [rel] : [] };
     }
 
     if (normalized.includes("FROM users WHERE LOWER(username) = LOWER($1)")) {
@@ -424,7 +424,7 @@ import {
   authorizeDirectAttachmentUpload,
   sendMessage,
 } from "../src/modules/messages/messages.service";
-import { getFriendshipStatus } from "../src/modules/friendships/friendships.service";
+import { getRelationshipBetweenUsers } from "../src/modules/relationships/relationships.queries";
 import {
   blockUser,
   listBlockedUsers,
@@ -528,12 +528,28 @@ describe("Bidirectional User Blocking System (unit)", () => {
     expect(result.relationshipStatus).toBe("blocked");
     expect(result.blockedBy).toBe(USER_A);
 
-    // 1:1 messaging blocked both ways
+    // 1:1 messaging blocked both ways (with valid E2EE envelopes)
     await expect(
-      sendMessage("conv-ab", USER_B, { content: "Hi Alice" })
+      sendMessage("conv-ab", USER_B, {
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 201,
+        encryptedEnvelopes: [
+          { recipientUserId: USER_A, recipientDeviceId: 101, type: 3, body: "enc" },
+        ],
+      })
     ).rejects.toMatchObject({ statusCode: 403, code: "RELATIONSHIP_BLOCKED" });
     await expect(
-      sendMessage("conv-ab", USER_A, { content: "Hi Bob" })
+      sendMessage("conv-ab", USER_A, {
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: [
+          { recipientUserId: USER_B, recipientDeviceId: 201, type: 3, body: "enc" },
+        ],
+      })
     ).rejects.toMatchObject({ statusCode: 403, code: "RELATIONSHIP_BLOCKED" });
 
     // 1:1 calling blocked both ways
@@ -667,7 +683,7 @@ describe("Bidirectional User Blocking System (unit)", () => {
     expect(blockResult.blockedBy).toBe(USER_B);
     expect(blockResult.conversationIds).toEqual(["conv-ab"]);
 
-    // Both users cannot view each other's profiles or friendship status
+    // Both users cannot view each other's profiles and relationship status is blocked in both directions
     await expect(getUserByUsername("alice", USER_B)).rejects.toMatchObject({
       statusCode: 404,
       code: "USER_NOT_FOUND",
@@ -676,25 +692,41 @@ describe("Bidirectional User Blocking System (unit)", () => {
       statusCode: 404,
       code: "USER_NOT_FOUND",
     });
-    await expect(getFriendshipStatus(USER_A, USER_B)).rejects.toMatchObject({
-      statusCode: 404,
-      code: "USER_NOT_FOUND",
+    expect(await getRelationshipBetweenUsers(USER_A, USER_B)).toMatchObject({
+      status: "blocked",
+      blocked_by: USER_B,
     });
-    await expect(getFriendshipStatus(USER_B, USER_A)).rejects.toMatchObject({
-      statusCode: 404,
-      code: "USER_NOT_FOUND",
+    expect(await getRelationshipBetweenUsers(USER_B, USER_A)).toMatchObject({
+      status: "blocked",
+      blocked_by: USER_B,
     });
 
     // Existing conversation remains present, but both users are prevented from sending messages or attachments
     expect(conversations.has("conv-ab")).toBe(true);
     await expect(
-      sendMessage("conv-ab", USER_A, { content: "hi" })
+      sendMessage("conv-ab", USER_A, {
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: [
+          { recipientUserId: USER_B, recipientDeviceId: 201, type: 3, body: "enc" },
+        ],
+      })
     ).rejects.toMatchObject({
       statusCode: 403,
       code: "RELATIONSHIP_BLOCKED",
     });
     await expect(
-      sendMessage("conv-ab", USER_B, { content: "hi" })
+      sendMessage("conv-ab", USER_B, {
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 201,
+        encryptedEnvelopes: [
+          { recipientUserId: USER_A, recipientDeviceId: 101, type: 3, body: "enc" },
+        ],
+      })
     ).rejects.toMatchObject({
       statusCode: 403,
       code: "RELATIONSHIP_BLOCKED",
@@ -733,7 +765,8 @@ describe("Bidirectional User Blocking System (unit)", () => {
     expect(aliceFromB.id).toBe(USER_A);
     const bobFromA = await getUserByUsername("bob", USER_A);
     expect(bobFromA.id).toBe(USER_B);
-    const statusFromA = await getFriendshipStatus(USER_A, USER_B);
-    expect(statusFromA.status).toBe("none");
+    const relFromA = await getRelationshipBetweenUsers(USER_A, USER_B);
+    expect(relFromA?.status).toBe("accepted");
+    expect(relFromA?.blocked_by).toBeNull();
   });
 });

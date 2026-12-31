@@ -193,7 +193,7 @@ export async function createStatusLikeNotification(
     [input.recipientId, input.actorId, input.statusId]
   );
 
-  const row = result.rows[0];
+  const row = result?.rows?.[0];
   return row ? { id: row.id, createdAt: row.created_at } : null;
 }
 
@@ -232,7 +232,7 @@ export async function createCommentNotification(
     [input.recipientId, input.actorId, input.type, input.statusId, input.commentId]
   );
 
-  const row = result.rows[0];
+  const row = result?.rows?.[0];
   return row ? { id: row.id, createdAt: row.created_at } : null;
 }
 

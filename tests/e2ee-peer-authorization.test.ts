@@ -90,11 +90,12 @@ describe("E2EE peer bundle authorization (GET /api/e2ee/users/:userId/bundle)", 
     await registerTestDevice(u1, 1);
     await registerTestDevice(u2, 1);
 
-    // Ensure canonical ordering (user_one_id < user_two_id)
+    // Mutual follow in both directions under the current user_follows schema
     const [first, second] = u1.id < u2.id ? [u1, u2] : [u2, u1];
     await pool.query(
-      `INSERT INTO mutual_friendships (user_one_id, user_two_id)
-       VALUES ($1, $2)`,
+      `INSERT INTO user_follows (follower_id, following_id)
+       VALUES ($1, $2), ($2, $1)
+       ON CONFLICT DO NOTHING`,
       [first.id, second.id]
     );
 

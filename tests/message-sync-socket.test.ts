@@ -194,7 +194,7 @@ describe("Message synchronization: real-time socket delivery and cursor paginati
     expect([...page2Ids, ...page1Ids]).toEqual(sentIds);
   });
 
-  it("delivers legacy sendVoiceMessage message:new to User B without prior conversation:join", async () => {
+  it("rejects legacy unencrypted sendVoiceMessage with 410 E2EE_REQUIRED", async () => {
     const userA = await createUser("va");
     const userB = await createUser("vb");
 
@@ -206,29 +206,13 @@ describe("Message synchronization: real-time socket delivery and cursor paginati
     const convId = convRes.body.data.id;
     createdConversationIds.push(convId);
 
-    await request(app)
-      .post(`/api/conversations/${convId}/request/accept`)
-      .set(auth(userB));
-
-    const socketB = await connectSocket(userB);
-    const receivedVoiceIds: string[] = [];
-    socketB.on("message:new", (msg: { id: string; conversationId: string; messageType: string }) => {
-      if (msg.conversationId === convId && msg.messageType === "voice") {
-        receivedVoiceIds.push(msg.id);
-      }
-    });
-
     const voiceRes = await request(app)
       .post(`/api/conversations/${convId}/voice?durationMs=1500`)
       .set(auth(userA))
       .set("Content-Type", "audio/mp4")
       .send(Buffer.from("fake-mp4-audio-bytes"));
-    expect(voiceRes.status).toBe(201);
-
-    await new Promise<void>((resolve) => setTimeout(resolve, 350));
-    socketB.disconnect();
-
-    expect(receivedVoiceIds).toEqual([voiceRes.body.data.id]);
+    expect(voiceRes.status).toBe(410);
+    expect(voiceRes.body.error.code).toBe("E2EE_REQUIRED");
   });
 
   it("defaults to 15 messages per page and paginates older 15-message pages via nextCursor", async () => {
@@ -250,8 +234,15 @@ describe("Message synchronization: real-time socket delivery and cursor paginati
     const sentIds: string[] = [];
     for (let i = 1; i <= 35; i++) {
       const msg = await sendMessage(convId, userA.id, {
-        content: `Msg ${i}`,
+        content: "[Encrypted message]",
         messageType: "text",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: [
+          { recipientUserId: userA.id, recipientDeviceId: 101, type: 9, body: `S_${i}` },
+          { recipientUserId: userB.id, recipientDeviceId: 202, type: 3, body: `P_${i}` },
+        ],
       });
       sentIds.push(msg.id);
     }
@@ -328,7 +319,18 @@ describe("Message synchronization: real-time socket delivery and cursor paginati
         }>((resolve) => {
           socketA.emit(
             "message:send",
-            { conversationId: convId, content: "should trigger 503", messageType: "text" },
+            {
+              conversationId: convId,
+              content: "[Encrypted message]",
+              messageType: "text",
+              isEncrypted: true,
+              encryptionVersion: 1,
+              senderDeviceId: 101,
+              encryptedEnvelopes: [
+                { recipientUserId: userA.id, recipientDeviceId: 101, type: 9, body: "ov:a" },
+                { recipientUserId: userB.id, recipientDeviceId: 202, type: 3, body: "ov:b" },
+              ],
+            },
             resolve
           );
         });

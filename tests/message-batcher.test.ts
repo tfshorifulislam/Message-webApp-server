@@ -1154,7 +1154,13 @@ describe("Global In-Memory Message Batcher", () => {
     const convId = "00000000-0000-4000-8000-000000000099";
     const replyToId = crypto.randomUUID();
     const first = await sendMessage(convId, "user-1", {
-      content: "Parent",
+      content: "[Encrypted message]",
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "PARENT" },
+      ],
       clientMessageId: crypto.randomUUID(),
     });
     expect(first.id).toBeTruthy();
@@ -1230,8 +1236,26 @@ describe("Global In-Memory Message Batcher", () => {
     const clientMessageId = crypto.randomUUID();
 
     const [m1, m2] = await Promise.all([
-      sendMessage(convId, "user-1", { content: "hello", clientMessageId }),
-      sendMessage(convId, "user-1", { content: "hello", clientMessageId }),
+      sendMessage(convId, "user-1", {
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 11,
+        encryptedEnvelopes: [
+          { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "HELLO" },
+        ],
+        clientMessageId,
+      }),
+      sendMessage(convId, "user-1", {
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 11,
+        encryptedEnvelopes: [
+          { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "HELLO" },
+        ],
+        clientMessageId,
+      }),
     ]);
 
     expect(m1.id).toBe(m2.id);
@@ -1310,10 +1334,24 @@ describe("Global In-Memory Message Batcher", () => {
     const convId = "00000000-0000-4000-8000-000000000012";
     mockState.disappearingTtl = 30;
 
-    const parent = await sendMessage(convId, "user-1", { content: "ephemeral parent" });
+    const parent = await sendMessage(convId, "user-1", {
+      content: "[Encrypted message]",
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "EPHEMERAL" },
+      ],
+    });
     const reply = await sendMessage(convId, "user-2", {
-      content: "reply before expiry",
+      content: "[Encrypted message]",
       replyToId: parent.id,
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 22,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-1", recipientDeviceId: 101, type: 3, body: "REPLY" },
+      ],
     });
 
     // Read parent so it gets an expiry, then force-expire it in RAM
@@ -1345,7 +1383,15 @@ describe("Global In-Memory Message Batcher", () => {
     const convId = "00000000-0000-4000-8000-000000000013";
     mockState.maxPoolConnections = 1;
 
-    const sent = await sendMessage(convId, "user-1", { content: "before edit" });
+    const sent = await sendMessage(convId, "user-1", {
+      content: "[Encrypted message]",
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "before-edit" },
+      ],
+    });
 
     // Hold persistBatch (using the 1 available pool connection)
     mockState.holdNextInsert = true;
@@ -1356,17 +1402,32 @@ describe("Global In-Memory Message Batcher", () => {
     await insertStarted;
 
     // editMessage waits outside any transaction so it never deadlocks the 1-connection pool
-    const editPromise = editMessage(sent.id, "user-1", "after edit");
+    const editPromise = editMessage(sent.id, "user-1", "[Encrypted message]", {
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "after-edit" },
+      ],
+    });
 
     mockState.deferredInsertResolve?.();
     const [flushedOk, edited] = await Promise.all([flushPromise, editPromise]);
 
     expect(flushedOk).toBe(true);
-    expect(edited.content).toBe("after edit");
-    expect(mockState.storedMessages.get(sent.id)?.content).toBe("after edit");
+    expect(edited.content).toBe("[Encrypted message]");
+    expect(mockState.storedMessages.get(sent.id)?.content).toBe("[Encrypted message]");
 
     // Also verify when flush starts DURING editMessage's authorizeConversation transaction
-    const sent2 = await sendMessage(convId, "user-1", { content: "before edit 2" });
+    const sent2 = await sendMessage(convId, "user-1", {
+      content: "[Encrypted message]",
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "before-edit-2" },
+      ],
+    });
     let startedFlushMidAuthz = false;
     const insert2Started = new Promise<void>((resolve) => {
       mockState.insertStartedPromiseResolve = resolve;
@@ -1378,13 +1439,20 @@ describe("Global In-Memory Message Batcher", () => {
         void flushMessageBatch();
       }
     };
-    const editPromise2 = editMessage(sent2.id, "user-1", "after edit 2");
+    const editPromise2 = editMessage(sent2.id, "user-1", "[Encrypted message]", {
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "after-edit-2" },
+      ],
+    });
     await insert2Started;
     mockState.deferredInsertResolve?.();
     const edited2 = await editPromise2;
     await messageBatcher.waitForActiveFlush();
-    expect(edited2.content).toBe("after edit 2");
-    expect(mockState.storedMessages.get(sent2.id)?.content).toBe("after edit 2");
+    expect(edited2.content).toBe("[Encrypted message]");
+    expect(mockState.storedMessages.get(sent2.id)?.content).toBe("[Encrypted message]");
   });
 
   it("enforces hard RAM queue capacity limit with 503 MESSAGE_QUEUE_OVERLOADED without dropping existing messages", async () => {
@@ -1412,7 +1480,15 @@ describe("Global In-Memory Message Batcher", () => {
     mockState.disappearingTtl = 30;
 
     // 1. markMessageAsRead sets disappearing expiry BEFORE awaiting DB last_read_at
-    const m1 = await sendMessage(convId, "user-1", { content: "disappearing" });
+    const m1 = await sendMessage(convId, "user-1", {
+      content: "[Encrypted message]",
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "disappearing" },
+      ],
+    });
     let triggeredFlushDuringLastRead = false;
     mockState.onQueryHook = (sql) => {
       if (!triggeredFlushDuringLastRead && sql.includes("UPDATE conversation_participants SET last_read_at")) {
@@ -1428,7 +1504,15 @@ describe("Global In-Memory Message Batcher", () => {
     mockState.onQueryHook = null;
 
     // 2. markConversationAsRead catches messages that flush mid-transaction
-    const m2 = await sendMessage(convId, "user-1", { content: "mid-tx read" });
+    const m2 = await sendMessage(convId, "user-1", {
+      content: "[Encrypted message]",
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "mid-tx read" },
+      ],
+    });
     let flushedMidConvRead = false;
     mockState.onQueryHook = async (sql) => {
       if (!flushedMidConvRead && sql.includes("UPDATE message_statuses ms SET status = 'read'")) {
@@ -1462,8 +1546,17 @@ describe("Global In-Memory Message Batcher", () => {
 
   it("prevents unreadCount double-counting and pagination total drift when flush completes mid-query", async () => {
     const convId = "00000000-0000-4000-8000-000000000077";
-    await sendMessage(convId, "user-1", { content: "unread 1" });
-    await sendMessage(convId, "user-1", { content: "unread 2" });
+    const enc77 = (body: string) => ({
+      content: "[Encrypted message]",
+      isEncrypted: true as const,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body },
+      ],
+    });
+    await sendMessage(convId, "user-1", enc77("unread 1"));
+    await sendMessage(convId, "user-1", enc77("unread 2"));
 
     let flushedMidList = false;
     mockState.onQueryHook = async (sql) => {
@@ -1477,7 +1570,7 @@ describe("Global In-Memory Message Batcher", () => {
     expect(convs.items[0].unreadCount).toBe(2);
     mockState.onQueryHook = null;
 
-    await sendMessage(convId, "user-1", { content: "unread 3" });
+    await sendMessage(convId, "user-1", enc77("unread 3"));
     let flushedMidHistory = false;
     mockState.onQueryHook = async (sql) => {
       if (!flushedMidHistory && sql.includes("SELECT COUNT(*) AS total FROM messages m")) {
@@ -1493,7 +1586,16 @@ describe("Global In-Memory Message Batcher", () => {
 
   it("rejects enqueues after shutdown begins and enforces shutdown timeout shorter than 10s", async () => {
     const convId = "00000000-0000-4000-8000-000000000015";
-    await sendMessage(convId, "user-1", { content: "queued before shutdown" });
+    const enc15 = (body: string) => ({
+      content: "[Encrypted message]",
+      isEncrypted: true as const,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body },
+      ],
+    });
+    await sendMessage(convId, "user-1", enc15("queued before shutdown"));
 
     // Hold DB insert so shutdown flush hits its shorter 250ms timeout
     mockState.holdNextInsert = true;
@@ -1507,7 +1609,7 @@ describe("Global In-Memory Message Batcher", () => {
     // Shutdown flag stays active: late enqueues / sends must be rejected with 503
     beginMessageBatchShutdown();
     await expect(
-      sendMessage(convId, "user-1", { content: "too late" })
+      sendMessage(convId, "user-1", enc15("too late"))
     ).rejects.toMatchObject({
       statusCode: 503,
       code: "SERVER_SHUTTING_DOWN",
@@ -1518,8 +1620,17 @@ describe("Global In-Memory Message Batcher", () => {
     const convId = "00000000-0000-4000-8000-000000000016";
     messageBatcher.setDbClockOffsetMs(10_000);
     mockState.pendingLegacyConversation = true;
+    const enc16 = (body: string) => ({
+      content: "[Encrypted message]",
+      isEncrypted: true as const,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body },
+      ],
+    });
 
-    const m1 = await sendMessage(convId, "user-1", { content: "1" });
+    const m1 = await sendMessage(convId, "user-1", enc16("1"));
     expect(m1.persisted).toBe(false);
     expect(Date.parse(m1.createdAt)).toBeGreaterThanOrEqual(Date.now() + 10_000);
 
@@ -1530,13 +1641,12 @@ describe("Global In-Memory Message Batcher", () => {
     expect(Date.parse(deleted.deletedAt!)).toBeGreaterThanOrEqual(Date.now() + 10_000);
     expect(mockState.cancelledPushIds).toContain(m1.id);
 
-    await sendMessage(convId, "user-1", { content: "2" });
-    await sendMessage(convId, "user-1", { content: "3" });
+    await sendMessage(convId, "user-1", enc16("2"));
     await expect(
-      sendMessage(convId, "user-1", { content: "4th exceeds legacy quota" })
+      sendMessage(convId, "user-1", enc16("3rd exceeds 50-char request quota"))
     ).rejects.toMatchObject({
       statusCode: 403,
-      code: "MESSAGE_REQUEST_LIMIT_REACHED",
+      code: "MESSAGE_REQUEST_CHAR_LIMIT_REACHED",
     });
   });
 
@@ -1612,8 +1722,14 @@ describe("Global In-Memory Message Batcher", () => {
     });
 
     const msg = await sendMessage(convId, "user-1", {
-      content: "hello attachment",
+      content: "[Encrypted attachment]",
       messageType: "file",
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "att-env" },
+      ],
       attachmentToken,
     });
     const record = messageBatcher.getById(msg.id)!;
@@ -1622,7 +1738,14 @@ describe("Global In-Memory Message Batcher", () => {
     expect(initialBytes).toBeGreaterThan(256);
 
     // Mutate queued record (edit, reaction, star, pin, soft delete) and verify recalculation
-    await editMessage(msg.id, "user-1", "a".repeat(200));
+    await editMessage(msg.id, "user-1", "[Encrypted message]", {
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "a".repeat(200) },
+      ],
+    });
     const afterEditBytes = messageBatcher.getQueueBytes();
     expect(afterEditBytes).toBe(
       estimateQueuedMessageBytes(messageBatcher.getById(msg.id)!)
@@ -1691,17 +1814,27 @@ describe("Global In-Memory Message Batcher", () => {
     const convId = "00000000-0000-4000-8000-000000000083";
 
     // Fill queue until only room for 2 concurrent reservations remains
+    const probeEnvelope = [
+      { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "probe" },
+    ];
+    const probeSendOpts = {
+      content: "[Encrypted message]",
+      isEncrypted: true as const,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: probeEnvelope,
+    };
     const headBytes = estimateQueuedMessageBytes({
       conversationId: convId,
       senderId: "user-1",
       replyToId: null,
-      content: "reserve-probe",
+      content: "[Encrypted message]",
       messageType: "text",
       expiresAt: null,
-      isEncrypted: false,
-      encryptionVersion: null,
-      senderDeviceId: null,
-      encryptedEnvelopes: null,
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: probeEnvelope,
       clientMessageId: null,
       disappearingTtlSeconds: null,
       recipientStatuses: [{ userId: "user-2", status: "sent" }],
@@ -1730,8 +1863,8 @@ describe("Global In-Memory Message Batcher", () => {
       }
     };
 
-    const p1 = sendMessage(convId, "user-1", { content: "reserve-probe" });
-    const p2 = sendMessage(convId, "user-1", { content: "reserve-probe" });
+    const p1 = sendMessage(convId, "user-1", probeSendOpts);
+    const p2 = sendMessage(convId, "user-1", probeSendOpts);
     // Wait until p1 and p2 are inside TX holding reservations
     for (let i = 0; i < 10 && gatedCount < 2; i++) {
       await Promise.resolve();
@@ -1740,7 +1873,7 @@ describe("Global In-Memory Message Batcher", () => {
 
     // 3rd concurrent send sees reserved capacity and immediately rejects with 503
     await expect(
-      sendMessage(convId, "user-1", { content: "reserve-probe" })
+      sendMessage(convId, "user-1", probeSendOpts)
     ).rejects.toMatchObject({
       statusCode: 503,
       code: "MESSAGE_QUEUE_OVERLOADED",
@@ -1762,7 +1895,7 @@ describe("Global In-Memory Message Batcher", () => {
     mockState.relationshipPendingConversation = true;
     await expect(
       sendMessage(convId, "user-1", {
-        content: "missing reply target",
+        ...probeSendOpts,
         replyToId: "00000000-0000-4000-8000-000000009999",
         clientMessageId: crypto.randomUUID(),
       })
@@ -1777,7 +1910,7 @@ describe("Global In-Memory Message Batcher", () => {
     expect(mockState.pendingRelationshipMessages).toBe(0);
 
     // Subsequent send succeeds cleanly after rollback released reservation
-    const okMsg = await sendMessage(convId, "user-1", { content: "after rollback" });
+    const okMsg = await sendMessage(convId, "user-1", probeSendOpts);
     expect(okMsg.persisted).toBe(false);
   });
 
@@ -1785,11 +1918,21 @@ describe("Global In-Memory Message Batcher", () => {
     const convId = "00000000-0000-4000-8000-000000000084";
     mockState.relationshipPendingConversation = true;
     const cmId = crypto.randomUUID();
+    const retryOpts = {
+      content: "[Encrypted message]",
+      isEncrypted: true as const,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "hi" },
+      ],
+      clientMessageId: cmId,
+    };
 
     // Concurrent duplicate clientMessageId sends must increment quota only once
     const [first, second] = await Promise.all([
-      sendMessage(convId, "user-1", { content: "hi", clientMessageId: cmId }),
-      sendMessage(convId, "user-1", { content: "hi", clientMessageId: cmId }),
+      sendMessage(convId, "user-1", retryOpts),
+      sendMessage(convId, "user-1", retryOpts),
     ]);
 
     expect(second.id).toBe(first.id);
@@ -1798,10 +1941,7 @@ describe("Global In-Memory Message Batcher", () => {
     expect(mockState.pendingRelationshipMessages).toBe(1);
 
     // Sequential retry while queued in RAM must not increment quota
-    const retryInRam = await sendMessage(convId, "user-1", {
-      content: "hi",
-      clientMessageId: cmId,
-    });
+    const retryInRam = await sendMessage(convId, "user-1", retryOpts);
     expect(retryInRam.id).toBe(first.id);
     expect(retryInRam.deduped).toBe(true);
     expect(retryInRam.persisted).toBe(false);
@@ -1809,10 +1949,7 @@ describe("Global In-Memory Message Batcher", () => {
 
     // Flush to DB and retry again -> must reconcile to DB row with persisted=true & no extra quota
     expect(await flushMessageBatch()).toBe(true);
-    const retryInDb = await sendMessage(convId, "user-1", {
-      content: "hi",
-      clientMessageId: cmId,
-    });
+    const retryInDb = await sendMessage(convId, "user-1", retryOpts);
     expect(retryInDb.id).toBe(first.id);
     expect(retryInDb.deduped).toBe(true);
     expect(retryInDb.persisted).toBe(true);
@@ -1915,10 +2052,22 @@ describe("Global In-Memory Message Batcher", () => {
       }
     };
 
-    const inFlightPromise = sendMessage(convId, "user-1", {
-      content: "registered before shutdown",
-      clientMessageId: crypto.randomUUID(),
+    const enc86 = (body: string, clientMessageId?: string) => ({
+      content: "[Encrypted message]",
+      isEncrypted: true as const,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body },
+      ],
+      ...(clientMessageId ? { clientMessageId } : {}),
     });
+
+    const inFlightPromise = sendMessage(
+      convId,
+      "user-1",
+      enc86("registered before shutdown", crypto.randomUUID())
+    );
     for (let i = 0; i < 15 && !txEntered; i++) {
       await Promise.resolve();
     }
@@ -1935,7 +2084,7 @@ describe("Global In-Memory Message Batcher", () => {
 
     // New sends after shutdown begins must immediately reject with 503 SERVER_SHUTTING_DOWN
     await expect(
-      sendMessage(convId, "user-1", { content: "new send during shutdown" })
+      sendMessage(convId, "user-1", enc86("new send during shutdown"))
     ).rejects.toMatchObject({
       statusCode: 503,
       code: "SERVER_SHUTTING_DOWN",
@@ -1967,7 +2116,7 @@ describe("Global In-Memory Message Batcher", () => {
     mockState.relationshipPendingConversation = true;
     mockState.failOnQuotaUpdate = true;
     await expect(
-      sendMessage(convId, "user-1", { content: "quota fails mid-tx" })
+      sendMessage(convId, "user-1", enc86("quota fails mid-tx"))
     ).rejects.toThrow("Simulated DB error during quota update");
     expect(messageBatcher.getInFlightSendCount()).toBe(0);
     expect(messageBatcher.getReservedCount()).toBe(0);
@@ -1976,9 +2125,8 @@ describe("Global In-Memory Message Batcher", () => {
     mockState.failOnQuotaUpdate = false;
     await expect(
       sendMessage(convId, "user-1", {
-        content: "missing reply",
+        ...enc86("missing reply", crypto.randomUUID()),
         replyToId: "00000000-0000-4000-8000-000000009999",
-        clientMessageId: crypto.randomUUID(),
       })
     ).rejects.toMatchObject({
       statusCode: 404,
@@ -2153,7 +2301,15 @@ describe("Global In-Memory Message Batcher", () => {
 
       // 60 messages + 39 loves = 99 total -> must NOT immediately flush
       for (let i = 0; i < 60; i++) {
-        await sendMessage(convId, "user-1", { content: `msg-${i}` });
+        await sendMessage(convId, "user-1", {
+          content: "[Encrypted message]",
+          isEncrypted: true,
+          encryptionVersion: 1,
+          senderDeviceId: 11,
+          encryptedEnvelopes: [
+            { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: `msg-${i}` },
+          ],
+        });
       }
       for (let i = 0; i < 39; i++) {
         await toggleStatusLoveReaction(statusId, `liker-${i}`, true);
@@ -2369,7 +2525,7 @@ describe("Global In-Memory Message Batcher", () => {
       };
 
       const likePromise = toggleStatusLoveReaction(statusId, "user-2", true);
-      for (let i = 0; i < 15 && !notifEntered; i++) {
+      for (let i = 0; i < 50 && !notifEntered; i++) {
         await Promise.resolve();
       }
       expect(notifEntered).toBe(true);

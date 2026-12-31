@@ -614,23 +614,29 @@ export async function listPostComments(
     )`;
   const offset = (page - 1) * limit;
 
-  const [countRes, rowsRes] = await Promise.all([
-    query<{ total: string }>(
-      `SELECT COUNT(*)::text AS total FROM post_comments c WHERE ${where}`,
-      [postId]
-    ),
-    query<PostCommentRow>(
-      `${COMMENT_SELECT} WHERE ${where}
+  const res = await query<PostCommentRow & { total: number | string; id: string | null }>(
+    `WITH total_count AS (
+       SELECT COUNT(*)::int AS total FROM post_comments c WHERE ${where}
+     ),
+     page_rows AS (
+       ${COMMENT_SELECT} WHERE ${where}
        ORDER BY c.created_at ASC, c.id ASC
-       LIMIT $2 OFFSET $3`,
-      [postId, limit, offset]
-    ),
-  ]);
+       LIMIT $2 OFFSET $3
+     )
+     SELECT tc.total, pr.*
+     FROM total_count tc
+     LEFT JOIN page_rows pr ON TRUE
+     ORDER BY pr.created_at ASC NULLS LAST, pr.id ASC NULLS LAST`,
+    [postId, limit, offset]
+  );
 
-  const total = Number(countRes.rows[0]?.total ?? 0);
+  const total = Number(res.rows[0]?.total ?? 0);
+  const actualRows = res.rows.filter(
+    (row): row is PostCommentRow & { total: number | string } => row.id !== null
+  );
   return {
     items: await Promise.all(
-      rowsRes.rows.map((row) => mapAndSignCommentRow(row, viewerUserId))
+      actualRows.map((row) => mapAndSignCommentRow(row, viewerUserId))
     ),
     commentCount: Number(post.comment_count ?? 0),
     pagination: {
@@ -668,23 +674,29 @@ export async function listPostCommentReplies(
     AND ${VISIBLE_COMMENT_CONDITION("c")}`;
   const offset = (page - 1) * limit;
 
-  const [countRes, rowsRes] = await Promise.all([
-    query<{ total: string }>(
-      `SELECT COUNT(*)::text AS total FROM post_comments c WHERE ${where}`,
-      [postId, commentId]
-    ),
-    query<PostCommentRow>(
-      `${COMMENT_SELECT} WHERE ${where}
+  const res = await query<PostCommentRow & { total: number | string; id: string | null }>(
+    `WITH total_count AS (
+       SELECT COUNT(*)::int AS total FROM post_comments c WHERE ${where}
+     ),
+     page_rows AS (
+       ${COMMENT_SELECT} WHERE ${where}
        ORDER BY c.created_at ASC, c.id ASC
-       LIMIT $3 OFFSET $4`,
-      [postId, commentId, limit, offset]
-    ),
-  ]);
+       LIMIT $3 OFFSET $4
+     )
+     SELECT tc.total, pr.*
+     FROM total_count tc
+     LEFT JOIN page_rows pr ON TRUE
+     ORDER BY pr.created_at ASC NULLS LAST, pr.id ASC NULLS LAST`,
+    [postId, commentId, limit, offset]
+  );
 
-  const total = Number(countRes.rows[0]?.total ?? 0);
+  const total = Number(res.rows[0]?.total ?? 0);
+  const actualRows = res.rows.filter(
+    (row): row is PostCommentRow & { total: number | string } => row.id !== null
+  );
   return {
     items: await Promise.all(
-      rowsRes.rows.map((row) => mapAndSignCommentRow(row, viewerUserId))
+      actualRows.map((row) => mapAndSignCommentRow(row, viewerUserId))
     ),
     pagination: {
       page,

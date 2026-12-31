@@ -9,7 +9,6 @@ import {
   closePollHandler,
   createPollHandler,
   getPollByIdHandler,
-  getPollResultsHandler,
   voteOnPollHandler,
 } from "./polls.controller";
 import {
@@ -32,12 +31,6 @@ router.get(
   "/:pollId",
   validate({ params: pollIdParamSchema }),
   getPollByIdHandler
-);
-
-router.get(
-  "/:pollId/results",
-  validate({ params: pollIdParamSchema }),
-  getPollResultsHandler
 );
 
 router.post(

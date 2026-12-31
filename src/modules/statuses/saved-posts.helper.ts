@@ -263,6 +263,14 @@ export async function listSavedStatuses(
              OR (ur.user_one_id = s.user_id AND ur.user_two_id = $1)
            )
        )
+       AND (
+         COALESCE((u.privacy_settings->>'privateAccount')::boolean, FALSE) = FALSE
+         OR s.user_id = $1
+         OR EXISTS (
+           SELECT 1 FROM user_follows uf
+           WHERE uf.follower_id = $1 AND uf.following_id = s.user_id
+         )
+       )
      ORDER BY sp.created_at DESC, sp.status_id DESC
      LIMIT $2 OFFSET $3`,
     [userId, limit, offset]

@@ -13,6 +13,7 @@ vi.mock("../src/modules/conversations/conversations.service", () => ({
       throw new AppError("Not a participant of this conversation", 403, "FORBIDDEN");
     }
   }),
+  isPrivateConversationBlocked: vi.fn(async () => false),
 }));
 
 vi.mock("../src/config/database", () => ({

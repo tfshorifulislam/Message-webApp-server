@@ -18,7 +18,6 @@ import {
   rejectMessageRequestHandler,
   removeParticipantHandler,
   updateGroupHandler,
-  updateParticipantRoleHandler,
 } from "./conversations.controller";
 import {
   addParticipantsSchema,
@@ -31,7 +30,6 @@ import {
   participantUserIdParamSchema,
   pinConversationSchema,
   updateGroupSchema,
-  updateParticipantRoleSchema,
 } from "./conversations.validation";
 
 const router = Router();
@@ -84,15 +82,6 @@ router.delete(
   "/:conversationId/participants/:userId",
   validate({ params: participantUserIdParamSchema }),
   removeParticipantHandler
-);
-
-router.patch(
-  "/:conversationId/participants/:userId/role",
-  validate({
-    params: participantUserIdParamSchema,
-    body: updateParticipantRoleSchema,
-  }),
-  updateParticipantRoleHandler
 );
 
 router.post(

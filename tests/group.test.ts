@@ -195,32 +195,6 @@ describe("Callink Group Chat Integration Tests", () => {
       .send({ memberIds: [userD.id] });
     expect(dupRes.status).toBe(409);
 
-    // Promote userB to admin
-    const promoteRes = await request(app)
-      .patch(`/api/conversations/${groupId}/participants/${userB.id}/role`)
-      .set("Cookie", userA.cookieHeader)
-      .set("x-csrf-token", userA.csrf)
-      .send({ role: "admin" });
-    expect(promoteRes.status).toBe(200);
-    const promotedB = promoteRes.body.data.find((p: { id: string }) => p.id === userB.id);
-    expect(promotedB.role).toBe("admin");
-
-    // Demote userB back to member
-    const demoteRes = await request(app)
-      .patch(`/api/conversations/${groupId}/participants/${userB.id}/role`)
-      .set("Cookie", userA.cookieHeader)
-      .set("x-csrf-token", userA.csrf)
-      .send({ role: "member" });
-    expect(demoteRes.status).toBe(200);
-
-    // Cannot demote last admin (userA)
-    const lastAdminDemote = await request(app)
-      .patch(`/api/conversations/${groupId}/participants/${userA.id}/role`)
-      .set("Cookie", userA.cookieHeader)
-      .set("x-csrf-token", userA.csrf)
-      .send({ role: "member" });
-    expect(lastAdminDemote.status).toBe(400);
-
     // Remove userD
     const removeRes = await request(app)
       .delete(`/api/conversations/${groupId}/participants/${userD.id}`)
@@ -268,16 +242,16 @@ describe("Callink Group Chat Integration Tests", () => {
       });
       expect(unauthorizedJoin.ok).toBe(false);
 
-      const receivedB = new Promise<{ id: string; content: string }>((resolve) => {
+      const receivedB = new Promise<{ id: string; content: string; isEncrypted: boolean }>((resolve) => {
         socketB.on("message:new", (msg) => {
-          if (msg.conversationId === groupId && msg.content === "Hello group!") {
+          if (msg.conversationId === groupId && msg.isEncrypted) {
             resolve(msg);
           }
         });
       });
-      const receivedC = new Promise<{ id: string; content: string }>((resolve) => {
+      const receivedC = new Promise<{ id: string; content: string; isEncrypted: boolean }>((resolve) => {
         socketC.on("message:new", (msg) => {
-          if (msg.conversationId === groupId && msg.content === "Hello group!") {
+          if (msg.conversationId === groupId && msg.isEncrypted) {
             resolve(msg);
           }
         });
@@ -286,7 +260,18 @@ describe("Callink Group Chat Integration Tests", () => {
       const sendAck = await new Promise<{ ok: boolean; data: { id: string } }>((resolve) => {
         socketA.emit(
           "message:send",
-          { conversationId: groupId, content: "Hello group!" },
+          {
+            conversationId: groupId,
+            content: "[Encrypted message]",
+            isEncrypted: true,
+            encryptionVersion: 1,
+            senderDeviceId: 101,
+            encryptedEnvelopes: [
+              { recipientUserId: userA.id, recipientDeviceId: 101, type: 9, body: "grp:a" },
+              { recipientUserId: userB.id, recipientDeviceId: 201, type: 3, body: "grp:b" },
+              { recipientUserId: userC.id, recipientDeviceId: 301, type: 3, body: "grp:c" },
+            ],
+          },
           (ack: { ok: boolean; data: { id: string } }) => resolve(ack)
         );
       });

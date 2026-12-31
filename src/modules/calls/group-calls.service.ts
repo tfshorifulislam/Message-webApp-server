@@ -127,6 +127,20 @@ export function clearActiveGroupCallForConversation(
   }
 }
 
+export function clearAllActiveGroupCallSessions(): void {
+  for (const session of activeGroupCallsById.values()) {
+    for (const participant of session.participants.values()) {
+      if (participant.disconnectTimer) {
+        clearTimeout(participant.disconnectTimer);
+        participant.disconnectTimer = null;
+      }
+    }
+  }
+  activeGroupCallsById.clear();
+  activeGroupCallByConversation.clear();
+  activeGroupCallByUser.clear();
+}
+
 registerConversationCleanupHook(clearActiveGroupCallForConversation);
 
 async function getGroupMetaAndMemberIds(

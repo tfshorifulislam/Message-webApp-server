@@ -7,6 +7,7 @@ import {
   cleanupStaleCallsOnStartup,
   clearAllActiveCallSessions,
 } from "./modules/calls/calls.service";
+import { clearAllActiveGroupCallSessions } from "./modules/calls/group-calls.service";
 import {
   startDisappearingCleanupJob,
   stopDisappearingCleanupJob,
@@ -76,6 +77,7 @@ async function startServer(): Promise<void> {
         stopRateLimitCleanupJob();
         stopPushDeliveryWorker();
         clearAllActiveCallSessions();
+        clearAllActiveGroupCallSessions();
         clearAllOnlineUsers();
 
         io.disconnectSockets(true);

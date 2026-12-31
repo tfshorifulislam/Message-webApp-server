@@ -118,10 +118,21 @@ describe("Message Replies & 7-Emoji Reactions API", () => {
   });
 
   it("supports all 7 Unicode reactions, single-reaction switching, toggle removal, invalid rejection, and real-time sync between participants", async () => {
+    const makeEnvelopes = (tag: string) => [
+      { recipientUserId: userA.id, recipientDeviceId: 101, type: 3, body: `${tag}:a` },
+      { recipientUserId: userB.id, recipientDeviceId: 201, type: 3, body: `${tag}:b` },
+    ];
+
     const sent = await request(app)
       .post(`/api/conversations/${conversationId}/messages`)
       .set(auth(userA))
-      .send({ content: "React to this message!" });
+      .send({
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: makeEnvelopes("react"),
+      });
     expect(sent.status).toBe(201);
     const messageId = sent.body.data.id;
 
@@ -245,10 +256,21 @@ describe("Message Replies & 7-Emoji Reactions API", () => {
 
   it("hydrates replyTo context for text, image, video, voice, pagination, and deleted originals", async () => {
     // Seed original messages across text, image, video, and voice directly so all attachment types are covered.
+    const makeEnvelopes = (tag: string) => [
+      { recipientUserId: userA.id, recipientDeviceId: 101, type: 3, body: `${tag}:a` },
+      { recipientUserId: userB.id, recipientDeviceId: 201, type: 3, body: `${tag}:b` },
+    ];
+
     const origText = await request(app)
       .post(`/api/conversations/${conversationId}/messages`)
       .set(auth(userB))
-      .send({ content: "Original quoted text" });
+      .send({
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 201,
+        encryptedEnvelopes: makeEnvelopes("orig"),
+      });
     expect(origText.status).toBe(201);
     const origTextId = origText.body.data.id;
 
@@ -292,21 +314,35 @@ describe("Message Replies & 7-Emoji Reactions API", () => {
     const rText = await request(app)
       .post(`/api/conversations/${conversationId}/messages`)
       .set(auth(userA))
-      .send({ content: "Replying to text", replyToId: origTextId });
+      .send({
+        content: "[Encrypted message]",
+        replyToId: origTextId,
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: makeEnvelopes("rtext"),
+      });
     expect(rText.status).toBe(201);
     expect(rText.body.data.replyTo).toMatchObject({
       id: origTextId,
       senderId: userB.id,
       senderName: "Bob Peer",
       messageType: "text",
-      content: "Original quoted text",
+      content: "[Encrypted message]",
       isUnavailable: false,
     });
 
     const rImg = await request(app)
       .post(`/api/conversations/${conversationId}/messages`)
       .set(auth(userA))
-      .send({ content: "Nice photo!", replyToId: origImageId });
+      .send({
+        content: "[Encrypted message]",
+        replyToId: origImageId,
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: makeEnvelopes("rimg"),
+      });
     expect(rImg.status).toBe(201);
     expect(rImg.body.data.replyTo).toMatchObject({
       id: origImageId,
@@ -318,14 +354,28 @@ describe("Message Replies & 7-Emoji Reactions API", () => {
     const rVid = await request(app)
       .post(`/api/conversations/${conversationId}/messages`)
       .set(auth(userA))
-      .send({ content: "Cool video!", replyToId: origVideoId });
+      .send({
+        content: "[Encrypted message]",
+        replyToId: origVideoId,
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: makeEnvelopes("rvid"),
+      });
     expect(rVid.status).toBe(201);
     expect(rVid.body.data.replyTo?.attachment?.mimeType).toBe("video/mp4");
 
     const rVoice = await request(app)
       .post(`/api/conversations/${conversationId}/messages`)
       .set(auth(userA))
-      .send({ content: "Heard it!", replyToId: origVoiceId });
+      .send({
+        content: "[Encrypted message]",
+        replyToId: origVoiceId,
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: makeEnvelopes("rvoice"),
+      });
     expect(rVoice.status).toBe(201);
     expect(rVoice.body.data.replyTo).toMatchObject({
       id: origVoiceId,
@@ -344,7 +394,7 @@ describe("Message Replies & 7-Emoji Reactions API", () => {
       .set(auth(userA));
     expect(page2.status).toBe(200);
     const rTextInPage = page2.body.data.find((m: { id: string }) => m.id === rText.body.data.id);
-    expect(rTextInPage?.replyTo?.content).toBe("Original quoted text");
+    expect(rTextInPage?.replyTo?.content).toBe("[Encrypted message]");
 
     // Soft-delete the original text message -> replyTo resolves safe unavailable state.
     const delRes = await request(app)

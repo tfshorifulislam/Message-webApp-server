@@ -92,7 +92,7 @@ describe("Message Requests Integration Tests", () => {
     await closeDatabasePool();
   });
 
-  it("enforces 3-message / 50-char limits via REST & Socket.IO until accepted", async () => {
+  it("enforces message-request limits via REST & Socket.IO until accepted", async () => {
     const createRes = await request(app)
       .post("/api/conversations")
       .set("Cookie", userA.cookieHeader)
@@ -104,39 +104,43 @@ describe("Message Requests Integration Tests", () => {
     expect(createRes.body.data.requestInitiatorId).toBe(userA.id);
     const convId = createRes.body.data.id as string;
 
-    // 3 messages totaling 45 chars
+    const makeEnvelopes = (tag: string) => [
+      { recipientUserId: userA.id, recipientDeviceId: 101, type: 9, body: `${tag}:a` },
+      { recipientUserId: userB.id, recipientDeviceId: 201, type: 3, body: `${tag}:b` },
+    ];
+    const encBody = (tag: string) => ({
+      content: "[Encrypted message]",
+      isEncrypted: true as const,
+      encryptionVersion: 1,
+      senderDeviceId: 101,
+      encryptedEnvelopes: makeEnvelopes(tag),
+    });
+
+    // 2 encrypted messages (2 * 19 = 38 chars <= 50) succeed while pending
     const m1 = await request(app)
       .post(`/api/conversations/${convId}/messages`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
-      .send({ content: "a".repeat(20) });
+      .send(encBody("m1"));
     expect(m1.status).toBe(201);
 
     const m2 = await request(app)
       .post(`/api/conversations/${convId}/messages`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
-      .send({ content: "b".repeat(15) });
+      .send(encBody("m2"));
     expect(m2.status).toBe(201);
 
-    // 3rd message exceeding 50 chars total blocked
+    // 3rd encrypted message (3 * 19 = 57 > 50 chars) blocked
     const m3TooLong = await request(app)
       .post(`/api/conversations/${convId}/messages`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
-      .send({ content: "c".repeat(16) });
+      .send(encBody("m3"));
     expect(m3TooLong.status).toBe(403);
     expect(m3TooLong.body.error.code).toBe("MESSAGE_REQUEST_CHAR_LIMIT_REACHED");
 
-    // 3rd message within 50 chars allowed (20 + 15 + 10 = 45)
-    const m3 = await request(app)
-      .post(`/api/conversations/${convId}/messages`)
-      .set("Cookie", userA.cookieHeader)
-      .set("x-csrf-token", userA.csrf)
-      .send({ content: "c".repeat(10) });
-    expect(m3.status).toBe(201);
-
-    // 4th message blocked via Socket.IO too
+    // 4th attempt via Socket.IO blocked too
     const socketA = createSocketClient(serverUrl, {
       transports: ["websocket"],
       extraHeaders: {
@@ -148,7 +152,7 @@ describe("Message Requests Integration Tests", () => {
     const ack4 = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
       socketA.emit(
         "message:send",
-        { conversationId: convId, content: "hi" },
+        { conversationId: convId, ...encBody("m4") },
         resolve
       );
     });
@@ -166,7 +170,7 @@ describe("Message Requests Integration Tests", () => {
     const m4AfterAccept = await new Promise<{ ok: boolean }>((resolve) => {
       socketA.emit(
         "message:send",
-        { conversationId: convId, content: "x".repeat(100) },
+        { conversationId: convId, ...encBody("after-accept") },
         resolve
       );
     });
@@ -177,7 +181,13 @@ describe("Message Requests Integration Tests", () => {
       .post(`/api/conversations/${convId}/messages`)
       .set("Cookie", userB.cookieHeader)
       .set("x-csrf-token", userB.csrf)
-      .send({ content: "Accepted! Welcome." });
+      .send({
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 201,
+        encryptedEnvelopes: makeEnvelopes("reply-b"),
+      });
     expect(replyB.status).toBe(201);
   });
 
@@ -193,7 +203,16 @@ describe("Message Requests Integration Tests", () => {
       .post(`/api/conversations/${convId}/messages`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
-      .send({ content: "Hello" });
+      .send({
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: [
+          { recipientUserId: userA.id, recipientDeviceId: 101, type: 9, body: "rej:a" },
+          { recipientUserId: userC.id, recipientDeviceId: 301, type: 3, body: "rej:c" },
+        ],
+      });
 
     const rejectRes = await request(app)
       .post(`/api/conversations/${convId}/request/reject`)
@@ -205,7 +224,16 @@ describe("Message Requests Integration Tests", () => {
       .post(`/api/conversations/${convId}/messages`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
-      .send({ content: "Still there?" });
+      .send({
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: [
+          { recipientUserId: userA.id, recipientDeviceId: 101, type: 9, body: "blk:a" },
+          { recipientUserId: userC.id, recipientDeviceId: 301, type: 3, body: "blk:c" },
+        ],
+      });
     expect(blockedAfterReject.status).toBe(403);
     expect(blockedAfterReject.body.error.code).toBe("RELATIONSHIP_BLOCKED");
   });

@@ -334,7 +334,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       ALTER TABLE messages
         ADD CONSTRAINT messages_message_type_check
         CHECK (message_type IN ('text', 'image', 'file', 'voice', 'system'));
-      CREATE INDEX IF NOT EXISTS idx_messages_conversation_created ON messages (conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_conversation_created_id ON messages (conversation_id, created_at DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages (sender_id);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_message_unique
@@ -547,6 +546,9 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       );
       CREATE INDEX IF NOT EXISTS idx_spaces_member_count_created
         ON spaces (member_count DESC, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_spaces_creator_id
+        ON spaces (creator_id)
+        WHERE creator_id IS NOT NULL;
     `,
   },
   {
@@ -854,8 +856,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (poll_id, position)
       );
-      CREATE INDEX IF NOT EXISTS idx_poll_options_poll_position
-        ON poll_options (poll_id, position ASC);
     `,
   },
   {

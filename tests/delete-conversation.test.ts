@@ -122,7 +122,16 @@ describe("Delete Conversation (per-user history cleanup & persistent relationshi
       .post(`/api/conversations/${oldConvId}/messages`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
-      .send({ content: "hello" });
+      .send({
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: [
+          { recipientUserId: userA.id, recipientDeviceId: 101, type: 9, body: "enc-hello-a" },
+          { recipientUserId: userC.id, recipientDeviceId: 301, type: 3, body: "enc-hello-c" },
+        ],
+      });
 
     // User C accepts the relationship
     const acceptRes = await request(app)
@@ -179,7 +188,16 @@ describe("Delete Conversation (per-user history cleanup & persistent relationshi
       .post(`/api/conversations/${restart.body.data.id}/messages`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
-      .send({ content: "x".repeat(120) });
+      .send({
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: [
+          { recipientUserId: userA.id, recipientDeviceId: 101, type: 9, body: "enc-long-a" },
+          { recipientUserId: userC.id, recipientDeviceId: 301, type: 3, body: "enc-long-c" },
+        ],
+      });
     expect(longMsg.status).toBe(201);
   });
 

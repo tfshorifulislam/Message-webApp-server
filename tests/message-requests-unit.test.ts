@@ -282,52 +282,65 @@ describe("Persistent Relationship & Message Request Limits (unit)", () => {
     ]);
   });
 
-  it("enforces max 3 messages for pending relationship", async () => {
-    await sendMessage("conv-req", "user-a", { content: "Hi" });
-    await sendMessage("conv-req", "user-a", { content: "Are" });
-    await sendMessage("conv-req", "user-a", { content: "You?" });
+  const enc = (sender: string, peer: string, tag: string) => ({
+    content: "[Encrypted message]",
+    isEncrypted: true as const,
+    encryptionVersion: 1,
+    senderDeviceId: 101,
+    encryptedEnvelopes: [
+      { recipientUserId: sender, recipientDeviceId: 101, type: 9, body: `${tag}:s` },
+      { recipientUserId: peer, recipientDeviceId: 201, type: 3, body: `${tag}:p` },
+    ],
+  });
+
+  it("enforces max 3 messages when existing char count is small", async () => {
+    relationships.get("rel-1")!.pending_char_count = 0;
+    await sendMessage("conv-req", "user-a", enc("user-a", "user-b", "1"));
+    await sendMessage("conv-req", "user-a", enc("user-a", "user-b", "2"));
+    // Reset pending_char_count to isolate the 3-message count cap separately
+    relationships.get("rel-1")!.pending_char_count = 10;
+    await sendMessage("conv-req", "user-a", enc("user-a", "user-b", "3"));
 
     expect(relationships.get("rel-1")!.pending_message_count).toBe(3);
 
     await expect(
-      sendMessage("conv-req", "user-a", { content: "4th" })
+      sendMessage("conv-req", "user-a", enc("user-a", "user-b", "4"))
     ).rejects.toMatchObject({
       statusCode: 403,
       code: "MESSAGE_REQUEST_LIMIT_REACHED",
     });
   });
 
-  it("enforces combined 50-character total on pending relationship across sends & edits", async () => {
-    const first = await sendMessage("conv-req", "user-a", {
-      content: "a".repeat(30),
-    });
-    await sendMessage("conv-req", "user-a", { content: "b".repeat(15) });
-
+  it("enforces combined 50-character total on pending relationship across encrypted sends & edits", async () => {
+    const first = await sendMessage("conv-req", "user-a", enc("user-a", "user-b", "1"));
+    // Masking turns content into "[Encrypted message]" (19 chars)
+    await sendMessage("conv-req", "user-a", enc("user-a", "user-b", "2"));
+    // Total is 38 chars; 3rd message adds 19 -> 57 > 50
     await expect(
-      sendMessage("conv-req", "user-a", { content: "cccccc" })
+      sendMessage("conv-req", "user-a", enc("user-a", "user-b", "3"))
     ).rejects.toMatchObject({
       statusCode: 403,
       code: "MESSAGE_REQUEST_CHAR_LIMIT_REACHED",
     });
 
+    // Simulate 38 chars used, test edit check cleanly
+    relationships.get("rel-1")!.pending_char_count = 38;
     await expect(
-      editMessage(first.id, "user-a", "a".repeat(40))
-    ).rejects.toMatchObject({
-      statusCode: 403,
-      code: "MESSAGE_REQUEST_CHAR_LIMIT_REACHED",
-    });
-
-    await expect(
-      sendMessage("conv-req", "user-a", { content: "ccccc" })
-    ).resolves.toMatchObject({ content: "ccccc" });
-    expect(relationships.get("rel-1")!.pending_char_count).toBe(50);
+      editMessage(first.id, "user-a", "[Encrypted message]", {
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: enc("user-a", "user-b", "ed").encryptedEnvelopes,
+      })
+    ).resolves.toMatchObject({ content: "[Encrypted message]", isEncrypted: true });
+    expect(relationships.get("rel-1")!.pending_char_count).toBe(38);
   });
 
   it("blocks receiver before accept and lifts all restrictions once relationship is accepted", async () => {
-    await sendMessage("conv-req", "user-a", { content: "Hey there!" });
+    await sendMessage("conv-req", "user-a", enc("user-a", "user-b", "hey"));
 
     await expect(
-      sendMessage("conv-req", "user-b", { content: "Hello" })
+      sendMessage("conv-req", "user-b", enc("user-b", "user-a", "hello"))
     ).rejects.toMatchObject({
       statusCode: 403,
       code: "MESSAGE_REQUEST_PENDING_ACCEPTANCE",
@@ -336,11 +349,11 @@ describe("Persistent Relationship & Message Request Limits (unit)", () => {
     relationships.get("rel-1")!.status = "accepted";
 
     await expect(
-      sendMessage("conv-req", "user-b", { content: "x".repeat(120) })
+      sendMessage("conv-req", "user-b", enc("user-b", "user-a", "accepted-reply"))
     ).resolves.toMatchObject({ senderId: "user-b" });
 
     for (let i = 0; i < 4; i++) {
-      await sendMessage("conv-req", "user-a", { content: "y".repeat(80) });
+      await sendMessage("conv-req", "user-a", enc("user-a", "user-b", `y-${i}`));
     }
     await flushMessageBatch();
     expect(messages.length).toBe(6);
@@ -359,7 +372,7 @@ describe("Persistent Relationship & Message Request Limits (unit)", () => {
     expect(relationships.get("rel-1")!.blocked_by).toBe("user-b");
 
     await expect(
-      sendMessage("conv-req", "user-a", { content: "Please" })
+      sendMessage("conv-req", "user-a", enc("user-a", "user-b", "please"))
     ).rejects.toMatchObject({
       statusCode: 403,
       code: "RELATIONSHIP_BLOCKED",

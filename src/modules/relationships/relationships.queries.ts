@@ -54,7 +54,7 @@ export async function getBlockedStatusMapForUser(
     [userId]
   );
   const map = new Map<string, { blockedBy: string | null }>();
-  for (const row of res.rows) {
+  for (const row of res?.rows ?? []) {
     map.set(row.other_user_id, { blockedBy: row.blocked_by ?? null });
   }
   return map;

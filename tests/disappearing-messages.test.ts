@@ -158,7 +158,17 @@ describe("Disappearing messages, cursor pagination & idempotent send", () => {
       .post(`/api/conversations/${conversationId}/messages`)
       .set("Cookie", user.cookieHeader)
       .set("x-csrf-token", user.csrf)
-      .send(clientMessageId ? { content, clientMessageId } : { content });
+      .send({
+        content: "[Encrypted message]",
+        isEncrypted: true,
+        encryptionVersion: 1,
+        senderDeviceId: 101,
+        encryptedEnvelopes: [
+          { recipientUserId: userA.id, recipientDeviceId: 101, type: 3, body: `${content}:a` },
+          { recipientUserId: userB.id, recipientDeviceId: 201, type: 3, body: `${content}:b` },
+        ],
+        ...(clientMessageId ? { clientMessageId } : {}),
+      });
 
   const readMessage = async (user: TestUser, messageId: string) =>
     request(app)
@@ -424,12 +434,9 @@ describe("Disappearing messages, cursor pagination & idempotent send", () => {
       .get(`/api/conversations/${conversationId}/messages?limit=4`)
       .set("Cookie", userG.cookieHeader);
     expect(page1.status).toBe(200);
-    expect(page1.body.data.map((m: { content: string }) => m.content)).toEqual([
-      "cursor-msg-7",
-      "cursor-msg-8",
-      "cursor-msg-9",
-      "cursor-msg-10",
-    ]);
+    expect(page1.body.data.map((m: { id: string }) => m.id)).toEqual(
+      sentIds.slice(6, 10)
+    );
     expect(page1.body.pagination.total).toBe(10);
     expect(page1.body.pagination.hasMore).toBe(true);
     expect(page1.body.pagination.nextCursor).toBeTruthy();
@@ -440,12 +447,9 @@ describe("Disappearing messages, cursor pagination & idempotent send", () => {
       )
       .set("Cookie", userG.cookieHeader);
     expect(page2.status).toBe(200);
-    expect(page2.body.data.map((m: { content: string }) => m.content)).toEqual([
-      "cursor-msg-3",
-      "cursor-msg-4",
-      "cursor-msg-5",
-      "cursor-msg-6",
-    ]);
+    expect(page2.body.data.map((m: { id: string }) => m.id)).toEqual(
+      sentIds.slice(2, 6)
+    );
     expect(page2.body.pagination.total).toBeNull();
     expect(page2.body.pagination.hasMore).toBe(true);
     expect(page2.body.pagination.nextCursor).toBeTruthy();
@@ -456,10 +460,9 @@ describe("Disappearing messages, cursor pagination & idempotent send", () => {
       )
       .set("Cookie", userG.cookieHeader);
     expect(page3.status).toBe(200);
-    expect(page3.body.data.map((m: { content: string }) => m.content)).toEqual([
-      "cursor-msg-1",
-      "cursor-msg-2",
-    ]);
+    expect(page3.body.data.map((m: { id: string }) => m.id)).toEqual(
+      sentIds.slice(0, 2)
+    );
     expect(page3.body.pagination.hasMore).toBe(false);
     expect(page3.body.pagination.nextCursor).toBeNull();
 
@@ -518,20 +521,26 @@ describe("Disappearing messages, cursor pagination & idempotent send", () => {
       [ephemeral.body.data.id]
     );
 
-    // Conversation list and single-conversation summary must fall back to "permanent preview"
+    // Conversation list and single-conversation summary must fall back to the permanent message
     const listRes = await request(app)
       .get("/api/conversations")
       .set("Cookie", userG.cookieHeader);
     expect(listRes.status).toBe(200);
-    const convInList = (listRes.body.data as Array<{ id: string; lastMessage: string }>).find(
-      (c) => c.id === conversationId
-    );
-    expect(convInList?.lastMessage).toBe("permanent preview");
+    const convInList = (
+      listRes.body.data as Array<{
+        id: string;
+        lastMessage: string;
+        lastMessageAt: string | null;
+      }>
+    ).find((c) => c.id === conversationId);
+    expect(convInList?.lastMessage).toBe("[Encrypted message]");
+    expect(convInList?.lastMessageAt).toBe(permanent.body.data.createdAt);
 
     const singleRes = await request(app)
       .get(`/api/conversations/${conversationId}`)
       .set("Cookie", userG.cookieHeader);
     expect(singleRes.status).toBe(200);
-    expect(singleRes.body.data.lastMessage).toBe("permanent preview");
+    expect(singleRes.body.data.lastMessage).toBe("[Encrypted message]");
+    expect(singleRes.body.data.lastMessageAt).toBe(permanent.body.data.createdAt);
   });
 });

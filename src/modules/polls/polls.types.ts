@@ -29,17 +29,3 @@ export interface PollData {
   hasVoted: boolean;
   userVotedOptionId: string | null;
 }
-
-export interface PollResultsData {
-  pollId: string;
-  statusId: string;
-  question: string;
-  options: PollOptionData[];
-  totalVotes: number;
-  expiresAt: string;
-  isClosed: boolean;
-  isExpired: boolean;
-  closedAt: string | null;
-  hasVoted: boolean;
-  userVotedOptionId: string | null;
-}

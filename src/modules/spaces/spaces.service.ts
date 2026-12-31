@@ -465,11 +465,12 @@ export async function listSpacePosts(options: {
   const { spaceId, viewerUserId, page, limit } = options;
   const offset = (page - 1) * limit;
 
-  const existsRes = await query<{ id: string }>(
-    `SELECT id FROM spaces WHERE id = $1`,
+  const spaceRes = await query<{ id: string; name: string }>(
+    `SELECT id, name FROM spaces WHERE id = $1`,
     [spaceId]
   );
-  if (existsRes.rows.length === 0) {
+  const spaceRow = spaceRes.rows[0];
+  if (!spaceRow) {
     throw new AppError("Space not found", 404, "SPACE_NOT_FOUND");
   }
 
@@ -496,70 +497,84 @@ export async function listSpacePosts(options: {
     )
   `;
 
-  const countRes = await query<{ total: string }>(
-    `SELECT COUNT(*)::text AS total
-     FROM user_statuses s
-     JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
-     WHERE ${visibilityWhere}`,
-    [spaceId, viewerUserId]
-  );
-
-  const total = Number(countRes.rows[0]?.total ?? 0);
-  const totalPages = Math.max(1, Math.ceil(total / limit));
-
   return runWithLoveReadConsistency(async () => {
-    const rowsRes = await query<StatusRow>(
-      `SELECT
-         s.id,
-         s.user_id,
-         s.type,
-         s.text_content,
-         s.background_color,
-         s.image_public_id,
-         s.image_url,
-         s.image_mime_type,
-         s.image_byte_size,
-         s.video_public_id,
-         s.video_preview_public_id,
-         s.video_url,
-         s.video_mime_type,
-         s.video_byte_size,
-         s.video_duration_seconds,
-         s.video_width,
-         s.video_height,
-         s.audio_public_id,
-         s.audio_url,
-         s.audio_mime_type,
-         s.audio_byte_size,
-         s.audio_duration_seconds,
-         s.audio_waveform,
-         s.visibility,
-         s.expires_at,
-         s.created_at,
-         u.name AS author_name,
-         u.username AS author_username,
-         u.avatar_url AS author_avatar_url,
-         u.is_verified AS author_is_verified,
-         u.verified_until AS author_verified_until,
-         (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
-         s.comment_count,
-         EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $2) AS reacted_by_me,
-         EXISTS (SELECT 1 FROM saved_posts sp WHERE sp.status_id = s.id AND sp.user_id = $2) AS saved_by_me,
-         (SELECT COUNT(*)::int FROM reposts rp WHERE rp.status_id = s.id) AS repost_count,
-         EXISTS (SELECT 1 FROM reposts rp2 WHERE rp2.status_id = s.id AND rp2.user_id = $2) AS reposted_by_me
-       FROM user_statuses s
-       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
-       WHERE ${visibilityWhere}
-       ORDER BY s.created_at DESC
-       LIMIT $3 OFFSET $4`,
+    const rowsRes = await query<StatusRow & { total: number | string; id: string | null }>(
+      `WITH total_count AS (
+         SELECT COUNT(*)::int AS total
+         FROM user_statuses s
+         JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+         WHERE ${visibilityWhere}
+       ),
+       page_rows AS (
+         SELECT
+           s.id,
+           s.user_id,
+           s.type,
+           s.text_content,
+           s.background_color,
+           s.image_public_id,
+           s.image_url,
+           s.image_mime_type,
+           s.image_byte_size,
+           s.video_public_id,
+           s.video_preview_public_id,
+           s.video_url,
+           s.video_mime_type,
+           s.video_byte_size,
+           s.video_duration_seconds,
+           s.video_width,
+           s.video_height,
+           s.audio_public_id,
+           s.audio_url,
+           s.audio_mime_type,
+           s.audio_byte_size,
+           s.audio_duration_seconds,
+           s.audio_waveform,
+           s.visibility,
+           s.expires_at,
+           s.created_at,
+           u.name AS author_name,
+           u.username AS author_username,
+           u.avatar_url AS author_avatar_url,
+           u.is_verified AS author_is_verified,
+           u.verified_until AS author_verified_until,
+           (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+           s.comment_count,
+           EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $2) AS reacted_by_me,
+           EXISTS (SELECT 1 FROM saved_posts sp WHERE sp.status_id = s.id AND sp.user_id = $2) AS saved_by_me,
+           (SELECT COUNT(*)::int FROM reposts rp WHERE rp.status_id = s.id) AS repost_count,
+           EXISTS (SELECT 1 FROM reposts rp2 WHERE rp2.status_id = s.id AND rp2.user_id = $2) AS reposted_by_me
+         FROM user_statuses s
+         JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+         WHERE ${visibilityWhere}
+         ORDER BY s.created_at DESC, s.id DESC
+         LIMIT $3 OFFSET $4
+       )
+       SELECT tc.total, pr.*
+       FROM total_count tc
+       LEFT JOIN page_rows pr ON TRUE
+       ORDER BY pr.created_at DESC NULLS LAST, pr.id DESC NULLS LAST`,
       [spaceId, viewerUserId, limit, offset]
     );
 
-    const mapped = await Promise.all(rowsRes.rows.map(mapAndSignStatusRow));
+    const total = Number(rowsRes.rows[0]?.total ?? 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const actualRows = rowsRes.rows.filter(
+      (row): row is StatusRow & { total: number | string } => row.id !== null
+    );
+
+    const mapped = await Promise.all(actualRows.map(mapAndSignStatusRow));
     const withLove = await applyPendingLoveOverlay(mapped, viewerUserId);
-    const withMentions = await attachMentionsToStatuses(withLove);
-    const withPolls = await attachPollsToStatuses(withMentions, viewerUserId);
-    const items = await attachSpaceToStatuses(withPolls);
+    const [withMentions, withPolls] = await Promise.all([
+      attachMentionsToStatuses(withLove),
+      attachPollsToStatuses(withLove, viewerUserId),
+    ]);
+    const pollsById = new Map(withPolls.map((item) => [item.id, item.poll]));
+    const items = withMentions.map((item) => ({
+      ...item,
+      poll: pollsById.get(item.id) ?? null,
+      space: { id: spaceRow.id, name: spaceRow.name },
+    }));
 
     return {
       items,

@@ -5,7 +5,6 @@ import {
   closePoll,
   createPoll,
   getPollById,
-  getPollResults,
   voteOnPoll,
 } from "./polls.service";
 import type { PollDurationHours } from "./polls.types";
@@ -36,15 +35,6 @@ export const getPollByIdHandler = asyncHandler(
     const pollId = String(req.params.pollId);
     const poll = await getPollById(pollId, authUser.id);
     res.json({ success: true, data: poll });
-  }
-);
-
-export const getPollResultsHandler = asyncHandler(
-  async (req: Request, res: Response) => {
-    const authUser = getAuthenticatedUser(req);
-    const pollId = String(req.params.pollId);
-    const results = await getPollResults(pollId, authUser.id);
-    res.json({ success: true, data: results });
   }
 );
 

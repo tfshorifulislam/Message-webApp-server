@@ -229,7 +229,7 @@ describe("Polls & Voting API", () => {
 
     // Fetch results endpoint
     const resultsRes = await request(app)
-      .get(`/api/polls/${pollId}/results`)
+      .get(`/api/polls/${pollId}`)
       .set(auth(alice));
     expect(resultsRes.status).toBe(200);
     expect(resultsRes.body.data.totalVotes).toBe(2);
@@ -369,7 +369,7 @@ describe("Polls & Voting API", () => {
     expect(distinctVotes.every((r) => r.status === 200)).toBe(true);
 
     const resultsRes = await request(app)
-      .get(`/api/polls/${pollId}/results`)
+      .get(`/api/polls/${pollId}`)
       .set(auth(alice));
     expect(resultsRes.status).toBe(200);
     expect(resultsRes.body.data.totalVotes).toBe(3);

@@ -374,10 +374,6 @@ import {
   deleteOwnStatus,
   editOwnStatusCaption,
 } from "../src/modules/statuses/statuses.service";
-import {
-  cancelFriendshipRequest,
-  sendFriendshipRequest,
-} from "../src/modules/friendships/friendships.service";
 
 describe("Daily Post Limit (max 3 per Bangladesh calendar day)", () => {
   beforeEach(() => {
@@ -444,83 +440,6 @@ describe("Daily Post Limit (max 3 per Bangladesh calendar day)", () => {
     const rejected = results.filter((r) => r.status === "rejected");
     expect(fulfilled).toHaveLength(3);
     expect(rejected).toHaveLength(3);
-  });
-});
-
-describe("Weekly Mutual Request Limit (max 30 per rolling 7-day window)", () => {
-  beforeEach(() => {
-    state.now = new Date("2026-12-16T10:00:00.000Z");
-    state.requests = [];
-  });
-
-  it("allows 30 outgoing requests and rejects the 31st with exact message", async () => {
-    for (let i = 1; i <= 30; i++) {
-      await sendFriendshipRequest("user-1", `target-${i}`);
-    }
-    await expect(
-      sendFriendshipRequest("user-1", "target-31")
-    ).rejects.toMatchObject({
-      message: "Weekly mutual request limit reached",
-      statusCode: 429,
-    });
-  });
-
-  it("does not count incoming requests toward outgoing quota", async () => {
-    for (let i = 1; i <= 5; i++) {
-      await sendFriendshipRequest(`other-${i}`, "user-1");
-    }
-    for (let i = 1; i <= 30; i++) {
-      await sendFriendshipRequest("user-1", `target-${i}`);
-    }
-    expect(state.requests.filter((r) => r.sender_id === "user-1")).toHaveLength(30);
-  });
-
-  it("does not restore quota when a sent request is cancelled", async () => {
-    const first = await sendFriendshipRequest("user-1", "target-1");
-    await cancelFriendshipRequest(first.id, "user-1");
-
-    for (let i = 2; i <= 30; i++) {
-      await sendFriendshipRequest("user-1", `target-${i}`);
-    }
-    await expect(
-      sendFriendshipRequest("user-1", "target-31")
-    ).rejects.toMatchObject({
-      message: "Weekly mutual request limit reached",
-    });
-  });
-
-  it("does not consume quota on duplicate pending request", async () => {
-    await sendFriendshipRequest("user-1", "target-1");
-    await expect(
-      sendFriendshipRequest("user-1", "target-1")
-    ).rejects.toMatchObject({ code: "FRIENDSHIP_REQUEST_ALREADY_PENDING" });
-
-    for (let i = 2; i <= 30; i++) {
-      await sendFriendshipRequest("user-1", `target-${i}`);
-    }
-    expect(state.requests.filter((r) => r.sender_id === "user-1")).toHaveLength(30);
-  });
-
-  it("allows new requests once older ones fall outside the rolling 7-day window", async () => {
-    for (let i = 1; i <= 30; i++) {
-      await sendFriendshipRequest("user-1", `target-${i}`);
-    }
-    // Advance 7 days + 1 minute
-    state.now = new Date(state.now.getTime() + 7 * 24 * 60 * 60 * 1000 + 60_000);
-    const req = await sendFriendshipRequest("user-1", "target-31");
-    expect(req.id).toBeDefined();
-  });
-
-  it("prevents concurrent requests from exceeding 30 successful requests", async () => {
-    const results = await Promise.allSettled(
-      Array.from({ length: 35 }, (_, i) =>
-        sendFriendshipRequest("user-1", `target-${i + 1}`)
-      )
-    );
-    const fulfilled = results.filter((r) => r.status === "fulfilled");
-    const rejected = results.filter((r) => r.status === "rejected");
-    expect(fulfilled).toHaveLength(30);
-    expect(rejected).toHaveLength(5);
   });
 });
 

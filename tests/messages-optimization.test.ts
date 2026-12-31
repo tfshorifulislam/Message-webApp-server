@@ -166,12 +166,24 @@ describe("Message pipeline optimization (unit, query counts)", () => {
     db.resetDbQueryCount();
   });
 
+  const encPayload = {
+    content: "[Encrypted message]",
+    isEncrypted: true as const,
+    encryptionVersion: 1,
+    senderDeviceId: 100001,
+    encryptedEnvelopes: [
+      { recipientUserId: "alice", recipientDeviceId: 100001, type: 9, body: "self-enc" },
+      { recipientUserId: "bob", recipientDeviceId: 200001, type: 3, body: "peer-enc" },
+    ],
+  };
+
   it("sends a single text message in 3 DB round trips without immediate INSERT, then flushes in 1 bulk INSERT", async () => {
     const msg = await sendMessage("conv-1", "alice", {
-      content: "hello",
+      ...encPayload,
       clientMessageId: "cm-1",
     });
-    expect(msg.content).toBe("hello");
+    expect(msg.content).toBe("[Encrypted message]");
+    expect(msg.isEncrypted).toBe(true);
     expect(msg.id).toBeDefined();
     expect(db.getDbQueryCount()).toBe(3); // authz + idempotency + unhide/touch
     expect(db.getDbInsertCount()).toBe(0); // deferred to global batcher
@@ -185,7 +197,7 @@ describe("Message pipeline optimization (unit, query counts)", () => {
     const ids: string[] = [];
     for (let i = 0; i < 10; i++) {
       const m = await sendMessage("conv-1", "alice", {
-        content: `msg-${i}`,
+        ...encPayload,
         clientMessageId: `cm-rapid-${i}`,
       });
       ids.push(m.id);
@@ -201,12 +213,12 @@ describe("Message pipeline optimization (unit, query counts)", () => {
   });
 
   it("deduplicates a concurrent retry with same clientMessageId in RAM", async () => {
-    await sendMessage("conv-1", "alice", { content: "once", clientMessageId: "cm-dedup" });
+    await sendMessage("conv-1", "alice", { ...encPayload, clientMessageId: "cm-dedup" });
     const beforeInserts = db.getDbInsertCount();
     const beforeQueries = db.getDbQueryCount();
 
     const deduped = await sendMessage("conv-1", "alice", {
-      content: "once-retry",
+      ...encPayload,
       clientMessageId: "cm-dedup",
     });
     expect(deduped.deduped).toBe(true);
