@@ -14,12 +14,17 @@ interface UserRow {
   username: string;
   avatar_url: string | null;
   bio: string;
+  privacy_settings?: unknown;
   is_active: boolean;
   last_seen: Date;
   created_at: Date;
 }
 
 function mapUserRow(row: UserRow): AuthUserResponse {
+  const privacy =
+    row.privacy_settings && typeof row.privacy_settings === "object"
+      ? (row.privacy_settings as Record<string, unknown>)
+      : null;
   return {
     id: row.id,
     name: row.name,
@@ -27,6 +32,7 @@ function mapUserRow(row: UserRow): AuthUserResponse {
     username: row.username,
     avatarUrl: row.avatar_url,
     bio: row.bio,
+    spaceOnboardingCompleted: privacy?.spaceOnboardingCompleted === true,
     lastSeen: row.last_seen.toISOString(),
     createdAt: row.created_at.toISOString(),
   };
@@ -105,7 +111,7 @@ export async function findOrCreateGoogleUser(
 ): Promise<{ user: AuthUserResponse; token: string }> {
   const user = await withTransaction(async (client) => {
     const byGoogleId = await client.query<UserRow>(
-      `SELECT id, google_id, name, email, username, avatar_url, bio, is_active, last_seen, created_at
+      `SELECT id, google_id, name, email, username, avatar_url, bio, privacy_settings, is_active, last_seen, created_at
        FROM users
        WHERE google_id = $1`,
       [profile.googleId]
@@ -121,7 +127,7 @@ export async function findOrCreateGoogleUser(
         `UPDATE users
          SET last_seen = NOW()
          WHERE id = $1
-         RETURNING id, google_id, name, email, username, avatar_url, bio, is_active, last_seen, created_at`,
+         RETURNING id, google_id, name, email, username, avatar_url, bio, privacy_settings, is_active, last_seen, created_at`,
         [existingUser.id]
       );
 
@@ -147,7 +153,7 @@ export async function findOrCreateGoogleUser(
     const inserted = await client.query<UserRow>(
       `INSERT INTO users (google_id, name, email, username, avatar_url)
        VALUES ($1, $2, $3, $4, $5)
-       RETURNING id, google_id, name, email, username, avatar_url, bio, is_active, last_seen, created_at`,
+       RETURNING id, google_id, name, email, username, avatar_url, bio, privacy_settings, is_active, last_seen, created_at`,
       [profile.googleId, profile.name, profile.email, username, profile.avatarUrl]
     );
 
@@ -167,7 +173,7 @@ export async function findOrCreateGoogleUser(
 
 export async function getAuthenticatedUserProfile(userId: string): Promise<AuthUserResponse> {
   const result = await query<UserRow>(
-    `SELECT id, google_id, name, email, username, avatar_url, bio, is_active, last_seen, created_at
+    `SELECT id, google_id, name, email, username, avatar_url, bio, privacy_settings, is_active, last_seen, created_at
      FROM users
      WHERE id = $1`,
     [userId]

@@ -269,7 +269,7 @@ export async function followUser(
     });
 
     void sendPushToUsers([targetUserId], {
-      title: "QMeet",
+      title: "beeSky",
       body:
         outcome.notification.type === "follow_back"
           ? `${outcome.actorName} followed you back`

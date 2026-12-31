@@ -17,7 +17,7 @@ function collectTsFiles(dir: string): string[] {
   return out;
 }
 
-describe("QMeet Notification Branding", () => {
+describe("beeSky Notification Branding", () => {
   it("contains no user-visible 'Callink' branding in backend notification titles or bodies", () => {
     const files = collectTsFiles(SERVER_SRC);
     const violations: string[] = [];
@@ -36,7 +36,7 @@ describe("QMeet Notification Branding", () => {
     expect(violations).toEqual([]);
   });
 
-  it("uses 'QMeet' as the app brand title in comment, mention, repost, and follow push notifications", () => {
+  it("uses 'beeSky' as the app brand title in comment, mention, repost, and follow push notifications", () => {
     const targets = [
       "modules/comments/comments.service.ts",
       "modules/follows/follows.service.ts",
@@ -46,13 +46,13 @@ describe("QMeet Notification Branding", () => {
 
     for (const rel of targets) {
       const content = fs.readFileSync(path.join(SERVER_SRC, rel), "utf8");
-      expect(content).toContain('title: "QMeet"');
+      expect(content).toContain('title: "beeSky"');
     }
 
     const socketEvents = fs.readFileSync(
       path.join(SERVER_SRC, "sockets/socket.events.ts"),
       "utf8"
     );
-    expect(socketEvents).toContain("is calling you on QMeet");
+    expect(socketEvents).toContain("is calling you on beeSky");
   });
 });

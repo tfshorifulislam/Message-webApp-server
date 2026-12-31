@@ -99,7 +99,7 @@ export function emitPostMentionNotifications(
   void sendPushToUsers(
     created.map((n) => n.recipientId),
     {
-      title: "QMeet",
+      title: "beeSky",
       body: `${input.actorName} mentioned you in a post`,
       data: {
         type: "post_mention",

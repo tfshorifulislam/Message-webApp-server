@@ -12,6 +12,7 @@ export interface AuthUserResponse {
   username: string;
   avatarUrl: string | null;
   bio: string;
+  spaceOnboardingCompleted: boolean;
   lastSeen: string;
   createdAt: string;
 }

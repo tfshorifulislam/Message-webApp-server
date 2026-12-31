@@ -7,6 +7,7 @@ export interface UserPrivacySettings {
   soundsEnabled: boolean;
   desktopNotifications: boolean;
   previewText: boolean;
+  spaceOnboardingCompleted?: boolean;
 }
 
 export interface PublicUser {
@@ -34,6 +35,7 @@ export interface PublicUser {
 export interface OwnUserProfile extends PublicUser {
   email: string;
   createdAt: string;
+  spaceOnboardingCompleted: boolean;
   settings?: UserPrivacySettings;
   postEditQuota?: PostEditQuota;
   nameUpdatedAt?: string | null;

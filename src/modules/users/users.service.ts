@@ -24,6 +24,7 @@ export const DEFAULT_USER_SETTINGS: UserPrivacySettings = {
   soundsEnabled: true,
   desktopNotifications: true,
   previewText: true,
+  spaceOnboardingCompleted: false,
 };
 
 function normalizeUserSettings(raw: unknown): UserPrivacySettings {
@@ -54,6 +55,10 @@ function normalizeUserSettings(raw: unknown): UserPrivacySettings {
       typeof obj.previewText === "boolean"
         ? obj.previewText
         : DEFAULT_USER_SETTINGS.previewText,
+    spaceOnboardingCompleted:
+      typeof obj.spaceOnboardingCompleted === "boolean"
+        ? obj.spaceOnboardingCompleted
+        : DEFAULT_USER_SETTINGS.spaceOnboardingCompleted,
   };
 }
 
@@ -153,11 +158,13 @@ function mapPublicUser(
 
 function mapOwnProfile(row: UserRow): OwnUserProfile {
   const now = row.db_now ? new Date(row.db_now) : new Date();
+  const settings = normalizeUserSettings(row.privacy_settings);
   return {
     ...mapPublicUser(row),
     email: row.email,
     createdAt: row.created_at.toISOString(),
-    settings: normalizeUserSettings(row.privacy_settings),
+    spaceOnboardingCompleted: Boolean(settings.spaceOnboardingCompleted),
+    settings,
     nameUpdatedAt: row.name_updated_at
       ? new Date(row.name_updated_at).toISOString()
       : null,

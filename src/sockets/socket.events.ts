@@ -514,7 +514,7 @@ export async function registerSocketEvents(io: Server, socket: Socket): Promise<
           [result.session.receiverId],
           {
             title: `Incoming ${validated.callType} call`,
-            body: `${user.name} is calling you on QMeet`,
+            body: `${user.name} is calling you on beeSky`,
             data: {
               type: "incoming_call",
               callId: result.call.id,

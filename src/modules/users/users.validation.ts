@@ -59,6 +59,7 @@ export const updateUserSettingsSchema = z
     soundsEnabled: z.boolean().optional(),
     desktopNotifications: z.boolean().optional(),
     previewText: z.boolean().optional(),
+    spaceOnboardingCompleted: z.boolean().optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: "At least one setting must be provided",
