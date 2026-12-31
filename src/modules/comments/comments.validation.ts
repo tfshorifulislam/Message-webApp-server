@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { isValidB2MediaUrl } from "../../services/b2";
 
-export const MAX_COMMENT_CONTENT_LENGTH = 100;
+export const MAX_COMMENT_CONTENT_LENGTH = 300;
 export const MAX_COMMENT_DEPTH = 10;
 export const MAX_VOICE_COMMENT_BYTES = 1024 * 1024; // 1 MB
 export const MAX_VOICE_COMMENT_DURATION_SECONDS = 30;

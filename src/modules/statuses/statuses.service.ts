@@ -1,5 +1,4 @@
 import type { PoolClient } from "pg";
-import sharp from "sharp";
 import { query, withTransaction } from "../../config/database";
 import {
     deleteFile as deleteB2File,
@@ -13,6 +12,7 @@ import {
 } from "../../services/b2";
 import { getSocketIO } from "../../sockets/io";
 import { AppError } from "../../utils/app-error";
+import { convertToLosslessWebp } from "../../utils/webp-lossless";
 import { MEDIA_TOKEN_TTL_SECONDS, signMediaToken } from "../../utils/jwt";
 import { assertConversationParticipant } from "../conversations/conversations.service";
 import {
@@ -221,7 +221,7 @@ export function normalizeStatusImageMimeType(
       "UNSUPPORTED_STATUS_IMAGE_TYPE"
     );
   }
-  return base;
+  return base === "image/jpg" ? "image/jpeg" : base;
 }
 
 export interface StatusRow {
@@ -562,7 +562,7 @@ export async function createTextStatus(
   }
   if (trimmed.length > MAX_TEXT_STATUS_LENGTH) {
     throw new AppError(
-      "Text Status cannot exceed 300 characters",
+      `Text Status cannot exceed ${MAX_TEXT_STATUS_LENGTH} characters`,
       400,
       "TEXT_STATUS_TOO_LONG"
     );
@@ -634,41 +634,23 @@ export async function createImageStatus(
   }
 
   const normalizedMime = normalizeStatusImageMimeType(input.mimeType);
-  const safeFileName =
+  void normalizedMime;
+  const baseFileName =
     input.fileName.replace(/[\r\n"\\/]+/g, "_").trim().slice(0, 200) ||
     "status";
+  const webpFileName = baseFileName.replace(/\.[^.]+$/, "") + ".webp";
   const caption = input.caption?.trim() || null;
-  if (!caption) {
+  if (caption && caption.length > MAX_STATUS_CAPTION_LENGTH) {
     throw new AppError(
-      "Caption is required for image posts",
-      400,
-      "CAPTION_REQUIRED"
-    );
-  }
-  if (caption.length > MAX_STATUS_CAPTION_LENGTH) {
-    throw new AppError(
-      "Caption cannot exceed 300 characters",
+      `Caption cannot exceed ${MAX_STATUS_CAPTION_LENGTH} characters`,
       400,
       "CAPTION_TOO_LONG"
     );
   }
 
-  // Optimize image: convert to WebP, resize if too large, strip metadata
-  let optimized: Buffer;
-  try {
-    optimized = await sharp(input.fileBuffer)
-      .resize(1200, 1200, {
-        fit: "inside",
-        withoutEnlargement: true,
-      })
-      .webp({ quality: 82, effort: 4 })
-      .withMetadata({})
-      .toBuffer();
-  } catch {
-    // If sharp cannot process the image (e.g. corrupt/truncated data),
-    // fall back to the original buffer so valid uploads are not blocked.
-    optimized = input.fileBuffer;
-  }
+  const converted = await convertToLosslessWebp(input.fileBuffer, {
+    maxOutputBytes: MAX_STATUS_IMAGE_BYTES,
+  });
 
   if (!isB2Configured()) {
     throw new AppError(
@@ -679,10 +661,10 @@ export async function createImageStatus(
   }
 
   const b2Upload = await uploadImageToB2({
-    body: optimized,
+    body: converted.buffer,
     contentType: "image/webp",
     folder: `qmeet/statuses/${userId}`,
-    fileName: safeFileName,
+    fileName: webpFileName,
   });
 
   const spaceId = input.spaceId ?? null;
@@ -721,14 +703,12 @@ export async function createImageStatus(
           spaceId,
         ]
       );
-      await syncStatusHashtags(client, res.rows[0].id, caption);
-      const createdMentions = await syncPostMentions(
-        client,
-        res.rows[0].id,
-        caption,
-        userId,
-        { notify: true }
-      );
+      await syncStatusHashtags(client, res.rows[0].id, caption ?? "");
+      const createdMentions = caption
+        ? await syncPostMentions(client, res.rows[0].id, caption, userId, {
+            notify: true,
+          })
+        : [];
       return { statusId: res.rows[0].id, mentionNotifications: createdMentions };
     });
   } catch (error) {
@@ -1206,7 +1186,7 @@ export async function editOwnStatusCaption(
   const trimmed = typeof rawCaption === "string" ? rawCaption.trim() : "";
   if (trimmed.length > MAX_STATUS_CAPTION_LENGTH) {
     throw new AppError(
-      "Caption cannot exceed 300 characters",
+      `Caption cannot exceed ${MAX_STATUS_CAPTION_LENGTH} characters`,
       400,
       "CAPTION_TOO_LONG"
     );
@@ -1284,7 +1264,7 @@ export async function editOwnStatusCaption(
       }
       if (nextTextContent.length > MAX_TEXT_STATUS_LENGTH) {
         throw new AppError(
-          "Text Status cannot exceed 300 characters",
+          `Text Status cannot exceed ${MAX_TEXT_STATUS_LENGTH} characters`,
           400,
           "TEXT_STATUS_TOO_LONG"
         );
@@ -1496,16 +1476,9 @@ export async function createVideoStatus(
   }
 
   const caption = input.caption?.trim() || null;
-  if (!caption) {
+  if (caption && caption.length > MAX_STATUS_CAPTION_LENGTH) {
     throw new AppError(
-      "Caption is required for video posts",
-      400,
-      "CAPTION_REQUIRED"
-    );
-  }
-  if (caption.length > MAX_STATUS_CAPTION_LENGTH) {
-    throw new AppError(
-      "Caption cannot exceed 300 characters",
+      `Caption cannot exceed ${MAX_STATUS_CAPTION_LENGTH} characters`,
       400,
       "CAPTION_TOO_LONG"
     );
@@ -1595,14 +1568,16 @@ export async function createVideoStatus(
         ]
       );
 
-      await syncStatusHashtags(client, inserted.rows[0].id, caption);
-      const createdMentions = await syncPostMentions(
-        client,
-        inserted.rows[0].id,
-        caption,
-        userId,
-        { notify: true }
-      );
+      await syncStatusHashtags(client, inserted.rows[0].id, caption ?? "");
+      const createdMentions = caption
+        ? await syncPostMentions(
+            client,
+            inserted.rows[0].id,
+            caption,
+            userId,
+            { notify: true }
+          )
+        : [];
       return {
         statusId: inserted.rows[0].id,
         mentionNotifications: createdMentions,
@@ -1745,16 +1720,9 @@ export async function createAudioStatus(
   }
 
   const caption = input.caption?.trim() || null;
-  if (!caption) {
+  if (caption && caption.length > MAX_STATUS_CAPTION_LENGTH) {
     throw new AppError(
-      "Caption is required for audio posts",
-      400,
-      "CAPTION_REQUIRED"
-    );
-  }
-  if (caption.length > MAX_STATUS_CAPTION_LENGTH) {
-    throw new AppError(
-      "Caption cannot exceed 300 characters",
+      `Caption cannot exceed ${MAX_STATUS_CAPTION_LENGTH} characters`,
       400,
       "CAPTION_TOO_LONG"
     );
@@ -1821,14 +1789,16 @@ export async function createAudioStatus(
         ]
       );
 
-      await syncStatusHashtags(client, inserted.rows[0].id, caption);
-      const createdMentions = await syncPostMentions(
-        client,
-        inserted.rows[0].id,
-        caption,
-        userId,
-        { notify: true }
-      );
+      await syncStatusHashtags(client, inserted.rows[0].id, caption ?? "");
+      const createdMentions = caption
+        ? await syncPostMentions(
+            client,
+            inserted.rows[0].id,
+            caption,
+            userId,
+            { notify: true }
+          )
+        : [];
       return {
         statusId: inserted.rows[0].id,
         mentionNotifications: createdMentions,

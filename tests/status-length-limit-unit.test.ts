@@ -10,6 +10,10 @@ vi.mock("../src/sockets/io", () => ({
 }));
 
 import {
+  createPostCommentSchema,
+  MAX_COMMENT_CONTENT_LENGTH,
+} from "../src/modules/comments/comments.validation";
+import {
   createAudioStatusSchema,
   createTextStatusSchema,
   createVideoStatusSchema,
@@ -20,51 +24,68 @@ import {
 } from "../src/modules/statuses/statuses.validation";
 import { createTextStatus } from "../src/modules/statuses/statuses.service";
 
-describe("Status 300-character maximum (unit)", () => {
-  it("uses 300 as maximum for both text and caption schemas", () => {
-    expect(MAX_TEXT_STATUS_LENGTH).toBe(300);
-    expect(MAX_STATUS_CAPTION_LENGTH).toBe(300);
+describe("Post (500), Media Optional Caption, and Comment (300) limits", () => {
+  it("uses 500 for text/caption and 300 for comments/replies", () => {
+    expect(MAX_TEXT_STATUS_LENGTH).toBe(500);
+    expect(MAX_STATUS_CAPTION_LENGTH).toBe(500);
+    expect(MAX_COMMENT_CONTENT_LENGTH).toBe(300);
   });
 
-  it("accepts 300 trimmed chars and rejects 301 chars on text status creation", async () => {
-    const exact300 = "a".repeat(300);
-    const exact300WithSpaces = `  ${exact300}  `;
-    const over301 = "a".repeat(301);
+  it("accepts 500 trimmed chars, rejects 501 chars, and rejects empty/whitespace text", async () => {
+    const exact500 = "a".repeat(500);
+    const exact500WithSpaces = `  ${exact500}  `;
+    const over501 = "a".repeat(501);
+    const validSpaceId = "11111111-1111-4111-8111-111111111111";
 
     expect(
-      createTextStatusSchema.safeParse({ textContent: exact300 }).success
+      createTextStatusSchema.safeParse({ textContent: exact500 }).success
     ).toBe(true);
     expect(
-      createTextStatusSchema.safeParse({ textContent: exact300WithSpaces })
-        .success
+      createTextStatusSchema.safeParse({ textContent: exact500WithSpaces }).success
     ).toBe(true);
     expect(
-      createTextStatusSchema.safeParse({ textContent: over301 }).success
+      createTextStatusSchema.safeParse({ textContent: over501 }).success
     ).toBe(false);
 
+    // Space post: 500 accepted, 501 rejected
+    expect(
+      createTextStatusSchema.safeParse({ textContent: exact500, spaceId: validSpaceId }).success
+    ).toBe(true);
+    expect(
+      createTextStatusSchema.safeParse({ textContent: over501, spaceId: validSpaceId }).success
+    ).toBe(false);
+
+    // Empty and whitespace-only text posts rejected
+    expect(createTextStatusSchema.safeParse({ textContent: "" }).success).toBe(false);
+    expect(createTextStatusSchema.safeParse({ textContent: "   \n\t " }).success).toBe(false);
+
     await expect(
-      createTextStatus("user-1", { textContent: over301 })
+      createTextStatus("user-1", { textContent: over501 })
     ).rejects.toMatchObject({
       statusCode: 400,
       code: "TEXT_STATUS_TOO_LONG",
-      message: "Text Status cannot exceed 300 characters",
+      message: "Text Status cannot exceed 500 characters",
+    });
+
+    await expect(
+      createTextStatus("user-1", { textContent: "   " })
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      code: "EMPTY_STATUS_TEXT",
     });
   });
 
-  it("accepts 300 chars and rejects 301 chars on image, video, audio, and edit captions", () => {
-    const exact300 = "b".repeat(300);
-    const over301 = "b".repeat(301);
-    const validUuid = "11111111-1111-4111-8111-111111111111";
+  it("allows media-only posts and enforces 500-char optional captions on image, video, audio, and edit", () => {
+    const exact500 = "b".repeat(500);
+    const over501 = "b".repeat(501);
 
-    // Image caption
-    expect(
-      uploadImageStatusQuerySchema.safeParse({ caption: exact300 }).success
-    ).toBe(true);
-    expect(
-      uploadImageStatusQuerySchema.safeParse({ caption: over301 }).success
-    ).toBe(false);
+    // Image-only + optional 500 caption + reject 501
+    expect(uploadImageStatusQuerySchema.safeParse({}).success).toBe(true);
+    expect(uploadImageStatusQuerySchema.safeParse({ caption: "" }).success).toBe(true);
+    expect(uploadImageStatusQuerySchema.safeParse({ caption: exact500 }).success).toBe(true);
+    expect(uploadImageStatusQuerySchema.safeParse({ caption: over501 }).success).toBe(false);
 
-    // Video caption
+    // Video-only + optional 500 caption + reject 501
     const videoBase = {
       uploadToken: "token-1234567890",
       publicId: "qmeet/statuses/u/v.mp4",
@@ -75,16 +96,12 @@ describe("Status 300-character maximum (unit)", () => {
       height: 1280,
       mimeType: "video/mp4",
     };
-    expect(
-      createVideoStatusSchema.safeParse({ ...videoBase, caption: exact300 })
-        .success
-    ).toBe(true);
-    expect(
-      createVideoStatusSchema.safeParse({ ...videoBase, caption: over301 })
-        .success
-    ).toBe(false);
+    expect(createVideoStatusSchema.safeParse(videoBase).success).toBe(true);
+    expect(createVideoStatusSchema.safeParse({ ...videoBase, caption: null }).success).toBe(true);
+    expect(createVideoStatusSchema.safeParse({ ...videoBase, caption: exact500 }).success).toBe(true);
+    expect(createVideoStatusSchema.safeParse({ ...videoBase, caption: over501 }).success).toBe(false);
 
-    // Audio caption
+    // Audio-only + optional 500 caption + reject 501
     const audioBase = {
       uploadToken: "token-1234567890",
       publicId: "qmeet/statuses/u/a.m4a",
@@ -93,28 +110,30 @@ describe("Status 300-character maximum (unit)", () => {
       durationSeconds: 5,
       mimeType: "audio/mp4",
     };
-    expect(
-      createAudioStatusSchema.safeParse({ ...audioBase, caption: exact300 })
-        .success
-    ).toBe(true);
-    expect(
-      createAudioStatusSchema.safeParse({ ...audioBase, caption: over301 })
-        .success
-    ).toBe(false);
+    expect(createAudioStatusSchema.safeParse(audioBase).success).toBe(true);
+    expect(createAudioStatusSchema.safeParse({ ...audioBase, caption: null }).success).toBe(true);
+    expect(createAudioStatusSchema.safeParse({ ...audioBase, caption: exact500 }).success).toBe(true);
+    expect(createAudioStatusSchema.safeParse({ ...audioBase, caption: over501 }).success).toBe(false);
 
     // Edit caption / textContent
+    expect(editStatusCaptionSchema.safeParse({ caption: exact500 }).success).toBe(true);
+    expect(editStatusCaptionSchema.safeParse({ caption: over501 }).success).toBe(false);
+    expect(editStatusCaptionSchema.safeParse({ textContent: exact500 }).success).toBe(true);
+    expect(editStatusCaptionSchema.safeParse({ textContent: over501 }).success).toBe(false);
+  });
+
+  it("accepts 300 chars and rejects 301 chars on comments and replies", () => {
+    const exact300 = "c".repeat(300);
+    const over301 = "c".repeat(301);
+    const parentId = "22222222-2222-4222-8222-222222222222";
+
+    expect(createPostCommentSchema.safeParse({ content: exact300 }).success).toBe(true);
+    expect(createPostCommentSchema.safeParse({ content: over301 }).success).toBe(false);
     expect(
-      editStatusCaptionSchema.safeParse({ caption: exact300 }).success
+      createPostCommentSchema.safeParse({ content: exact300, parentCommentId: parentId }).success
     ).toBe(true);
     expect(
-      editStatusCaptionSchema.safeParse({ caption: over301 }).success
+      createPostCommentSchema.safeParse({ content: over301, parentCommentId: parentId }).success
     ).toBe(false);
-    expect(
-      editStatusCaptionSchema.safeParse({ textContent: exact300 }).success
-    ).toBe(true);
-    expect(
-      editStatusCaptionSchema.safeParse({ textContent: over301 }).success
-    ).toBe(false);
-    expect(validUuid.length).toBe(36);
   });
 });

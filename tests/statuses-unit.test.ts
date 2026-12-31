@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import { signAuthToken } from "../src/utils/jwt";
@@ -646,7 +647,11 @@ describe("Callink Status API (unit)", () => {
       .send(Buffer.from("<svg></svg>"));
     expect(badMime.status).toBe(400);
 
-    const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+    const pngBytes = await sharp({
+      create: { width: 16, height: 16, channels: 4, background: { r: 255, g: 100, b: 50, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
     const uploadRes = await request(app)
       .post("/api/statuses/image?fileName=photo.png&caption=Sunset")
       .set("Authorization", `Bearer ${aliceToken}`)
@@ -657,6 +662,7 @@ describe("Callink Status API (unit)", () => {
     expect(uploadRes.body.data.type).toBe("image");
     expect(uploadRes.body.data.visibility).toBe("public");
     expect(uploadRes.body.data.textContent).toBe("Sunset");
+    expect(uploadRes.body.data.imageMimeType).toBe("image/webp");
 
     const statusId = uploadRes.body.data.id as string;
     const imgRes = await request(app)
@@ -666,22 +672,106 @@ describe("Callink Status API (unit)", () => {
     expect(imgRes.headers.location).toBeDefined();
   });
 
-  it("enforces the 300-character limit on text status posts", async () => {
-    const exact300 = "a".repeat(300);
+  it("converts JPEG, PNG, and WebP to lossless WebP with .webp extension and rejects >4MB images", async () => {
+    const b2 = await import("../src/services/b2");
+    const uploadSpy = vi.spyOn(b2, "uploadImage").mockImplementation(async (input) => ({
+      key: `${input.folder}/mock-${input.fileName}`,
+      url: `https://s3.eu-central-003.backblazeb2.com/qmeet-media/${input.folder}/mock-${input.fileName}`,
+      sizeBytes: input.body.length,
+      contentType: input.contentType,
+    }));
+
+    try {
+      // JPEG without caption -> lossless WebP
+      uploadSpy.mockClear();
+      const jpegBytes = await sharp({
+        create: { width: 40, height: 30, channels: 3, background: { r: 10, g: 20, b: 30 } },
+      })
+        .jpeg()
+        .toBuffer();
+      const jpegRes = await request(app)
+        .post("/api/statuses/image?fileName=highres.jpg")
+        .set("Authorization", `Bearer ${aliceToken}`)
+        .set("Content-Type", "image/jpeg")
+        .send(jpegBytes);
+      expect(jpegRes.status).toBe(201);
+      expect(jpegRes.body.data.textContent).toBeNull();
+      expect(jpegRes.body.data.imageMimeType).toBe("image/webp");
+      expect(uploadSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          contentType: "image/webp",
+          fileName: "highres.webp",
+        })
+      );
+      const jpegOutMeta = await sharp(uploadSpy.mock.calls[0][0].body).metadata();
+      expect(jpegOutMeta.format).toBe("webp");
+      expect(jpegOutMeta.width).toBe(40);
+      expect(jpegOutMeta.height).toBe(30);
+
+      // PNG preserves transparency & dimensions as lossless WebP
+      uploadSpy.mockClear();
+      const pngBytes = await sharp({
+        create: { width: 24, height: 24, channels: 4, background: { r: 0, g: 128, b: 255, alpha: 0.5 } },
+      })
+        .png()
+        .toBuffer();
+      const pngRes = await request(app)
+        .post("/api/statuses/image?fileName=alpha.png")
+        .set("Authorization", `Bearer ${aliceToken}`)
+        .set("Content-Type", "image/png")
+        .send(pngBytes);
+      expect(pngRes.status).toBe(201);
+      expect(pngRes.body.data.imageMimeType).toBe("image/webp");
+      const pngOutMeta = await sharp(uploadSpy.mock.calls[0][0].body).metadata();
+      expect(pngOutMeta.format).toBe("webp");
+      expect(pngOutMeta.hasAlpha).toBe(true);
+      expect(pngOutMeta.width).toBe(24);
+      expect(pngOutMeta.height).toBe(24);
+
+      // WebP remains WebP with original dimensions
+      uploadSpy.mockClear();
+      const webpBytes = await sharp({
+        create: { width: 20, height: 20, channels: 4, background: { r: 50, g: 60, b: 70, alpha: 1 } },
+      })
+        .webp({ lossless: true })
+        .toBuffer();
+      const webpRes = await request(app)
+        .post("/api/statuses/image?fileName=pic.webp")
+        .set("Authorization", `Bearer ${aliceToken}`)
+        .set("Content-Type", "image/webp")
+        .send(webpBytes);
+      expect(webpRes.status).toBe(201);
+      expect(webpRes.body.data.imageMimeType).toBe("image/webp");
+
+      // Oversized (> 4 MB) rejected
+      const oversized = Buffer.alloc(4 * 1024 * 1024 + 10, 1);
+      const overRes = await request(app)
+        .post("/api/statuses/image?fileName=huge.jpg")
+        .set("Authorization", `Bearer ${aliceToken}`)
+        .set("Content-Type", "image/jpeg")
+        .send(oversized);
+      expect(overRes.status).toBe(413);
+    } finally {
+      uploadSpy.mockRestore();
+    }
+  });
+
+  it("enforces the 500-character limit on text status posts", async () => {
+    const exact500 = "a".repeat(500);
     const okRes = await request(app)
       .post("/api/statuses")
       .set("Authorization", `Bearer ${aliceToken}`)
-      .send({ textContent: exact300 });
+      .send({ textContent: exact500 });
     expect(okRes.status).toBe(201);
 
-    const over300 = "a".repeat(301);
+    const over500 = "a".repeat(501);
     const errRes = await request(app)
       .post("/api/statuses")
       .set("Authorization", `Bearer ${aliceToken}`)
-      .send({ textContent: over300 });
+      .send({ textContent: over500 });
     expect(errRes.status).toBe(400);
     expect(JSON.stringify(errRes.body)).toContain(
-      "Text Status cannot exceed 300 characters"
+      "Text Status cannot exceed 500 characters"
     );
   });
 

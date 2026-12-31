@@ -36,13 +36,13 @@ export const editStatusCaptionSchema = z
     caption: z
       .string()
       .trim()
-      .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters")
+      .max(MAX_STATUS_CAPTION_LENGTH, `Caption cannot exceed ${MAX_STATUS_CAPTION_LENGTH} characters`)
       .nullable()
       .optional(),
     textContent: z
       .string()
       .trim()
-      .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters")
+      .max(MAX_STATUS_CAPTION_LENGTH, `Caption cannot exceed ${MAX_STATUS_CAPTION_LENGTH} characters`)
       .nullable()
       .optional(),
   })
@@ -56,7 +56,7 @@ export const createTextStatusSchema = z.object({
     .string()
     .trim()
     .min(1, "Status text cannot be empty")
-    .max(MAX_TEXT_STATUS_LENGTH, "Text Status cannot exceed 300 characters"),
+    .max(MAX_TEXT_STATUS_LENGTH, `Text Status cannot exceed ${MAX_TEXT_STATUS_LENGTH} characters`),
   backgroundColor: z
     .string()
     .trim()
@@ -69,8 +69,8 @@ export const uploadImageStatusQuerySchema = z.object({
   caption: z
     .string()
     .trim()
-    .min(1, "Caption is required for image posts")
-    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters"),
+    .max(MAX_STATUS_CAPTION_LENGTH, `Caption cannot exceed ${MAX_STATUS_CAPTION_LENGTH} characters`)
+    .optional(),
   fileName: z.string().trim().min(1).max(255).optional().default("status"),
   spaceId: z.string().uuid("Invalid space ID").nullable().optional(),
 });
@@ -179,8 +179,9 @@ export const createVideoStatusSchema = z.object({
   caption: z
     .string()
     .trim()
-    .min(1, "Caption is required for video posts")
-    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters"),
+    .max(MAX_STATUS_CAPTION_LENGTH, `Caption cannot exceed ${MAX_STATUS_CAPTION_LENGTH} characters`)
+    .nullable()
+    .optional(),
   previewPublicId: z.string().trim().min(1).max(300).optional(),
   previewUploadToken: z.string().min(10).optional(),
   spaceId: z.string().uuid("Invalid space ID").nullable().optional(),
@@ -236,8 +237,9 @@ export const createAudioStatusSchema = z.object({
   caption: z
     .string()
     .trim()
-    .min(1, "Caption is required for audio posts")
-    .max(MAX_STATUS_CAPTION_LENGTH, "Caption cannot exceed 300 characters"),
+    .max(MAX_STATUS_CAPTION_LENGTH, `Caption cannot exceed ${MAX_STATUS_CAPTION_LENGTH} characters`)
+    .nullable()
+    .optional(),
   waveform: z
     .array(z.coerce.number().min(0).max(1))
     .min(4)

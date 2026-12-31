@@ -1,5 +1,5 @@
-export const MAX_TEXT_STATUS_LENGTH = 300;
-export const MAX_STATUS_CAPTION_LENGTH = 300;
+export const MAX_TEXT_STATUS_LENGTH = 500;
+export const MAX_STATUS_CAPTION_LENGTH = 500;
 
 export const MAX_STATUS_IMAGE_BYTES = 4 * 1024 * 1024;
 
