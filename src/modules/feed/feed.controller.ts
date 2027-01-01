@@ -33,6 +33,12 @@ export const getFeedHandler = asyncHandler(
         requestedType === "audio"
           ? requestedType
           : undefined,
+      filter:
+        req.query.filter === "following"
+          ? "following"
+          : req.query.filter === "discover"
+            ? "discover"
+            : undefined,
       seed: requestedSeed,
       surface: "feed",
     });

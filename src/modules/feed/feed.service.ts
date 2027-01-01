@@ -383,8 +383,53 @@ const FEED_NOT_LIVE_CAMPAIGN = `
 async function fetchFeedCandidates(
   userId: string,
   type?: StatusType,
-  anchorMs?: number
+  anchorMs?: number,
+  followingOnly = false
 ): Promise<FeedCandidateRow[]> {
+  if (followingOnly) {
+    const params: Array<string | number | Date> = [
+      userId,
+      MUTUAL_CANDIDATE_LIMIT,
+    ];
+    const typeCondition = type ? `AND s.type = $${params.push(type)}` : "";
+    const anchorCondition =
+      anchorMs !== undefined
+        ? `AND s.created_at <= $${params.push(new Date(anchorMs))}`
+        : "";
+    const res = await query<FeedCandidateRow>(
+      `
+      WITH joined_spaces AS (
+        SELECT sm.space_id
+        FROM space_memberships sm
+        WHERE sm.user_id = $1
+      )
+      SELECT ${CANDIDATE_BASE_COLUMNS},
+        TRUE AS is_mutual,
+        (s.space_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM joined_spaces js WHERE js.space_id = s.space_id
+        )) AS is_joined_space,
+        sp.name AS space_name,
+        sp.description AS space_description
+      FROM user_statuses s
+      JOIN users u ON u.id = s.user_id
+      LEFT JOIN spaces sp ON sp.id = s.space_id
+      WHERE ${FEED_ELIGIBILITY}
+        AND s.user_id <> $1
+        AND EXISTS (
+          SELECT 1 FROM user_follows uf
+          WHERE uf.follower_id = $1 AND uf.following_id = s.user_id
+        )
+        ${FEED_NOT_HIDDEN}
+        ${FEED_NOT_LIVE_CAMPAIGN}
+        ${typeCondition}
+        ${anchorCondition}
+      ORDER BY s.created_at DESC
+      LIMIT $2`,
+      params
+    );
+    return res.rows;
+  }
+
   const params: Array<string | number | Date> = [
     userId,
     MUTUAL_CANDIDATE_LIMIT,
@@ -516,12 +561,16 @@ async function fetchTailCandidates(
     tailCreatedAtMs?: number;
     tailId?: string;
     limit: number;
+    followingOnly?: boolean;
   }
 ): Promise<StatusRow[]> {
   const params: Array<string | number | Date | string[]> = [
     userId,
     new Date(options.anchorMs),
   ];
+  const followingCondition = options.followingOnly
+    ? `AND EXISTS (SELECT 1 FROM user_follows uf WHERE uf.follower_id = $1 AND uf.following_id = s.user_id)`
+    : "";
   const typeCondition = options.type
     ? `AND s.type = $${params.push(options.type)}`
     : "";
@@ -544,6 +593,7 @@ async function fetchTailCandidates(
      WHERE ${FEED_ELIGIBILITY}
        AND s.user_id <> $1
        AND s.created_at <= $2
+       ${followingCondition}
        ${typeCondition}
        ${excludeCondition}
        ${keysetCondition}
@@ -564,6 +614,7 @@ async function hasMoreTailCandidates(
     excludeIds: string[];
     tailCreatedAtMs?: number;
     tailId?: string;
+    followingOnly?: boolean;
   }
 ): Promise<boolean> {
   const rows = await fetchTailCandidates(userId, { ...options, limit: 1 });
@@ -1239,6 +1290,7 @@ export async function getPersonalizedFeed(
     cursor?: string;
     limit: number;
     type?: StatusType;
+    filter?: "discover" | "following";
     seed?: string;
     surface?: "feed" | "reels";
   }
@@ -1247,12 +1299,17 @@ export async function getPersonalizedFeed(
     1,
     Math.min(MAX_FEED_LIMIT, Math.floor(Number(options.limit) || 20))
   );
+  const followingOnly = options.filter === "following" && options.surface !== "reels";
   const feedSurface =
     options.surface === "reels"
       ? "reels"
-      : options.type
-        ? `feed:${options.type}`
-        : "feed:all";
+      : followingOnly
+        ? options.type
+          ? `feed:following:${options.type}`
+          : "feed:following"
+        : options.type
+          ? `feed:${options.type}`
+          : "feed:all";
   const normalizedSeed = options.seed?.trim() || undefined;
   const coalesceKey =
     options.cursor || normalizedSeed
@@ -1276,7 +1333,8 @@ export async function getPersonalizedFeed(
       (normalizedSeed || randomBytes(8).toString("hex"));
 
     return runWithLoveReadConsistency(async () => {
-    const maxSponsored = limit > 1 ? SPONSORED_PER_PAGE : 0;
+    const maxSponsored =
+      followingOnly ? 0 : limit > 1 ? SPONSORED_PER_PAGE : 0;
 
     // ----------------------------------------------------------------
     // Paginated request (cursor present): use frozen session + tail
@@ -1353,6 +1411,7 @@ export async function getPersonalizedFeed(
           tailCreatedAtMs: nextTailCreatedAtMs,
           tailId: nextTailId,
           limit: needed,
+          followingOnly,
         });
         if (tailRows.length > limit - selectedEntries.length) {
           hasMoreOrganic = true;
@@ -1409,6 +1468,7 @@ export async function getPersonalizedFeed(
           excludeIds: session.orderedIds,
           tailCreatedAtMs: nextTailCreatedAtMs,
           tailId: nextTailId,
+          followingOnly,
         });
       }
 
@@ -1473,7 +1533,7 @@ export async function getPersonalizedFeed(
       { history: viewerHistory, feedback: feedbackSignals },
     ] = await Promise.all([
       fetchFeedPreferencesAndReportedAuthors(userId),
-      fetchFeedCandidates(userId, options.type),
+      fetchFeedCandidates(userId, options.type, undefined, followingOnly),
       fetchViewerSignals(userId),
     ]);
     const [mutualEngagement, prefetchedSponsored, rawFeedReposts] =
@@ -1670,6 +1730,7 @@ export async function getPersonalizedFeed(
             type: options.type,
             anchorMs: effectiveAnchorMs,
             excludeIds: orderedIds,
+            followingOnly,
           })
         : false);
 
