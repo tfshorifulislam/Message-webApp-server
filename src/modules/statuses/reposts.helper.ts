@@ -509,76 +509,105 @@ export async function fetchHomeFeedReposts(
   const hasViewer = Boolean(viewerUserId);
   const viewerParam = hasViewer ? viewerUserId : null;
   const rowsRes = await query<Omit<RepostStatusRow, "total_count">>(
-    `SELECT
-       s.id,
-       s.user_id,
-       s.type,
-       s.text_content,
-       s.background_color,
-       s.image_public_id,
-       s.image_url,
-       s.image_mime_type,
-       s.image_byte_size,
-       s.video_public_id,
-       s.video_preview_public_id,
-       s.video_url,
-       s.video_mime_type,
-       s.video_byte_size,
-       s.video_duration_seconds,
-       s.video_width,
-       s.video_height,
-       s.audio_public_id,
-       s.audio_url,
-       s.audio_mime_type,
-       s.audio_byte_size,
-       s.audio_duration_seconds,
-       s.audio_waveform,
-       s.visibility,
-       s.space_id,
-       sp.name AS space_name,
-       s.expires_at,
-       s.created_at,
-       u.name AS author_name,
-       u.username AS author_username,
-       u.avatar_url AS author_avatar_url,
-       u.is_verified AS author_is_verified,
-       u.verified_until AS author_verified_until,
-       (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
-       s.comment_count,
-       ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1::uuid)) AS reacted_by_me,
-       ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM saved_posts sp WHERE sp.status_id = s.id AND sp.user_id = $1::uuid)) AS saved_by_me,
-       (SELECT COUNT(*)::int FROM reposts rp_cnt WHERE rp_cnt.status_id = s.id) AS repost_count,
-       ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM reposts rp2 WHERE rp2.status_id = s.id AND rp2.user_id = $1::uuid)) AS reposted_by_me,
-       rp.id AS repost_id,
-       rp.user_id AS repost_user_id,
-       ru.name AS repost_user_name,
-       ru.username AS repost_user_username,
-       ru.avatar_url AS repost_user_avatar_url,
-       rp.quote_text AS repost_quote_text,
-       rp.created_at AS repost_created_at
-     FROM reposts rp
-     JOIN users ru ON ru.id = rp.user_id AND ru.is_active = TRUE
-     JOIN user_statuses s ON s.id = rp.status_id
-     JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
-     LEFT JOIN spaces sp ON sp.id = s.space_id
-     WHERE s.deleted_at IS NULL
-       AND s.visibility = 'public'
-       AND (s.type <> 'video' OR s.video_url IS NOT NULL)
-       AND ($1::uuid IS NULL OR NOT EXISTS (
-         SELECT 1 FROM user_relationships ur
-         WHERE ur.status = 'blocked'
-           AND (
-             (ur.user_one_id = $1::uuid AND ur.user_two_id IN (s.user_id, rp.user_id))
-             OR (ur.user_two_id = $1::uuid AND ur.user_one_id IN (s.user_id, rp.user_id))
-           )
-       ))
-       AND ($1::uuid IS NULL OR NOT EXISTS (
-         SELECT 1 FROM feed_hidden_posts fh
-         WHERE fh.user_id = $1::uuid AND fh.status_id = s.id
-       ))
-     ORDER BY rp.created_at DESC, rp.id DESC
+    `SELECT *
+     FROM (
+       SELECT DISTINCT ON (s.id)
+         s.id,
+         s.user_id,
+         s.type,
+         s.text_content,
+         s.background_color,
+         s.image_public_id,
+         s.image_url,
+         s.image_mime_type,
+         s.image_byte_size,
+         s.video_public_id,
+         s.video_preview_public_id,
+         s.video_url,
+         s.video_mime_type,
+         s.video_byte_size,
+         s.video_duration_seconds,
+         s.video_width,
+         s.video_height,
+         s.audio_public_id,
+         s.audio_url,
+         s.audio_mime_type,
+         s.audio_byte_size,
+         s.audio_duration_seconds,
+         s.audio_waveform,
+         s.visibility,
+         s.space_id,
+         sp.name AS space_name,
+         s.expires_at,
+         s.created_at,
+         u.name AS author_name,
+         u.username AS author_username,
+         u.avatar_url AS author_avatar_url,
+         u.is_verified AS author_is_verified,
+         u.verified_until AS author_verified_until,
+         (SELECT COUNT(*)::int FROM status_reactions sr WHERE sr.status_id = s.id) AS reaction_count,
+         s.comment_count,
+         ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM status_reactions sr2 WHERE sr2.status_id = s.id AND sr2.user_id = $1::uuid)) AS reacted_by_me,
+         ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM saved_posts sp WHERE sp.status_id = s.id AND sp.user_id = $1::uuid)) AS saved_by_me,
+         (SELECT COUNT(*)::int FROM reposts rp_cnt WHERE rp_cnt.status_id = s.id) AS repost_count,
+         ($1::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM reposts rp2 WHERE rp2.status_id = s.id AND rp2.user_id = $1::uuid)) AS reposted_by_me,
+         rp.id AS repost_id,
+         rp.user_id AS repost_user_id,
+         ru.name AS repost_user_name,
+         ru.username AS repost_user_username,
+         ru.avatar_url AS repost_user_avatar_url,
+         rp.quote_text AS repost_quote_text,
+         rp.created_at AS repost_created_at
+       FROM reposts rp
+       JOIN users ru ON ru.id = rp.user_id AND ru.is_active = TRUE
+       JOIN user_statuses s ON s.id = rp.status_id
+       JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
+       LEFT JOIN spaces sp ON sp.id = s.space_id
+       WHERE s.deleted_at IS NULL
+         AND s.visibility = 'public'
+         AND (s.expires_at IS NULL OR s.expires_at > NOW())
+         AND (s.type <> 'video' OR s.video_url IS NOT NULL)
+         AND (
+           COALESCE((u.privacy_settings->>'privateAccount')::boolean, FALSE) = FALSE
+           OR ($1::uuid IS NOT NULL AND EXISTS (
+             SELECT 1 FROM user_follows uf_priv
+             WHERE uf_priv.follower_id = $1::uuid
+               AND uf_priv.following_id = s.user_id
+           ))
+         )
+         AND (
+           COALESCE((ru.privacy_settings->>'privateAccount')::boolean, FALSE) = FALSE
+           OR ($1::uuid IS NOT NULL AND EXISTS (
+             SELECT 1 FROM user_follows uf_priv2
+             WHERE uf_priv2.follower_id = $1::uuid
+               AND uf_priv2.following_id = rp.user_id
+           ))
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM ad_campaigns ac
+           WHERE ac.post_id = s.id AND ac.status = 'active'
+             AND ac.start_at <= NOW() AND ac.end_at > NOW()
+             AND (SELECT COUNT(*) FROM ad_impressions ai3
+                  WHERE ai3.campaign_id = ac.id) < ac.budget
+         )
+         AND ($1::uuid IS NULL OR NOT EXISTS (
+           SELECT 1 FROM user_relationships ur
+           WHERE ur.status = 'blocked'
+             AND (
+               (ur.user_one_id = $1::uuid AND ur.user_two_id IN (s.user_id, rp.user_id))
+               OR (ur.user_two_id = $1::uuid AND ur.user_one_id IN (s.user_id, rp.user_id))
+             )
+         ))
+         AND ($1::uuid IS NULL OR NOT EXISTS (
+           SELECT 1 FROM feed_hidden_posts fh
+           WHERE fh.user_id = $1::uuid AND fh.status_id = s.id
+         ))
+         AND s.id <> ALL($3::uuid[])
+       ORDER BY s.id, rp.created_at DESC, rp.id DESC
+     ) AS deduped
+     ORDER BY repost_created_at DESC, repost_id DESC
      LIMIT $2`,
-    [viewerParam, limit]
+    [viewerParam, limit, Array.from(excludeStatusIds)]
   );
 
   const filtered = rowsRes.rows.filter((r) => !excludeStatusIds.has(r.id));

@@ -32,6 +32,7 @@ import {
   MAX_INTERESTS,
   normalizeTopics,
   scoreFeedCandidate,
+  StatusTopicSource,
   topicMatchesInterest,
   topicsIntersectTerms,
 } from "./feed.ranking";
@@ -77,6 +78,10 @@ type FeedCandidateRow = StatusRow & {
   is_joined_space?: boolean;
   space_id?: string | null;
   space_name?: string | null;
+  space_description?: string | null;
+};
+
+type FeedTopicRow = StatusRow & {
   space_description?: string | null;
 };
 
@@ -380,6 +385,29 @@ const FEED_NOT_LIVE_CAMPAIGN = `
            WHERE ai3.campaign_id = ac.id) < ac.budget
   )`;
 
+function isExcludedByFeedTopics(
+  source: StatusTopicSource,
+  excludedTopics: string[]
+): boolean {
+  if (excludedTopics.length === 0) return false;
+  const topics = extractStatusTopics(source);
+  return excludedTopics.some((topic) => topicMatchesInterest(topics, topic));
+}
+
+function feedRowTopicSource(row: {
+  type: string;
+  text_content: string | null;
+  space_name?: string | null;
+  space_description?: string | null;
+}): StatusTopicSource {
+  return {
+    type: row.type,
+    textContent: row.text_content,
+    spaceName: row.space_name,
+    spaceDescription: row.space_description,
+  };
+}
+
 async function fetchFeedCandidates(
   userId: string,
   type?: StatusType,
@@ -530,13 +558,14 @@ async function fetchStatusesByIds(
   userId: string,
   ids: string[],
   type?: StatusType
-): Promise<StatusRow[]> {
+): Promise<FeedTopicRow[]> {
   if (ids.length === 0) return [];
   const params: Array<string | string[]> = [userId, ids];
   const typeCondition = type ? `AND s.type = $${params.push(type)}` : "";
-  const res = await query<StatusRow>(
+  const res = await query<FeedTopicRow>(
     `SELECT ${STATUS_SELECT_COLUMNS},
-       sp.name AS space_name
+       sp.name AS space_name,
+       sp.description AS space_description
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
      LEFT JOIN spaces sp ON sp.id = s.space_id
@@ -563,7 +592,7 @@ async function fetchTailCandidates(
     limit: number;
     followingOnly?: boolean;
   }
-): Promise<StatusRow[]> {
+): Promise<FeedTopicRow[]> {
   const params: Array<string | number | Date | string[]> = [
     userId,
     new Date(options.anchorMs),
@@ -584,9 +613,10 @@ async function fetchTailCandidates(
       : "";
   const limitParam = params.push(options.limit);
 
-  const res = await query<StatusRow>(
+  const res = await query<FeedTopicRow>(
     `SELECT ${STATUS_SELECT_COLUMNS},
-       sp.name AS space_name
+       sp.name AS space_name,
+       sp.description AS space_description
      FROM user_statuses s
      JOIN users u ON u.id = s.user_id
      LEFT JOIN spaces sp ON sp.id = s.space_id
@@ -615,10 +645,30 @@ async function hasMoreTailCandidates(
     tailCreatedAtMs?: number;
     tailId?: string;
     followingOnly?: boolean;
-  }
+  },
+  excludedTopics: string[] = []
 ): Promise<boolean> {
-  const rows = await fetchTailCandidates(userId, { ...options, limit: 1 });
-  return rows.length > 0;
+  let tailCreatedAtMs = options.tailCreatedAtMs;
+  let tailId = options.tailId;
+  const batchSize = 20;
+  while (true) {
+    const rows = await fetchTailCandidates(userId, {
+      ...options,
+      tailCreatedAtMs,
+      tailId,
+      limit: batchSize,
+    });
+    if (rows.length === 0) return false;
+    for (const row of rows) {
+      if (!isExcludedByFeedTopics(feedRowTopicSource(row), excludedTopics)) {
+        return true;
+      }
+    }
+    const last = rows[rows.length - 1];
+    tailCreatedAtMs = new Date(last.created_at).getTime();
+    tailId = last.id;
+    if (rows.length < batchSize) return false;
+  }
 }
 
 interface StoredFeedSession {
@@ -1360,33 +1410,45 @@ export async function getPersonalizedFeed(
       let hasMoreOrganic = false;
       let inTailMode = cursorPosition.tailCreatedAtMs !== undefined;
 
-      // Phase 1: Serve remaining items from frozen ranked head
+      // Phase 1: Serve remaining eligible items from frozen ranked head.
+      // Keep scanning past ineligible rows instead of switching to the tail.
       if (!inTailMode && cursorPosition.offset < session.orderedIds.length) {
-        const fetchWindow = Math.min(
-          session.orderedIds.length - cursorPosition.offset,
-          limit + 20
-        );
-        const sliceIds = session.orderedIds.slice(
-          cursorPosition.offset,
-          cursorPosition.offset + fetchWindow
-        );
-        const rows = await fetchStatusesByIds(userId, sliceIds, options.type);
-        const rowById = new Map(rows.map((r) => [r.id, r]));
+        let scanOffset = cursorPosition.offset;
+        const fetchChunkSize = Math.max(1, limit + 20);
+        while (
+          scanOffset < session.orderedIds.length &&
+          selectedEntries.length < limit + 1
+        ) {
+          const fetchWindow = Math.min(
+            session.orderedIds.length - scanOffset,
+            fetchChunkSize
+          );
+          const sliceIds = session.orderedIds.slice(
+            scanOffset,
+            scanOffset + fetchWindow
+          );
+          const rows = await fetchStatusesByIds(userId, sliceIds, options.type);
+          const rowById = new Map(rows.map((r) => [r.id, r]));
 
-        for (let i = 0; i < sliceIds.length; i += 1) {
-          const id = sliceIds[i];
-          const row = rowById.get(id);
-          const idxInSession = cursorPosition.offset + i;
-          nextOffset = idxInSession + 1;
-          if (!row) continue;
-          const reason = session.recommendationReasons[idxInSession];
-          selectedEntries.push({
-            row,
-            feedSource: session.feedSources[idxInSession] ?? "public",
-            ...(reason ? { recommendationReason: reason } : {}),
-            consumedOffset: idxInSession + 1,
-          });
-          if (selectedEntries.length >= limit + 1) break;
+          for (let i = 0; i < sliceIds.length; i += 1) {
+            const id = sliceIds[i];
+            const row = rowById.get(id);
+            const idxInSession = scanOffset + i;
+            nextOffset = idxInSession + 1;
+            if (!row) continue;
+            if (isExcludedByFeedTopics(feedRowTopicSource(row), preferences.excludedTopics)) {
+              continue;
+            }
+            const reason = session.recommendationReasons[idxInSession];
+            selectedEntries.push({
+              row,
+              feedSource: session.feedSources[idxInSession] ?? "public",
+              ...(reason ? { recommendationReason: reason } : {}),
+              consumedOffset: idxInSession + 1,
+            });
+            if (selectedEntries.length >= limit + 1) break;
+          }
+          scanOffset += fetchWindow;
         }
 
         if (selectedEntries.length > limit) {
@@ -1400,31 +1462,48 @@ export async function getPersonalizedFeed(
         }
       }
 
-      // Phase 2: Transition to keyset-paginated tail beyond ranked head
-      if (selectedEntries.length < limit) {
+      // Phase 2: Transition to keyset-paginated tail beyond ranked head,
+      // filtering excluded topics while scanning so valid rows are not skipped.
+      if (!hasMoreOrganic) {
         inTailMode = true;
-        const needed = limit - selectedEntries.length + 1;
-        const tailRows = await fetchTailCandidates(userId, {
-          type: options.type,
-          anchorMs: session.anchorMs,
-          excludeIds: session.orderedIds,
-          tailCreatedAtMs: nextTailCreatedAtMs,
-          tailId: nextTailId,
-          limit: needed,
-          followingOnly,
-        });
-        if (tailRows.length > limit - selectedEntries.length) {
-          hasMoreOrganic = true;
-        }
-        const takeCount = Math.min(
-          tailRows.length,
-          limit - selectedEntries.length
-        );
-        for (let i = 0; i < takeCount; i += 1) {
-          const row = tailRows[i];
-          selectedEntries.push({ row, feedSource: "public" });
-          nextTailCreatedAtMs = new Date(row.created_at).getTime();
-          nextTailId = row.id;
+        let scanTailCreatedAtMs = nextTailCreatedAtMs;
+        let scanTailId = nextTailId;
+        while (selectedEntries.length < limit + 1) {
+          const needed = limit - selectedEntries.length + 1;
+          const tailRows = await fetchTailCandidates(userId, {
+            type: options.type,
+            anchorMs: session.anchorMs,
+            excludeIds: session.orderedIds,
+            tailCreatedAtMs: scanTailCreatedAtMs,
+            tailId: scanTailId,
+            limit: needed,
+            followingOnly,
+          });
+          if (tailRows.length === 0) break;
+
+          for (const row of tailRows) {
+            const rowCreatedAtMs = new Date(row.created_at).getTime();
+            scanTailCreatedAtMs = rowCreatedAtMs;
+            scanTailId = row.id;
+            if (
+              isExcludedByFeedTopics(
+                feedRowTopicSource(row),
+                preferences.excludedTopics
+              )
+            ) {
+              continue;
+            }
+            selectedEntries.push({ row, feedSource: "public" });
+            nextTailCreatedAtMs = rowCreatedAtMs;
+            nextTailId = row.id;
+            if (selectedEntries.length >= limit + 1) break;
+          }
+
+          if (selectedEntries.length >= limit + 1) {
+            hasMoreOrganic = true;
+            break;
+          }
+          if (tailRows.length < needed) break;
         }
         nextOffset = session.orderedIds.length;
       }
@@ -1461,15 +1540,6 @@ export async function getPersonalizedFeed(
           nextTailCreatedAtMs = new Date(last.row.created_at).getTime();
           nextTailId = last.row.id;
         }
-      } else if (!hasMoreOrganic && selectedEntries.length > 0) {
-        hasMoreOrganic = await hasMoreTailCandidates(userId, {
-          type: options.type,
-          anchorMs: session.anchorMs,
-          excludeIds: session.orderedIds,
-          tailCreatedAtMs: nextTailCreatedAtMs,
-          tailId: nextTailId,
-          followingOnly,
-        });
       }
 
       const mapped = await Promise.all(
@@ -1556,6 +1626,22 @@ export async function getPersonalizedFeed(
           : Promise.resolve([] as FeedItem[]),
       ]);
 
+    const eligibleFeedReposts = rawFeedReposts.filter((item) =>
+      !isExcludedByFeedTopics(
+        {
+          type: item.type,
+          textContent: item.textContent,
+          spaceName: item.space?.name ?? null,
+        },
+        preferences.excludedTopics
+      )
+    );
+    const repostTargetIds = new Set(eligibleFeedReposts.map((item) => item.id));
+    const maxPinnedReposts =
+      limit > 1 ? Math.min(eligibleFeedReposts.length, limit - 1) : 0;
+    const feedReposts = eligibleFeedReposts.slice(0, maxPinnedReposts);
+    const remainingCapacity = Math.max(0, limit - feedReposts.length);
+
     const combinedLearnedWeights = new Map(viewerHistory.learnedTermWeights);
     for (const [term, weight] of feedbackSignals.positiveTermWeights) {
       combinedLearnedWeights.set(
@@ -1575,6 +1661,7 @@ export async function getPersonalizedFeed(
     const entries: RankedEntry[] = [];
 
     for (const row of candidates) {
+      if (repostTargetIds.has(row.id)) continue;
       const topics = extractStatusTopics({
         type: row.type,
         textContent: row.text_content,
@@ -1669,11 +1756,24 @@ export async function getPersonalizedFeed(
       sessionAnchorMs
     );
 
-    const orderedIds = ranked.map((e) => e.id);
+    const pinnedRepostIds = feedReposts.map((item) => item.id);
+    const orderedIds = [...pinnedRepostIds, ...ranked.map((e) => e.id)];
+    const sessionFeedSources = [
+      ...pinnedRepostIds.map(() => "public" as const),
+      ...ranked.map((e) => e.feedSource),
+    ];
+    const sessionRecommendationReasons = [
+      ...pinnedRepostIds.map(() => ""),
+      ...ranked.map((e) => e.recommendationReason ?? ""),
+    ];
     const initialPool = ranked.slice(0, limit);
+    const initialMaxSponsored = Math.min(
+      maxSponsored,
+      Math.max(0, remainingCapacity - 1)
+    );
 
     const sponsoredItems =
-      initialPool.length > 0 && maxSponsored > 0
+      initialPool.length > 0 && initialMaxSponsored > 0
         ? await pickSponsoredItems({
             userId,
             type: options.type,
@@ -1681,19 +1781,17 @@ export async function getPersonalizedFeed(
             history: viewerHistory,
             organicCandidateIds: orderedIds,
             excludeCampaignIds: [],
-            maxSponsored: Math.min(maxSponsored, limit - 1),
+            maxSponsored: initialMaxSponsored,
             skipHydration: true,
             prefetchedCandidates: prefetchedSponsored,
           })
         : [];
 
     const organicTake =
-      initialPool.length > 0
-        ? Math.max(1, limit - sponsoredItems.length)
+      initialPool.length > 0 && remainingCapacity > 0
+        ? Math.max(1, remainingCapacity - sponsoredItems.length)
         : 0;
     const page = initialPool.slice(0, organicTake);
-    const seenIds = new Set(page.map((e) => e.id));
-    const feedReposts = rawFeedReposts.filter((item) => !seenIds.has(item.id));
     const newlyServedSponsored = sponsoredItems
       .map((s) => s.sponsoredCampaignId)
       .filter((id): id is string => Boolean(id));
@@ -1706,7 +1804,7 @@ export async function getPersonalizedFeed(
     const preMergedBase: FeedItem[] = [
       ...feedReposts.map((item) => ({
         ...item,
-        feedSource: "mutual" as const,
+        feedSource: "public" as const,
       })),
       ...(await Promise.all(
         page.map(async (entry) => ({
@@ -1726,12 +1824,16 @@ export async function getPersonalizedFeed(
     const hasMoreOrganic =
       ranked.length > page.length ||
       (needTailCheck
-        ? await hasMoreTailCandidates(userId, {
-            type: options.type,
-            anchorMs: effectiveAnchorMs,
-            excludeIds: orderedIds,
-            followingOnly,
-          })
+        ? await hasMoreTailCandidates(
+            userId,
+            {
+              type: options.type,
+              anchorMs: effectiveAnchorMs,
+              excludeIds: orderedIds,
+              followingOnly,
+            },
+            preferences.excludedTopics
+          )
         : false);
 
     // Run final engagement lookup, mention/poll hydration, session save, and
@@ -1746,10 +1848,8 @@ export async function getPersonalizedFeed(
             sessionSeed,
             anchorMs: effectiveAnchorMs,
             orderedIds,
-            feedSources: ranked.map((e) => e.feedSource),
-            recommendationReasons: ranked.map(
-              (e) => e.recommendationReason ?? ""
-            ),
+            feedSources: sessionFeedSources,
+            recommendationReasons: sessionRecommendationReasons,
             servedSponsoredIds: newlyServedSponsored,
           })
         : Promise.resolve(),
@@ -1782,7 +1882,7 @@ export async function getPersonalizedFeed(
             feedSurface,
             sessionSeed,
             anchorMs: effectiveAnchorMs,
-            offset: page.length,
+            offset: pinnedRepostIds.length + page.length,
           })
         : null;
 

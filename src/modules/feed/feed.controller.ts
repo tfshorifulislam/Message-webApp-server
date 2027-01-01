@@ -30,7 +30,8 @@ export const getFeedHandler = asyncHandler(
         requestedType === "text" ||
         requestedType === "image" ||
         requestedType === "video" ||
-        requestedType === "audio"
+        requestedType === "audio" ||
+        requestedType === "poll"
           ? requestedType
           : undefined,
       filter:

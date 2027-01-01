@@ -55,7 +55,10 @@ function pairKey(a: string, b: string): string {
   return `${one}:${two}`;
 }
 
-async function blockBetween(blocker: TestUser, other: TestUser) {
+async function blockBetween(
+  blocker: { id: string },
+  other: { id: string }
+) {
   const [one, two] = [blocker.id, other.id].sort();
   await pool.query(
     `INSERT INTO user_relationships
@@ -84,6 +87,27 @@ async function isolateFromPreexistingReposts(viewer: TestUser) {
        ON CONFLICT (pair_key) DO NOTHING`,
       [`${one}:${two}`, one, two, viewer.id]
     );
+  }
+}
+
+/**
+ * Isolates a test viewer from publicly visible posts that already exist in the
+ * shared staging DB so pagination tests depend only on this suite's fixtures.
+ */
+async function isolateFromPreexistingPosts(viewer: TestUser) {
+  const res = await pool.query<{ user_id: string }>(
+    `SELECT DISTINCT s.user_id
+     FROM user_statuses s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.user_id <> $1
+       AND s.deleted_at IS NULL
+       AND s.visibility = 'public'
+       AND (s.expires_at IS NULL OR s.expires_at > NOW())
+       AND u.is_active = TRUE`,
+    [viewer.id]
+  );
+  for (const row of res.rows) {
+    await blockBetween(viewer, { id: row.user_id });
   }
 }
 
@@ -171,6 +195,7 @@ beforeAll(async () => {
   // Blocks: A blocked blockedAuthor; reverseBlocker blocked A.
   await blockBetween(users.viewerA, users.blockedAuthor);
   await blockBetween(users.reverseBlocker, users.viewerA);
+  await isolateFromPreexistingPosts(users.viewerD);
   await isolateFromPreexistingReposts(users.viewerD);
   // viewerEmpty blocks every fixture author (scoped empty-feed test).
   for (const author of [
