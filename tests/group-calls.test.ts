@@ -296,6 +296,30 @@ describe("Callink LiveKit Group Calling Integration Tests", () => {
     expect(leaveCAck.data?.remainingParticipants.length).toBe(0);
     expect(leaveCAck.data?.endedCall?.status).toBe("completed");
 
+    const activeAfterEnd = await request(app)
+      .get("/api/calls/group/active")
+      .set("Cookie", userB.cookieHeader);
+    expect(activeAfterEnd.status).toBe(200);
+    expect(
+      activeAfterEnd.body.data.some(
+        (c: { callId: string }) => c.callId === callId
+      )
+    ).toBe(false);
+
+    const dbCall = await pool.query<{ status: string }>(
+      "SELECT status FROM calls WHERE id = $1",
+      [callId]
+    );
+    expect(dbCall.rows[0]?.status).toBe("completed");
+
+    const dbParticipants = await pool.query<{ active_count: number }>(
+      `SELECT COUNT(*)::int AS active_count
+       FROM call_participants
+       WHERE call_id = $1 AND left_at IS NULL`,
+      [callId]
+    );
+    expect(dbParticipants.rows[0]?.active_count).toBe(0);
+
     sockA.disconnect();
     sockB.disconnect();
     sockC.disconnect();

@@ -9,6 +9,24 @@ const activeGroupCallsById = new Map<string, ActiveGroupCallSession>();
 const activeGroupCallByConversation = new Map<string, string>();
 const activeGroupCallByUser = new Map<string, string>();
 
+let groupCallMutationQueue: Promise<void> = Promise.resolve();
+
+async function withGroupCallMutationLock<T>(
+  operation: () => Promise<T>
+): Promise<T> {
+  const previous = groupCallMutationQueue;
+  let release!: () => void;
+  groupCallMutationQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+  }
+}
+
 interface GroupCallRow {
   id: string;
   conversation_id: string;
@@ -79,7 +97,13 @@ export function toGroupCallSummary(
 export function getActiveGroupCallById(
   callId: string
 ): ActiveGroupCallSession | undefined {
-  return activeGroupCallsById.get(callId);
+  const session = activeGroupCallsById.get(callId);
+  if (!session) return undefined;
+  if (session.participants.size === 0) {
+    clearGroupCallSession(callId);
+    return undefined;
+  }
+  return session;
 }
 
 export function getActiveGroupCallByConversation(
@@ -87,7 +111,12 @@ export function getActiveGroupCallByConversation(
 ): ActiveGroupCallSession | undefined {
   const callId = activeGroupCallByConversation.get(conversationId);
   if (!callId) return undefined;
-  return activeGroupCallsById.get(callId);
+  const session = getActiveGroupCallById(callId);
+  if (!session) {
+    activeGroupCallByConversation.delete(conversationId);
+    return undefined;
+  }
+  return session;
 }
 
 export function getActiveGroupCallForUser(
@@ -95,7 +124,12 @@ export function getActiveGroupCallForUser(
 ): ActiveGroupCallSession | undefined {
   const callId = activeGroupCallByUser.get(userId);
   if (!callId) return undefined;
-  return activeGroupCallsById.get(callId);
+  const session = getActiveGroupCallById(callId);
+  if (!session || !session.participants.has(userId)) {
+    activeGroupCallByUser.delete(userId);
+    return undefined;
+  }
+  return session;
 }
 
 export function clearGroupCallSession(callId: string): void {
@@ -218,99 +252,134 @@ export async function startGroupCall(input: {
 }> {
   assertLiveKitConfig();
 
-  if (getActiveCallForUser(input.callerId) || activeGroupCallByUser.has(input.callerId)) {
-    throw new AppError(
-      "You are already in an active call",
-      409,
-      "CALLER_ALREADY_IN_CALL"
+  return withGroupCallMutationLock(async () => {
+    if (
+      getActiveCallForUser(input.callerId) ||
+      getActiveGroupCallForUser(input.callerId)
+    ) {
+      throw new AppError(
+        "You are already in an active call",
+        409,
+        "CALLER_ALREADY_IN_CALL"
+      );
+    }
+
+    if (getActiveGroupCallByConversation(input.conversationId)) {
+      throw new AppError(
+        "A group call is already active in this conversation",
+        409,
+        "GROUP_CALL_ALREADY_ACTIVE"
+      );
+    }
+
+    const { conversationName, memberIds, actorProfile } =
+      await getGroupMetaAndMemberIds(input.conversationId, input.callerId);
+
+    if (
+      getActiveCallForUser(input.callerId) ||
+      getActiveGroupCallForUser(input.callerId)
+    ) {
+      throw new AppError(
+        "You are already in an active call",
+        409,
+        "CALLER_ALREADY_IN_CALL"
+      );
+    }
+
+    if (getActiveGroupCallByConversation(input.conversationId)) {
+      throw new AppError(
+        "A group call is already active in this conversation",
+        409,
+        "GROUP_CALL_ALREADY_ACTIVE"
+      );
+    }
+
+    const now = new Date();
+    const inserted = await query<GroupCallRow>(
+      `INSERT INTO calls (
+         conversation_id,
+         caller_id,
+         receiver_id,
+         call_type,
+         status,
+         is_group,
+         started_at
+       )
+       VALUES ($1, $2, NULL, $3, 'accepted', TRUE, $4)
+       RETURNING *`,
+      [input.conversationId, input.callerId, input.callType, now]
     );
-  }
 
-  const existingCallId = activeGroupCallByConversation.get(input.conversationId);
-  if (existingCallId && activeGroupCallsById.has(existingCallId)) {
-    throw new AppError(
-      "A group call is already active in this conversation",
-      409,
-      "GROUP_CALL_ALREADY_ACTIVE"
-    );
-  }
+    const row = inserted.rows[0];
+    const roomName = buildGroupCallRoomName(input.conversationId, row.id);
+    let token: string;
+    let livekitUrl: string;
 
-  const { conversationName, memberIds, actorProfile } =
-    await getGroupMetaAndMemberIds(input.conversationId, input.callerId);
+    try {
+      ({ token, livekitUrl } = await createLiveKitRoomToken({
+        roomName,
+        userId: actorProfile.id,
+        name: actorProfile.name,
+        username: actorProfile.username,
+        avatarUrl: actorProfile.avatarUrl,
+      }));
 
-  const now = new Date();
-  const inserted = await query<GroupCallRow>(
-    `INSERT INTO calls (
-       conversation_id,
-       caller_id,
-       receiver_id,
-       call_type,
-       status,
-       is_group,
-       started_at
-     )
-     VALUES ($1, $2, NULL, $3, 'accepted', TRUE, $4)
-     RETURNING *`,
-    [input.conversationId, input.callerId, input.callType, now]
-  );
+      await query(
+        `INSERT INTO call_participants (call_id, user_id, joined_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (call_id, user_id) DO UPDATE SET joined_at = EXCLUDED.joined_at, left_at = NULL`,
+        [row.id, input.callerId, now]
+      );
+    } catch (error) {
+      await query(
+        `UPDATE calls
+         SET status = 'failed', ended_at = COALESCE(ended_at, NOW()), updated_at = NOW()
+         WHERE id = $1 AND status = 'accepted'`,
+        [row.id]
+      ).catch(() => {});
+      throw error;
+    }
 
-  const row = inserted.rows[0];
+    const callerState: GroupCallParticipantState = {
+      userId: actorProfile.id,
+      name: actorProfile.name,
+      username: actorProfile.username,
+      avatarUrl: actorProfile.avatarUrl,
+      socketId: input.callerSocketId,
+      isMuted: false,
+      isCameraOff: input.callType === "audio",
+      isSpeaking: false,
+      connectionStatus: "connected",
+      joinedAt: now.toISOString(),
+      disconnectTimer: null,
+    };
 
-  await query(
-    `INSERT INTO call_participants (call_id, user_id, joined_at)
-     VALUES ($1, $2, $3)
-     ON CONFLICT (call_id, user_id) DO UPDATE SET joined_at = EXCLUDED.joined_at, left_at = NULL`,
-    [row.id, input.callerId, now]
-  );
+    const session: ActiveGroupCallSession = {
+      id: row.id,
+      conversationId: input.conversationId,
+      conversationName,
+      roomName,
+      callerId: input.callerId,
+      callType: input.callType,
+      startedAt: now,
+      participants: new Map([[actorProfile.id, callerState]]),
+    };
 
-  const roomName = buildGroupCallRoomName(input.conversationId, row.id);
-  const { token, livekitUrl } = await createLiveKitRoomToken({
-    roomName,
-    userId: actorProfile.id,
-    name: actorProfile.name,
-    username: actorProfile.username,
-    avatarUrl: actorProfile.avatarUrl,
+    activeGroupCallsById.set(row.id, session);
+    activeGroupCallByConversation.set(input.conversationId, row.id);
+    activeGroupCallByUser.set(input.callerId, row.id);
+
+    return {
+      session,
+      call: mapGroupCallRow(row),
+      summary: toGroupCallSummary(session),
+      memberIds,
+      caller: toParticipantInfo(callerState),
+      token,
+      livekitUrl,
+      roomName,
+    };
   });
-
-  const callerState: GroupCallParticipantState = {
-    userId: actorProfile.id,
-    name: actorProfile.name,
-    username: actorProfile.username,
-    avatarUrl: actorProfile.avatarUrl,
-    socketId: input.callerSocketId,
-    isMuted: false,
-    isCameraOff: input.callType === "audio",
-    isSpeaking: false,
-    connectionStatus: "connected",
-    joinedAt: now.toISOString(),
-    disconnectTimer: null,
-  };
-
-  const session: ActiveGroupCallSession = {
-    id: row.id,
-    conversationId: input.conversationId,
-    conversationName,
-    roomName,
-    callerId: input.callerId,
-    callType: input.callType,
-    startedAt: now,
-    participants: new Map([[actorProfile.id, callerState]]),
-  };
-
-  activeGroupCallsById.set(row.id, session);
-  activeGroupCallByConversation.set(input.conversationId, row.id);
-  activeGroupCallByUser.set(input.callerId, row.id);
-
-  return {
-    session,
-    call: mapGroupCallRow(row),
-    summary: toGroupCallSummary(session),
-    memberIds,
-    caller: toParticipantInfo(callerState),
-    token,
-    livekitUrl,
-    roomName,
-  };
 }
 
 export async function joinGroupCall(input: {
@@ -328,107 +397,149 @@ export async function joinGroupCall(input: {
   livekitUrl: string;
   roomName: string;
 }> {
-  const existingUserCallId = activeGroupCallByUser.get(input.userId);
-  if (getActiveCallForUser(input.userId)) {
-    throw new AppError("You are already in a 1-to-1 call", 409, "ALREADY_IN_CALL");
-  }
-
-  let session: ActiveGroupCallSession | undefined;
-  if (input.callId) {
-    session = activeGroupCallsById.get(input.callId);
-  } else if (input.conversationId) {
-    session = getActiveGroupCallByConversation(input.conversationId);
-  }
-
-  if (!session) {
-    throw new AppError(
-      "Active group call not found",
-      404,
-      "GROUP_CALL_NOT_FOUND"
-    );
-  }
-
-  if (existingUserCallId && existingUserCallId !== session.id) {
-    throw new AppError(
-      "You are already participating in another call",
-      409,
-      "ALREADY_IN_CALL"
-    );
-  }
-
-  const { actorProfile } = await getGroupMetaAndMemberIds(
-    session.conversationId,
-    input.userId
-  );
-
-  const existingParticipants = serializeGroupCallParticipants(session).filter(
-    (p) => p.userId !== input.userId
-  );
-
-  const { token, livekitUrl } = await createLiveKitRoomToken({
-    roomName: session.roomName,
-    userId: actorProfile.id,
-    name: actorProfile.name,
-    username: actorProfile.username,
-    avatarUrl: actorProfile.avatarUrl,
-  });
-
-  const existingSelf = session.participants.get(input.userId);
-  if (existingSelf) {
-    if (existingSelf.disconnectTimer) {
-      clearTimeout(existingSelf.disconnectTimer);
-      existingSelf.disconnectTimer = null;
+  return withGroupCallMutationLock(async () => {
+    if (getActiveCallForUser(input.userId)) {
+      throw new AppError("You are already in a 1-to-1 call", 409, "ALREADY_IN_CALL");
     }
-    existingSelf.socketId = input.socketId;
-    existingSelf.connectionStatus = "connected";
+
+    const existingUserCall = getActiveGroupCallForUser(input.userId);
+    let session: ActiveGroupCallSession | undefined;
+    if (input.callId) {
+      session = getActiveGroupCallById(input.callId);
+    } else if (input.conversationId) {
+      session = getActiveGroupCallByConversation(input.conversationId);
+    }
+
+    if (!session) {
+      throw new AppError(
+        "Active group call not found",
+        404,
+        "GROUP_CALL_NOT_FOUND"
+      );
+    }
+
+    if (existingUserCall && existingUserCall.id !== session.id) {
+      throw new AppError(
+        "You are already participating in another call",
+        409,
+        "ALREADY_IN_CALL"
+      );
+    }
+
+    const callId = session.id;
+    const { actorProfile } = await getGroupMetaAndMemberIds(
+      session.conversationId,
+      input.userId
+    );
+
+    session = getActiveGroupCallById(callId);
+    if (!session) {
+      throw new AppError(
+        "Active group call not found",
+        404,
+        "GROUP_CALL_NOT_FOUND"
+      );
+    }
+    if (getActiveCallForUser(input.userId)) {
+      throw new AppError("You are already in a 1-to-1 call", 409, "ALREADY_IN_CALL");
+    }
+
+    const { token, livekitUrl } = await createLiveKitRoomToken({
+      roomName: session.roomName,
+      userId: actorProfile.id,
+      name: actorProfile.name,
+      username: actorProfile.username,
+      avatarUrl: actorProfile.avatarUrl,
+    });
+
+    session = getActiveGroupCallById(callId);
+    if (!session) {
+      throw new AppError(
+        "Active group call not found",
+        404,
+        "GROUP_CALL_NOT_FOUND"
+      );
+    }
+    if (getActiveCallForUser(input.userId)) {
+      throw new AppError("You are already in a 1-to-1 call", 409, "ALREADY_IN_CALL");
+    }
+
+    const existingParticipants = serializeGroupCallParticipants(session).filter(
+      (p) => p.userId !== input.userId
+    );
+
+    const existingSelf = session.participants.get(input.userId);
+    if (existingSelf) {
+      if (existingSelf.disconnectTimer) {
+        clearTimeout(existingSelf.disconnectTimer);
+        existingSelf.disconnectTimer = null;
+      }
+      existingSelf.socketId = input.socketId;
+      existingSelf.connectionStatus = "connected";
+
+      return {
+        session,
+        joinedParticipant: toParticipantInfo(existingSelf),
+        existingParticipants,
+        summary: toGroupCallSummary(session),
+        alreadyInCall: true,
+        token,
+        livekitUrl,
+        roomName: session.roomName,
+      };
+    }
+
+    const now = new Date();
+    await query(
+      `INSERT INTO call_participants (call_id, user_id, joined_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (call_id, user_id) DO UPDATE SET joined_at = EXCLUDED.joined_at, left_at = NULL`,
+      [callId, input.userId, now]
+    );
+
+    session = getActiveGroupCallById(callId);
+    if (!session) {
+      await query(
+        `UPDATE call_participants
+         SET left_at = COALESCE(left_at, NOW())
+         WHERE call_id = $1 AND user_id = $2`,
+        [callId, input.userId]
+      ).catch(() => {});
+      throw new AppError(
+        "Active group call not found",
+        404,
+        "GROUP_CALL_NOT_FOUND"
+      );
+    }
+
+    const participantState: GroupCallParticipantState = {
+      userId: actorProfile.id,
+      name: actorProfile.name,
+      username: actorProfile.username,
+      avatarUrl: actorProfile.avatarUrl,
+      socketId: input.socketId,
+      isMuted: false,
+      isCameraOff: session.callType === "audio",
+      isSpeaking: false,
+      connectionStatus: "connecting",
+      joinedAt: now.toISOString(),
+      disconnectTimer: null,
+    };
+
+    session.participants.set(input.userId, participantState);
+    activeGroupCallByUser.set(input.userId, session.id);
 
     return {
       session,
-      joinedParticipant: toParticipantInfo(existingSelf),
+      joinedParticipant: toParticipantInfo(participantState),
       existingParticipants,
       summary: toGroupCallSummary(session),
-      alreadyInCall: true,
+      alreadyInCall: false,
       token,
       livekitUrl,
       roomName: session.roomName,
     };
-  }
-
-  const now = new Date();
-  await query(
-    `INSERT INTO call_participants (call_id, user_id, joined_at)
-     VALUES ($1, $2, $3)
-     ON CONFLICT (call_id, user_id) DO UPDATE SET joined_at = EXCLUDED.joined_at, left_at = NULL`,
-    [session.id, input.userId, now]
-  );
-
-  const participantState: GroupCallParticipantState = {
-    userId: actorProfile.id,
-    name: actorProfile.name,
-    username: actorProfile.username,
-    avatarUrl: actorProfile.avatarUrl,
-    socketId: input.socketId,
-    isMuted: false,
-    isCameraOff: session.callType === "audio",
-    isSpeaking: false,
-    connectionStatus: "connecting",
-    joinedAt: now.toISOString(),
-    disconnectTimer: null,
-  };
-
-  session.participants.set(input.userId, participantState);
-  activeGroupCallByUser.set(input.userId, session.id);
-
-  return {
-    session,
-    joinedParticipant: toParticipantInfo(participantState),
-    existingParticipants,
-    summary: toGroupCallSummary(session),
-    alreadyInCall: false,
-    token,
-    livekitUrl,
-    roomName: session.roomName,
-  };
+  });
 }
 
 export function assertGroupCallParticipant(
@@ -517,48 +628,61 @@ export async function leaveGroupCall(
   summary: ActiveGroupCallSummary | null;
   endedCall: CallRecord | null;
 } | null> {
-  const session = activeGroupCallsById.get(callId);
-  if (!session) return null;
+  return withGroupCallMutationLock(async () => {
+    const session = getActiveGroupCallById(callId);
+    if (!session) return null;
 
-  const participant = session.participants.get(userId);
-  if (!participant) return null;
+    const participant = session.participants.get(userId);
+    if (!participant) return null;
 
-  if (participant.disconnectTimer) {
-    clearTimeout(participant.disconnectTimer);
-    participant.disconnectTimer = null;
-  }
+    const conversationId = session.conversationId;
 
-  session.participants.delete(userId);
-  if (activeGroupCallByUser.get(userId) === callId) {
-    activeGroupCallByUser.delete(userId);
-  }
+    if (session.participants.size === 1) {
+      const finalized = await finalizeGroupCallUnlocked(
+        callId,
+        null,
+        "completed"
+      );
+      return {
+        conversationId,
+        remainingParticipants: [],
+        summary: null,
+        endedCall: finalized?.call ?? null,
+      };
+    }
 
-  await query(
-    `UPDATE call_participants
-     SET left_at = NOW()
-     WHERE call_id = $1 AND user_id = $2`,
-    [callId, userId]
-  );
+    await query(
+      `UPDATE call_participants
+       SET left_at = COALESCE(left_at, NOW())
+       WHERE call_id = $1 AND user_id = $2`,
+      [callId, userId]
+    );
 
-  if (session.participants.size === 0) {
-    const finalized = await finalizeGroupCall(callId, null, "completed");
+    const currentSession = getActiveGroupCallById(callId);
+    if (!currentSession || currentSession !== session) {
+      return null;
+    }
+
+    if (participant.disconnectTimer) {
+      clearTimeout(participant.disconnectTimer);
+      participant.disconnectTimer = null;
+    }
+
+    session.participants.delete(userId);
+    if (activeGroupCallByUser.get(userId) === callId) {
+      activeGroupCallByUser.delete(userId);
+    }
+
     return {
       conversationId: session.conversationId,
-      remainingParticipants: [],
-      summary: null,
-      endedCall: finalized?.call ?? null,
+      remainingParticipants: serializeGroupCallParticipants(session),
+      summary: toGroupCallSummary(session),
+      endedCall: null,
     };
-  }
-
-  return {
-    conversationId: session.conversationId,
-    remainingParticipants: serializeGroupCallParticipants(session),
-    summary: toGroupCallSummary(session),
-    endedCall: null,
-  };
+  });
 }
 
-export async function finalizeGroupCall(
+async function finalizeGroupCallUnlocked(
   callId: string,
   actorUserId: string | null,
   nextStatus: "completed" | "failed" = "completed"
@@ -567,7 +691,7 @@ export async function finalizeGroupCall(
   participantUserIds: string[];
   call: CallRecord;
 } | null> {
-  const session = activeGroupCallsById.get(callId);
+  const session = getActiveGroupCallById(callId);
   if (!session) return null;
 
   if (actorUserId && session.callerId !== actorUserId && !session.participants.has(actorUserId)) {
@@ -595,13 +719,10 @@ export async function finalizeGroupCall(
   const conversationId = session.conversationId;
   const roomName = session.roomName;
 
-  clearGroupCallSession(callId);
-  void deleteLiveKitRoom(roomName);
-
   await query(
     `UPDATE call_participants
-     SET left_at = COALESCE(left_at, $1)
-     WHERE call_id = $2`,
+     SET left_at = $1
+     WHERE call_id = $2 AND left_at IS NULL`,
     [endedAt, callId]
   );
 
@@ -613,6 +734,9 @@ export async function finalizeGroupCall(
     [nextStatus, endedAt, durationSeconds, callId]
   );
 
+  clearGroupCallSession(callId);
+  void deleteLiveKitRoom(roomName);
+
   if (!updated.rows[0]) {
     return null;
   }
@@ -622,6 +746,20 @@ export async function finalizeGroupCall(
     participantUserIds,
     call: mapGroupCallRow(updated.rows[0]),
   };
+}
+
+export async function finalizeGroupCall(
+  callId: string,
+  actorUserId: string | null,
+  nextStatus: "completed" | "failed" = "completed"
+): Promise<{
+  conversationId: string;
+  participantUserIds: string[];
+  call: CallRecord;
+} | null> {
+  return withGroupCallMutationLock(() =>
+    finalizeGroupCallUnlocked(callId, actorUserId, nextStatus)
+  );
 }
 
 export async function getActiveGroupCallsForUser(
