@@ -135,14 +135,92 @@ export async function createSpace(
   });
 }
 
-export async function deleteSpace(spaceId: string): Promise<void> {
-  const res = await query<{ id: string }>(
-    `DELETE FROM spaces WHERE id = $1 RETURNING id`,
-    [spaceId]
+export async function updateSpaceDescription(
+  spaceId: string,
+  requesterUserId: string,
+  description: string
+): Promise<SpaceItem> {
+  const cleanDescription = description.trim();
+  const checkRes = await query<{
+    id: string;
+    creator_id: string | null;
+    requester_role: string | null;
+  }>(
+    `SELECT sp.id, sp.creator_id, u.role AS requester_role
+     FROM spaces sp
+     LEFT JOIN users u ON u.id = $2 AND u.is_active = TRUE
+     WHERE sp.id = $1`,
+    [spaceId, requesterUserId]
   );
-  if (res.rows.length === 0) {
+
+  if (checkRes.rows.length === 0) {
     throw new AppError("Space not found", 404, "SPACE_NOT_FOUND");
   }
+
+  const row = checkRes.rows[0];
+  const isOwner = row.creator_id !== null && row.creator_id === requesterUserId;
+  const isAdmin = row.requester_role === "admin";
+  if (!isOwner && !isAdmin) {
+    throw new AppError(
+      "Only the Space owner can edit this Space",
+      403,
+      "SPACE_EDIT_FORBIDDEN"
+    );
+  }
+
+  const updatedRes = await query<SpaceRow>(
+    `UPDATE spaces
+     SET description = $2, updated_at = NOW()
+     WHERE id = $1
+     RETURNING
+       id,
+       name,
+       description,
+       creator_id,
+       member_count,
+       EXISTS (
+         SELECT 1 FROM space_memberships sm
+         WHERE sm.space_id = spaces.id AND sm.user_id = $3
+       ) AS is_member,
+       created_at`,
+    [spaceId, cleanDescription, requesterUserId]
+  );
+
+  return mapSpaceRow(updatedRes.rows[0]);
+}
+
+export async function deleteSpace(
+  spaceId: string,
+  requesterUserId: string
+): Promise<void> {
+  const checkRes = await query<{
+    id: string;
+    creator_id: string | null;
+    requester_role: string | null;
+  }>(
+    `SELECT sp.id, sp.creator_id, u.role AS requester_role
+     FROM spaces sp
+     LEFT JOIN users u ON u.id = $2 AND u.is_active = TRUE
+     WHERE sp.id = $1`,
+    [spaceId, requesterUserId]
+  );
+
+  if (checkRes.rows.length === 0) {
+    throw new AppError("Space not found", 404, "SPACE_NOT_FOUND");
+  }
+
+  const row = checkRes.rows[0];
+  const isOwner = row.creator_id !== null && row.creator_id === requesterUserId;
+  const isAdmin = row.requester_role === "admin";
+  if (!isOwner && !isAdmin) {
+    throw new AppError(
+      "Only the Space owner can delete this Space",
+      403,
+      "SPACE_DELETE_FORBIDDEN"
+    );
+  }
+
+  await query(`DELETE FROM spaces WHERE id = $1`, [spaceId]);
 }
 
 export async function listSpaces(options: {

@@ -38,6 +38,13 @@ export const createSpaceSchema = z.object({
     .default(""),
 });
 
+export const updateSpaceSchema = z.object({
+  description: z
+    .string()
+    .trim()
+    .max(300, "Description cannot exceed 300 characters"),
+});
+
 export const listSpacePostsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional().default(1),
   limit: z.coerce

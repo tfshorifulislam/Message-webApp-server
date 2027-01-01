@@ -547,4 +547,54 @@ describe("QMeet Spaces System", () => {
     expect(fetchedPost.status).toBe(200);
     expect(fetchedPost.body.data.space).toBeNull();
   });
+
+  it("allows only the Space owner (or admin) to edit description and delete Space", async () => {
+    const ownerSpaceRes = await request(app)
+      .post("/api/spaces")
+      .set(auth(users.b))
+      .send({ name: `OwnerSpace ${runId}`, description: "Initial bio" });
+    expect(ownerSpaceRes.status).toBe(201);
+    const ownerSpaceId = ownerSpaceRes.body.data.id;
+    createdSpaceIds.push(ownerSpaceId);
+
+    // Non-owner cannot edit description
+    const forbiddenEdit = await request(app)
+      .patch(`/api/spaces/${ownerSpaceId}`)
+      .set(auth(users.c))
+      .send({ description: "Hacked bio" });
+    expect(forbiddenEdit.status).toBe(403);
+
+    // Owner can edit description
+    const updatedEdit = await request(app)
+      .patch(`/api/spaces/${ownerSpaceId}`)
+      .set(auth(users.b))
+      .send({ description: "Updated community bio" });
+    expect(updatedEdit.status).toBe(200);
+    expect(updatedEdit.body.data.description).toBe("Updated community bio");
+
+    // Owner can clear description to empty string
+    const clearedEdit = await request(app)
+      .patch(`/api/spaces/${ownerSpaceId}`)
+      .set(auth(users.b))
+      .send({ description: "" });
+    expect(clearedEdit.status).toBe(200);
+    expect(clearedEdit.body.data.description).toBe("");
+
+    // Non-owner cannot delete Space
+    const forbiddenDel = await request(app)
+      .delete(`/api/spaces/${ownerSpaceId}`)
+      .set(auth(users.c));
+    expect(forbiddenDel.status).toBe(403);
+
+    // Owner can delete their own Space
+    const ownerDel = await request(app)
+      .delete(`/api/spaces/${ownerSpaceId}`)
+      .set(auth(users.b));
+    expect(ownerDel.status).toBe(200);
+
+    const afterDel = await request(app)
+      .get(`/api/spaces/${ownerSpaceId}`)
+      .set(auth(users.b));
+    expect(afterDel.status).toBe(404);
+  });
 });

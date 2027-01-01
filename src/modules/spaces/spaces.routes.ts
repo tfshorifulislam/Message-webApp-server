@@ -1,5 +1,4 @@
 import { Router } from "express";
-import { requireAdmin } from "../../middleware/admin.middleware";
 import { authenticate } from "../../middleware/auth.middleware";
 import { spaceCreateRateLimiter } from "../../middleware/rate-limit.middleware";
 import { validate } from "../../middleware/validate.middleware";
@@ -12,12 +11,14 @@ import {
   leaveSpaceHandler,
   listSpacePostsHandler,
   listSpacesHandler,
+  updateSpaceHandler,
 } from "./spaces.controller";
 import {
   createSpaceSchema,
   listSpacePostsQuerySchema,
   listSpacesQuerySchema,
   spaceIdParamSchema,
+  updateSpaceSchema,
   userIdParamSchema,
 } from "./spaces.validation";
 
@@ -37,9 +38,14 @@ router.post(
   createSpaceHandler
 );
 
+router.patch(
+  "/:spaceId",
+  validate({ params: spaceIdParamSchema, body: updateSpaceSchema }),
+  updateSpaceHandler
+);
+
 router.delete(
   "/:spaceId",
-  requireAdmin,
   validate({ params: spaceIdParamSchema }),
   deleteSpaceHandler
 );
