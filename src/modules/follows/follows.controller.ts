@@ -81,3 +81,12 @@ export const listFollowingHandler = asyncHandler(
     });
   }
 );
+
+import { getSuggestedFollows } from './suggestions.service';
+
+export const getSuggestedFollowsHandler = asyncHandler(async (req: Request, res: Response) => {
+  const authUser = getAuthenticatedUser(req);
+  const limit = Math.min(12, Number(req.query.limit ?? 12));
+  const result = await getSuggestedFollows(authUser.id, limit);
+  res.status(200).json({ success: true, data: result });
+});

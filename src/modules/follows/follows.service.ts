@@ -1,5 +1,6 @@
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
+import { invalidateSuggestionCache } from "./suggestions.service";
 import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { AppError } from "../../utils/app-error";
 import { sendPushToUsers } from "../notifications/push.service";
@@ -255,6 +256,8 @@ export async function followUser(
     };
   });
 
+  invalidateSuggestionCache(followerId);
+
   if (outcome.notification) {
     const io = getSocketIO();
     io?.to(`user:${targetUserId}`).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
@@ -352,6 +355,8 @@ export async function unfollowUser(
   if (!row) {
     throw new AppError("User not found", 404, "USER_NOT_FOUND");
   }
+
+  invalidateSuggestionCache(followerId);
 
   const followsMe = Boolean(row.follows_me);
 

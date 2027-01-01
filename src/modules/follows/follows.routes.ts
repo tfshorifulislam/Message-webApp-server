@@ -5,6 +5,7 @@ import { validate } from "../../middleware/validate.middleware";
 import {
   followUserHandler,
   getFollowStatusHandler,
+  getSuggestedFollowsHandler,
   listFollowersHandler,
   listFollowingHandler,
   unfollowUserHandler,
@@ -58,6 +59,11 @@ router.delete(
   "/:userId",
   validate({ params: followUserIdParamSchema }),
   unfollowUserHandler
+);
+
+router.get(
+  "/suggestions",
+  getSuggestedFollowsHandler
 );
 
 export default router;

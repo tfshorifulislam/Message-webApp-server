@@ -3,6 +3,7 @@ import { getSocketIO } from "../../sockets/io";
 import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { AppError } from "../../utils/app-error";
 import { terminateActiveCallBetweenUsers } from "../calls/calls.service";
+import { invalidateSuggestionCache } from "../follows/suggestions.service";
 import type {
   MessageRequestStatus,
   RelationshipStatus,
@@ -92,6 +93,9 @@ export async function blockUser(
       conversationIds: convRes.rows.map((row) => row.id),
     };
   });
+
+  invalidateSuggestionCache(currentUserId);
+  invalidateSuggestionCache(targetUserId);
 
   const endedCall = await terminateActiveCallBetweenUsers(
     currentUserId,
@@ -211,6 +215,9 @@ export async function unblockUser(
       conversationIds: convRes.rows.map((row) => row.id),
     };
   });
+
+  invalidateSuggestionCache(currentUserId);
+  invalidateSuggestionCache(targetUserId);
 
   const io = getSocketIO();
   if (io) {
