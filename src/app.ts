@@ -33,9 +33,6 @@ export function createApp(): Application {
         "RateLimit-Limit",
         "RateLimit-Remaining",
         "RateLimit-Reset",
-        "X-Mutual-Weekly-RateLimit-Limit",
-        "X-Mutual-Weekly-RateLimit-Remaining",
-        "X-Mutual-Weekly-RateLimit-Reset",
       ],
     })
   );

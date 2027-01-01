@@ -48,59 +48,16 @@ import type {
 export const MIN_AD_BUDGET = 100;
 export const MIN_AD_BUDGET_MESSAGE = "Minimum ad budget is ৳100.";
 export const MAX_AD_BUDGET = 100000;
-/** 1 budget unit (BDT) expressed in integer poisha. */
-const BUDGET_POISHA_PER_UNIT = 100;
-
-function budgetToPoisha(budget: number): number {
-  return budget * BUDGET_POISHA_PER_UNIT;
-}
+import {
+  budgetToPoisha,
+  refundUnsettledAdCharges,
+} from "./ads-refund.helper";
 
 /** Backend minimum-budget gate (also re-checked inside transactions). */
 function assertMinimumAdBudget(budget: number): void {
   if (!Number.isSafeInteger(budget) || budget < MIN_AD_BUDGET) {
     throw new AppError(MIN_AD_BUDGET_MESSAGE, 400, "MIN_AD_BUDGET");
   }
-}
-
-/**
- * Refunds the not-yet-settled portion of a campaign's wallet charges
- * (ad debits minus refunds already issued, e.g. budget decreases) and
- * marks its pending debits rejected. Legacy campaigns created before
- * wallet charging have no debits and are unaffected.
- */
-async function refundUnsettledAdCharges(
-  client: PoolClient,
-  advertiserId: string,
-  campaignId: string
-): Promise<void> {
-  const res = await client.query<{ debits: string | number; refunds: string | number }>(
-    `SELECT
-       COALESCE(SUM(amount_poisha) FILTER (
-         WHERE kind = 'debit' AND category = 'ad_campaign'), 0) AS debits,
-       COALESCE(SUM(amount_poisha) FILTER (
-         WHERE kind = 'credit' AND category = 'refund'), 0) AS refunds
-     FROM wallet_transactions
-     WHERE reference_id = $1::uuid AND user_id = $2`,
-    [campaignId, advertiserId]
-  );
-  const netChargePoisha = Math.max(
-    0,
-    Number(res.rows[0]?.debits ?? 0) - Number(res.rows[0]?.refunds ?? 0)
-  );
-  if (netChargePoisha > 0) {
-    await creditWalletRefund(client, {
-      userId: advertiserId,
-      amountPoisha: netChargePoisha,
-      title: "Ad campaign refund",
-      referenceId: campaignId,
-    });
-  }
-  await settlePendingDebitsByReference(
-    client,
-    campaignId,
-    "ad_campaign",
-    "rejected"
-  );
 }
 const MAX_CAMPAIGN_DAYS = 180;
 /** Sponsored items inserted per organic feed page (Status and Reels). */
@@ -220,7 +177,8 @@ export async function createAdCampaign(
         visibility: string;
       }>(
         `SELECT deleted_at, visibility FROM user_statuses
-         WHERE id = $1 AND user_id = $2`,
+         WHERE id = $1 AND user_id = $2
+         FOR UPDATE`,
         [input.postId, userId]
       );
       const post = postRes.rows[0];
@@ -358,16 +316,27 @@ export async function updateAdCampaign(
   input: UpdateAdCampaignInput
 ): Promise<AdCampaign> {
   return withTransaction(async (client) => {
-    const lockRes = await client.query<AdCampaignRow>(
-      `SELECT ${CAMPAIGN_COLUMNS} FROM ad_campaigns c
-       WHERE c.id = $1
-       FOR UPDATE OF c`,
+    const lockRes = await client.query<Omit<AdCampaignRow, "impressions" | "clicks">>(
+      `SELECT id, advertiser_id, post_id, budget, start_at, end_at,
+         status, reviewed_by, reviewed_at, created_at, updated_at
+       FROM ad_campaigns
+       WHERE id = $1
+       FOR UPDATE`,
       [campaignId]
     );
-    const row = lockRes.rows[0] ?? null;
-    if (!row || (row.advertiser_id !== requesterId && !isAdmin)) {
+    const baseRow = lockRes.rows[0] ?? null;
+    if (!baseRow || (baseRow.advertiser_id !== requesterId && !isAdmin)) {
       throw new AppError("Campaign not found", 404, "NOT_FOUND");
     }
+    const impRes = await client.query<{ impressions: number }>(
+      `SELECT COUNT(*)::int AS impressions FROM ad_impressions WHERE campaign_id = $1`,
+      [campaignId]
+    );
+    const row: AdCampaignRow = {
+      ...baseRow,
+      impressions: impRes.rows[0]?.impressions ?? 0,
+      clicks: 0,
+    };
     const current = effectiveStatus(row);
 
     let nextStatus = row.status;
@@ -530,16 +499,30 @@ export async function cancelAdCampaign(
   campaignId: string
 ): Promise<AdCampaign> {
   return withTransaction(async (client) => {
-    const lockRes = await client.query<AdCampaignRow>(
-      `SELECT ${CAMPAIGN_COLUMNS} FROM ad_campaigns c
-       WHERE c.id = $1
-       FOR UPDATE OF c`,
+    // Lock the campaign row FIRST, then count impressions so concurrent
+    // impression inserts cannot leave a stale impression count.
+    const lockRes = await client.query<Omit<AdCampaignRow, "impressions" | "clicks">>(
+      `SELECT id, advertiser_id, post_id, budget, start_at, end_at,
+         status, reviewed_by, reviewed_at, created_at, updated_at
+       FROM ad_campaigns
+       WHERE id = $1
+       FOR UPDATE`,
       [campaignId]
     );
-    const row = lockRes.rows[0] ?? null;
-    if (!row || (row.advertiser_id !== requesterId && !isAdmin)) {
+    const baseRow = lockRes.rows[0] ?? null;
+    if (!baseRow || (baseRow.advertiser_id !== requesterId && !isAdmin)) {
       throw new AppError("Campaign not found", 404, "NOT_FOUND");
     }
+    const impRes = await client.query<{ impressions: number }>(
+      `SELECT COUNT(*)::int AS impressions FROM ad_impressions WHERE campaign_id = $1`,
+      [campaignId]
+    );
+    const impressions = Number(impRes.rows[0]?.impressions ?? 0);
+    const row: AdCampaignRow = {
+      ...baseRow,
+      impressions,
+      clicks: 0,
+    };
     if (!["pending", "active", "paused"].includes(row.status)) {
       throw new AppError(
         `A ${effectiveStatus(row)} campaign cannot be cancelled`,
@@ -547,11 +530,14 @@ export async function cancelAdCampaign(
         "CAMPAIGN_NOT_CANCELLABLE"
       );
     }
-    // Cancelling a never-approved campaign refunds its reserved wallet
-    // charge; charges for approved campaigns are already settled.
-    if (row.status === "pending") {
-      await refundUnsettledAdCharges(client, row.advertiser_id, campaignId);
-    }
+    // Cancelling a pending, active, or paused campaign refunds its
+    // remaining unspent wallet charge exactly once under the FOR UPDATE lock.
+    await refundUnsettledAdCharges(
+      client,
+      row.advertiser_id,
+      campaignId,
+      impressions
+    );
     const res = await client.query<AdCampaignRow>(
       `UPDATE ad_campaigns
        SET status = 'cancelled', updated_at = NOW()

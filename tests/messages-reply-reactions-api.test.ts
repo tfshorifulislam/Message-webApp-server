@@ -396,7 +396,7 @@ describe("Message Replies & 7-Emoji Reactions API", () => {
     const rTextInPage = page2.body.data.find((m: { id: string }) => m.id === rText.body.data.id);
     expect(rTextInPage?.replyTo?.content).toBe("[Encrypted message]");
 
-    // Soft-delete the original text message -> replyTo resolves safe unavailable state.
+    // Permanently delete the original text message -> replyTo reference is cleared.
     const delRes = await request(app)
       .delete(`/api/messages/${origTextId}`)
       .set(auth(userB));
@@ -408,6 +408,6 @@ describe("Message Replies & 7-Emoji Reactions API", () => {
     const updatedReply = afterDelete.body.data.find(
       (m: { id: string }) => m.id === rText.body.data.id
     );
-    expect(updatedReply?.replyTo?.isUnavailable).toBe(true);
+    expect(updatedReply?.replyTo ?? null).toBeNull();
   });
 });

@@ -1,4 +1,5 @@
 import { getSocketIO } from "../../sockets/io";
+import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import {
   deleteExpiredMessages,
   destroyExpiredMessageAssets,
@@ -49,7 +50,7 @@ export async function runDisappearingCleanupOnce(): Promise<number> {
         byConversation.set(item.conversationId, ids);
       }
       for (const [conversationId, messageIds] of byConversation) {
-        io.to(`conversation:${conversationId}`).emit("message:expired", {
+        io.to(`conversation:${conversationId}`).emit(SOCKET_EVENTS.MESSAGE_EXPIRED, {
           conversationId,
           messageIds,
         });

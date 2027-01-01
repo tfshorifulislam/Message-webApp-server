@@ -7,7 +7,6 @@ import {
   createAttachmentUploadToken,
   createSignedDirectAttachmentUploadAuth,
   deleteCloudinaryAsset,
-  isCloudinaryConfigured,
   MAX_DIRECT_ATTACHMENT_BYTES,
   openAttachmentFromCloudinary,
   SignedDirectAttachmentUploadAuth,
@@ -16,6 +15,7 @@ import {
   verifySignedDirectAttachmentToken,
 } from "./cloudinary.service";
 import { getSocketIO } from "../../sockets/io";
+import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
 import {
@@ -63,6 +63,22 @@ function safeCancelPendingPushJobs(messageIds: string[]): void {
 }
 
 messageBatcher.setOnMessagesDiscarded(safeCancelPendingPushJobs);
+if (typeof messageBatcher?.registerAttachmentDiscardHandler === "function") {
+  messageBatcher.registerAttachmentDiscardHandler((att) => {
+    if (!att.cloudinaryPublicId) return;
+    const resourceType =
+      att.cloudinaryResourceType === "video" ||
+      att.cloudinaryResourceType === "image" ||
+      att.cloudinaryResourceType === "raw"
+        ? att.cloudinaryResourceType
+        : "raw";
+    void deleteCloudinaryAsset(
+      att.cloudinaryPublicId,
+      resourceType,
+      "authenticated"
+    ).catch(() => {});
+  });
+}
 
 export const MESSAGE_REQUEST_MAX_MESSAGES = 3;
 export const MESSAGE_REQUEST_MAX_CHARS = 50;
@@ -282,7 +298,8 @@ async function authorizeConversation(
      JOIN conversation_participants cp
        ON cp.conversation_id = c.id AND cp.user_id = $2
      LEFT JOIN user_relationships r ON r.id = c.relationship_id
-     WHERE c.id = $1`,
+     WHERE c.id = $1
+     FOR SHARE OF c`,
     [conversationId, userId]
   );
   const row = res.rows[0];
@@ -1712,6 +1729,14 @@ async function sendMessageInternal(
       return { ...hydratedDeduped, deduped: true };
     }
 
+    if (messageBatcher.isConversationDeleted(conversationId)) {
+      throw new AppError(
+        "You do not have access to this conversation",
+        403,
+        "FORBIDDEN_CONVERSATION"
+      );
+    }
+
     queuedRecord = messageBatcher.enqueue(
       txResult.queuedInput!,
       reservation ?? undefined,
@@ -1719,6 +1744,21 @@ async function sendMessageInternal(
     );
     unhiddenRecipientIds = txResult.unhiddenRecipientIds;
     recipientIds = txResult.recipientIds;
+  } catch (err) {
+    if (verifiedAttachment?.cloudinaryPublicId) {
+      const resourceType =
+        verifiedAttachment.cloudinaryResourceType === "video" ||
+        verifiedAttachment.cloudinaryResourceType === "image" ||
+        verifiedAttachment.cloudinaryResourceType === "raw"
+          ? verifiedAttachment.cloudinaryResourceType
+          : "raw";
+      void deleteCloudinaryAsset(
+        verifiedAttachment.cloudinaryPublicId,
+        resourceType,
+        "authenticated"
+      ).catch(() => {});
+    }
+    throw err;
   } finally {
     reservation?.release();
     sendOp.finish();
@@ -2071,72 +2111,139 @@ export async function deleteMessage(
     if (messageBatcher.isFlushingMessage(messageId)) {
       await messageBatcher.waitForActiveFlush();
     }
-    const stillQueued = messageBatcher.getById(messageId);
-    if (stillQueued) {
+    const removed = messageBatcher.removeQueuedMessage(messageId);
+    if (removed) {
       const now = messageBatcher.nowAligned();
-      stillQueued.deletedAt = stillQueued.deletedAt ?? now;
-      stillQueued.updatedAt = now;
-      messageBatcher.refreshMessageBytes(messageId);
-      const mapped = mapQueuedMessageToResponse(stillQueued, userId);
+      const mapped = mapQueuedMessageToResponse(
+        { ...removed, deletedAt: now, updatedAt: now },
+        userId
+      );
 
       safeCancelPendingPushJobs([messageId]);
 
+      if (removed.attachment?.cloudinaryPublicId) {
+        const resourceType =
+          removed.attachment.cloudinaryResourceType === "video" ||
+          removed.attachment.cloudinaryResourceType === "image" ||
+          removed.attachment.cloudinaryResourceType === "raw"
+            ? removed.attachment.cloudinaryResourceType
+            : "raw";
+        void deleteCloudinaryAsset(
+          removed.attachment.cloudinaryPublicId,
+          resourceType,
+          "authenticated"
+        ).catch((err) => {
+          console.error("[Messages] Failed to delete queued Cloudinary attachment:", {
+            publicId: removed.attachment?.cloudinaryPublicId,
+            resourceType,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+
       const io = getSocketIO();
       if (io) {
-        io.to(`conversation:${mapped.conversationId}`).emit("message:deleted", {
-          id: mapped.id,
-          conversationId: mapped.conversationId,
-          deletedAt: mapped.deletedAt,
-        });
+        io.to(`conversation:${mapped.conversationId}`).emit(
+          SOCKET_EVENTS.MESSAGE_DELETED,
+          {
+            id: mapped.id,
+            conversationId: mapped.conversationId,
+            deletedAt: mapped.deletedAt,
+          }
+        );
       }
 
       return mapped;
     }
   }
 
-  const existing = await query<{
-    id: string;
-    conversation_id: string;
-    sender_id: string;
-    deleted_at: Date | null;
-  }>(
-    "SELECT id, conversation_id, sender_id, deleted_at FROM messages WHERE id = $1",
-    [messageId]
-  );
-
-  const message = existing.rows[0];
-  if (!message) {
-    throw new AppError("Message not found", 404, "MESSAGE_NOT_FOUND");
-  }
-
-  await assertConversationParticipant(message.conversation_id, userId);
-
-  if (message.sender_id !== userId) {
-    throw new AppError(
-      "You can only delete your own messages",
-      403,
-      "FORBIDDEN_MESSAGE_DELETE"
+  const deletedOutcome = await withTransaction(async (client) => {
+    const existing = await client.query<MessageRow>(
+      `SELECT id, conversation_id, sender_id, reply_to_id, content, message_type,
+              created_at, updated_at, deleted_at, 'read'::text AS aggregated_status
+       FROM messages
+       WHERE id = $1
+       FOR UPDATE`,
+      [messageId]
     );
-  }
 
-  const updated = await query<MessageRow>(
-    `UPDATE messages
-     SET deleted_at = COALESCE(deleted_at, NOW()), updated_at = NOW()
-     WHERE id = $1
-     RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, created_at, updated_at, deleted_at, 'read'::text AS aggregated_status`,
-    [messageId]
-  );
+    const message = existing.rows[0];
+    if (!message) {
+      throw new AppError("Message not found", 404, "MESSAGE_NOT_FOUND");
+    }
 
-  const mapped = mapMessageRow(updated.rows[0]);
+    await assertConversationParticipant(message.conversation_id, userId);
+
+    if (message.sender_id !== userId) {
+      throw new AppError(
+        "You can only delete your own messages",
+        403,
+        "FORBIDDEN_MESSAGE_DELETE"
+      );
+    }
+
+    const attachmentRes = await client.query<{
+      cloudinary_public_id: string | null;
+      cloudinary_resource_type: string | null;
+    }>(
+      `SELECT cloudinary_public_id, cloudinary_resource_type
+       FROM message_attachments
+       WHERE message_id = $1`,
+      [messageId]
+    );
+
+    await client.query(
+      `UPDATE messages
+       SET reply_to_id = NULL
+       WHERE reply_to_id = $1`,
+      [messageId]
+    );
+
+    await client.query(`DELETE FROM messages WHERE id = $1`, [messageId]);
+
+    return {
+      message: {
+        ...message,
+        deleted_at: message.deleted_at ?? new Date(),
+      },
+      attachment: attachmentRes.rows[0] ?? null,
+    };
+  });
+
+  messageBatcher.clearReplyToReferences([messageId]);
+  const mapped = mapMessageRow(deletedOutcome.message);
   safeCancelPendingPushJobs([messageId]);
+
+  if (deletedOutcome.attachment?.cloudinary_public_id) {
+    const resourceType =
+      deletedOutcome.attachment.cloudinary_resource_type === "video" ||
+      deletedOutcome.attachment.cloudinary_resource_type === "image" ||
+      deletedOutcome.attachment.cloudinary_resource_type === "raw"
+        ? deletedOutcome.attachment.cloudinary_resource_type
+        : "raw";
+    void deleteCloudinaryAsset(
+      deletedOutcome.attachment.cloudinary_public_id,
+      resourceType,
+      "authenticated"
+    ).catch((err) => {
+      console.error("[Messages] Failed to delete Cloudinary attachment:", {
+        publicId: deletedOutcome.attachment?.cloudinary_public_id,
+        resourceType,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
 
   const io = getSocketIO();
   if (io) {
-    io.to(`conversation:${mapped.conversationId}`).emit("message:deleted", {
-      id: mapped.id,
-      conversationId: mapped.conversationId,
-      deletedAt: mapped.deletedAt,
-    });
+    io.to(`conversation:${mapped.conversationId}`).emit(
+      SOCKET_EVENTS.MESSAGE_DELETED,
+      {
+        id: mapped.id,
+        conversationId: mapped.conversationId,
+        deletedAt: mapped.deletedAt,
+      }
+    );
   }
 
   return mapped;
@@ -2197,7 +2304,7 @@ export async function markMessageAsRead(
 
         const io = getSocketIO();
         if (io) {
-          io.to(`conversation:${stillQueued.conversationId}`).emit("message:status", {
+          io.to(`conversation:${stillQueued.conversationId}`).emit(SOCKET_EVENTS.MESSAGE_STATUS, {
             messageId,
             conversationId: stillQueued.conversationId,
             userId,
@@ -2285,7 +2392,7 @@ export async function markMessageAsRead(
 
     const io = getSocketIO();
     if (io) {
-      io.to(`conversation:${message.conversation_id}`).emit("message:status", {
+      io.to(`conversation:${message.conversation_id}`).emit(SOCKET_EVENTS.MESSAGE_STATUS, {
         messageId,
         conversationId: message.conversation_id,
         userId,
@@ -2475,7 +2582,7 @@ export async function markConversationAsRead(
     const io = getSocketIO();
     if (io) {
       if (fullyReadIds.length > 0) {
-        io.to(`conversation:${conversationId}`).emit("conversation:read", {
+        io.to(`conversation:${conversationId}`).emit(SOCKET_EVENTS.CONVERSATION_READ, {
           conversationId,
           userId,
           messageIds: fullyReadIds,
@@ -2484,7 +2591,7 @@ export async function markConversationAsRead(
         });
       }
       for (const msgId of deliveredIds) {
-        io.to(`conversation:${conversationId}`).emit("message:status", {
+        io.to(`conversation:${conversationId}`).emit(SOCKET_EVENTS.MESSAGE_STATUS, {
           messageId: msgId,
           conversationId,
           userId,
@@ -2547,7 +2654,7 @@ export async function markPendingMessagesDelivered(userId: string): Promise<void
   const io = getSocketIO();
   if (io) {
     for (const row of result.rows) {
-      io.to(`conversation:${row.conversation_id}`).emit("message:status", {
+      io.to(`conversation:${row.conversation_id}`).emit(SOCKET_EVENTS.MESSAGE_STATUS, {
         messageId: row.message_id,
         conversationId: row.conversation_id,
         userId,
@@ -2555,7 +2662,7 @@ export async function markPendingMessagesDelivered(userId: string): Promise<void
       });
     }
     for (const item of ramDelivered) {
-      io.to(`conversation:${item.conversationId}`).emit("message:status", {
+      io.to(`conversation:${item.conversationId}`).emit(SOCKET_EVENTS.MESSAGE_STATUS, {
         messageId: item.messageId,
         conversationId: item.conversationId,
         userId,
@@ -2566,9 +2673,9 @@ export async function markPendingMessagesDelivered(userId: string): Promise<void
 }
 
 export async function sendVoiceMessage(
-  conversationId: string,
-  senderId: string,
-  input: {
+  _conversationId: string,
+  _senderId: string,
+  _input: {
     audioBuffer: Buffer;
     mimeType: string;
     durationMs: number;
@@ -2577,170 +2684,11 @@ export async function sendVoiceMessage(
     clientMessageId?: string;
   }
 ): Promise<MessageResponse> {
-  const legacyUnencryptedVoiceDisabled = true;
-  if (legacyUnencryptedVoiceDisabled) {
-    throw new AppError(
-      "Unencrypted voice messages are disabled. Use end-to-end encrypted attachments.",
-      410,
-      "E2EE_REQUIRED"
-    );
-  }
-
-  if (!Buffer.isBuffer(input.audioBuffer) || input.audioBuffer.length === 0) {
-    throw new AppError("Voice recording cannot be empty", 400, "EMPTY_VOICE_AUDIO");
-  }
-
-  if (input.audioBuffer.length > MAX_VOICE_MESSAGE_BYTES) {
-    throw new AppError(
-      "Voice recording exceeds maximum size of 10 MB",
-      413,
-      "VOICE_TOO_LARGE"
-    );
-  }
-
-  const normalizedMime = normalizeVoiceMimeType(input.mimeType);
-  const waveform = normalizeVoiceWaveform(input.waveform ?? []);
-  const durationMs = Math.max(0, Math.min(600_000, Math.round(input.durationMs)));
-
-  const { message, unhiddenRecipientIds, recipientIds, deduped } =
-    await withTransaction(async (client) => {
-      const authz = await authorizeConversation(client, conversationId, senderId);
-
-      if (input.clientMessageId) {
-        const existing = await findMessageByClientId(
-          client,
-          conversationId,
-          senderId,
-          input.clientMessageId
-        );
-        if (existing) {
-          return {
-            message: mapMessageRow(existing),
-            unhiddenRecipientIds: [] as string[],
-            recipientIds: [] as string[],
-            deduped: true,
-          };
-        }
-      }
-
-      const disappearingTtlSeconds = await enforceRequestQuota(
-        client,
-        conversationId,
-        senderId,
-        authz,
-        {
-          additionalMessages: 1,
-          charDelta: 0,
-        }
-      );
-
-    if (input.replyToId) {
-      const replyCheck = await client.query<{ id: string }>(
-        "SELECT id FROM messages WHERE id = $1 AND conversation_id = $2",
-        [input.replyToId, conversationId]
-      );
-      if (!replyCheck.rowCount || replyCheck.rowCount === 0) {
-        throw new AppError(
-          "Replied message not found in this conversation",
-          404,
-          "REPLY_MESSAGE_NOT_FOUND"
-        );
-      }
-    }
-
-    const inserted = await client.query<MessageRow>(
-      `INSERT INTO messages (conversation_id, sender_id, reply_to_id, content, message_type, expires_at, disappearing_ttl_seconds, client_message_id)
-       VALUES ($1, $2, $3, $4, 'voice', NULL, $5, $6)
-       RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, expires_at, disappearing_ttl_seconds, client_message_id, first_read_at, read_completed_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
-      [
-        conversationId,
-        senderId,
-        input.replyToId || null,
-        "Voice message",
-        disappearingTtlSeconds,
-        input.clientMessageId ?? null,
-      ]
-    );
-
-    const createdMessage = inserted.rows[0];
-
-    const voiceInserted = await client.query<{
-      id: string;
-      mime_type: string;
-      duration_ms: number;
-      byte_size: number;
-      waveform: unknown;
-    }>(
-      `INSERT INTO voice_messages (
-         message_id, conversation_id, sender_id, mime_type, byte_size, duration_ms, waveform, audio_data
-       )
-       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
-       RETURNING id, mime_type, duration_ms, byte_size, waveform`,
-      [
-        createdMessage.id,
-        conversationId,
-        senderId,
-        normalizedMime,
-        input.audioBuffer.length,
-        durationMs,
-        JSON.stringify(waveform),
-        input.audioBuffer,
-      ]
-    );
-
-    const voiceRow = voiceInserted.rows[0];
-    createdMessage.voice_id = voiceRow.id;
-    createdMessage.voice_mime_type = voiceRow.mime_type;
-    createdMessage.voice_duration_ms = voiceRow.duration_ms;
-    createdMessage.voice_byte_size = voiceRow.byte_size;
-    createdMessage.voice_waveform = voiceRow.waveform;
-
-    const {
-      recipientIds: sendRecipientIds,
-      unhiddenRecipientIds: sendUnhiddenRecipientIds,
-    } = await unhideRecipientsAndTouchConversation(client, conversationId, senderId);
-
-    const overallStatus = await insertRecipientStatuses(
-      client,
-      createdMessage.id,
-      sendRecipientIds
-    );
-
-    createdMessage.aggregated_status = overallStatus;
-    return {
-      message: mapMessageRow(createdMessage),
-      unhiddenRecipientIds: sendUnhiddenRecipientIds,
-      recipientIds: sendRecipientIds,
-      deduped: false,
-    };
-  });
-
-  const hydratedVoice = message.replyToId
-    ? (await attachReplyPreviews(conversationId, senderId, [message]))[0]
-    : message;
-
-  if (deduped) {
-    return hydratedVoice;
-  }
-
-  const io = getSocketIO();
-  if (io) {
-    for (const uid of unhiddenRecipientIds) {
-      io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
-    }
-    await emitMessageEventScoped(conversationId, "message:new", hydratedVoice);
-  }
-
-  void sendMessagePushNotification({
-    conversationId,
-    senderId,
-    messageId: hydratedVoice.id,
-    messageType: "voice",
-    content: "",
-    isEncrypted: hydratedVoice.isEncrypted,
-  });
-
-  return hydratedVoice;
+  throw new AppError(
+    "Unencrypted voice messages are disabled. Use end-to-end encrypted attachments.",
+    410,
+    "E2EE_REQUIRED"
+  );
 }
 
 export async function getVoiceRecordingForUser(
@@ -3315,7 +3263,7 @@ export async function toggleMessageReaction(
     const reactions = mapQueuedMessageToResponse(queued, userId).reactions ?? [];
     const io = getSocketIO();
     if (io) {
-      io.to(`conversation:${msg.conversation_id}`).emit("message:reaction:updated", {
+      io.to(`conversation:${msg.conversation_id}`).emit(SOCKET_EVENTS.MESSAGE_REACTION_UPDATED, {
         messageId,
         conversationId: msg.conversation_id,
         reactions: reactions.map(({ emoji: e, count, userIds }) => ({
@@ -3372,7 +3320,7 @@ export async function toggleMessageReaction(
 
   const io = getSocketIO();
   if (io) {
-    io.to(`conversation:${msg.conversation_id}`).emit("message:reaction:updated", {
+    io.to(`conversation:${msg.conversation_id}`).emit(SOCKET_EVENTS.MESSAGE_REACTION_UPDATED, {
       messageId,
       conversationId: msg.conversation_id,
       reactions: reactions.map(({ emoji: e, count, userIds }) => ({
@@ -3417,7 +3365,7 @@ export async function removeMessageReaction(
     const reactions = mapQueuedMessageToResponse(queued, userId).reactions ?? [];
     const io = getSocketIO();
     if (io) {
-      io.to(`conversation:${msg.conversation_id}`).emit("message:reaction:updated", {
+      io.to(`conversation:${msg.conversation_id}`).emit(SOCKET_EVENTS.MESSAGE_REACTION_UPDATED, {
         messageId,
         conversationId: msg.conversation_id,
         reactions: reactions.map(({ emoji: e, count, userIds }) => ({
@@ -3439,7 +3387,7 @@ export async function removeMessageReaction(
 
   const io = getSocketIO();
   if (io) {
-    io.to(`conversation:${msg.conversation_id}`).emit("message:reaction:updated", {
+    io.to(`conversation:${msg.conversation_id}`).emit(SOCKET_EVENTS.MESSAGE_REACTION_UPDATED, {
       messageId,
       conversationId: msg.conversation_id,
       reactions: reactions.map(({ emoji: e, count, userIds }) => ({
@@ -3488,7 +3436,7 @@ export async function setMessagePinned(
     };
     const io = getSocketIO();
     if (io) {
-      io.to(`conversation:${msg.conversation_id}`).emit("message:pin:updated", payload);
+      io.to(`conversation:${msg.conversation_id}`).emit(SOCKET_EVENTS.MESSAGE_PIN_UPDATED, payload);
     }
     return payload;
   }
@@ -3518,7 +3466,7 @@ export async function setMessagePinned(
 
   const io = getSocketIO();
   if (io) {
-    io.to(`conversation:${msg.conversation_id}`).emit("message:pin:updated", payload);
+    io.to(`conversation:${msg.conversation_id}`).emit(SOCKET_EVENTS.MESSAGE_PIN_UPDATED, payload);
   }
 
   return payload;
@@ -3640,211 +3588,15 @@ export async function listStarredMessages(userId: string): Promise<MessageRespon
 }
 
 export async function forwardMessage(
-  sourceMessageId: string,
-  senderId: string,
-  targetConversationIds: string[]
+  _sourceMessageId: string,
+  _senderId: string,
+  _targetConversationIds: string[]
 ): Promise<MessageResponse[]> {
-  const serverForwardDisabled = true;
-  if (serverForwardDisabled) {
-    throw new AppError(
-      "Server-side forwarding is disabled for end-to-end encrypted messages. Forward via client-side re-encryption.",
-      410,
-      "E2EE_FORWARD_CLIENT_REQUIRED"
-    );
-  }
-  const source = await getMessageAccessRow(sourceMessageId, senderId);
-  if (source.deleted_at) {
-    throw new AppError("Cannot forward a deleted message", 400, "MESSAGE_DELETED");
-  }
-
-  const voiceSource =
-    source.message_type === "voice"
-      ? await query<{
-          mime_type: string;
-          duration_ms: number;
-          byte_size: number;
-          waveform: unknown;
-          audio_data: Buffer;
-        }>(
-          `SELECT mime_type, duration_ms, byte_size, waveform, audio_data
-           FROM voice_messages WHERE message_id = $1`,
-          [sourceMessageId]
-        )
-      : null;
-
-  const queuedSource = messageBatcher.getById(sourceMessageId);
-  const queuedAttachmentRow =
-    queuedSource?.attachment &&
-    (source.message_type === "image" || source.message_type === "file")
-      ? {
-          file_name: queuedSource.attachment.fileName,
-          mime_type: queuedSource.attachment.mimeType,
-          byte_size: queuedSource.attachment.byteSize,
-          attachment_data: null as Buffer | null,
-          cloudinary_public_id: queuedSource.attachment.cloudinaryPublicId,
-          cloudinary_url: queuedSource.attachment.cloudinaryUrl,
-          cloudinary_resource_type: queuedSource.attachment.cloudinaryResourceType,
-        }
-      : null;
-
-  const attachmentSource =
-    queuedAttachmentRow
-      ? { rows: [queuedAttachmentRow] }
-      : source.message_type === "image" || source.message_type === "file"
-        ? await query<{
-            file_name: string;
-            mime_type: string;
-            byte_size: number;
-            attachment_data: Buffer | null;
-            cloudinary_public_id: string | null;
-            cloudinary_url: string | null;
-            cloudinary_resource_type: string | null;
-          }>(
-            `SELECT file_name, mime_type, byte_size, attachment_data, cloudinary_public_id, cloudinary_url, cloudinary_resource_type
-             FROM message_attachments WHERE message_id = $1`,
-            [sourceMessageId]
-          )
-        : null;
-
-  const uniqueTargets = Array.from(new Set(targetConversationIds));
-  const createdMessages: MessageResponse[] = [];
-
-  for (const targetConvId of uniqueTargets) {
-    const { message, unhiddenRecipientIds } = await withTransaction(
-      async (client) => {
-        const authz = await authorizeConversation(client, targetConvId, senderId);
-
-        const disappearingTtlSeconds = await enforceRequestQuota(
-          client,
-          targetConvId,
-          senderId,
-          authz,
-          {
-            additionalMessages: 1,
-            charDelta: countChars(source.content),
-          }
-        );
-        const inserted = await client.query<MessageRow>(
-          `INSERT INTO messages (
-             conversation_id, sender_id, content, message_type, forwarded_from_id, expires_at, disappearing_ttl_seconds
-           )
-           VALUES ($1, $2, $3, $4, $5, NULL, $6)
-           RETURNING id, conversation_id, sender_id, reply_to_id, content, message_type, forwarded_from_id, expires_at, disappearing_ttl_seconds, first_read_at, read_completed_at, created_at, updated_at, deleted_at, 'sent'::text AS aggregated_status`,
-          [
-            targetConvId,
-            senderId,
-            source.content,
-            source.message_type,
-            source.id,
-            disappearingTtlSeconds,
-          ]
-        );
-        const created = inserted.rows[0];
-
-        if (voiceSource?.rows[0]) {
-          const vs = voiceSource.rows[0];
-          const vIns = await client.query<{
-            id: string;
-            mime_type: string;
-            duration_ms: number;
-            byte_size: number;
-            waveform: unknown;
-          }>(
-            `INSERT INTO voice_messages (
-               message_id, conversation_id, sender_id, mime_type, byte_size, duration_ms, waveform, audio_data
-             )
-             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
-             RETURNING id, mime_type, duration_ms, byte_size, waveform`,
-            [
-              created.id,
-              targetConvId,
-              senderId,
-              vs.mime_type,
-              vs.byte_size,
-              vs.duration_ms,
-              JSON.stringify(vs.waveform),
-              vs.audio_data,
-            ]
-          );
-          const vr = vIns.rows[0];
-          created.voice_id = vr.id;
-          created.voice_mime_type = vr.mime_type;
-          created.voice_duration_ms = vr.duration_ms;
-          created.voice_byte_size = vr.byte_size;
-          created.voice_waveform = vr.waveform;
-        }
-
-        if (attachmentSource?.rows[0]) {
-          const att = attachmentSource.rows[0];
-          const aIns = await client.query<{
-            id: string;
-            file_name: string;
-            mime_type: string;
-            byte_size: number;
-          }>(
-            `INSERT INTO message_attachments (
-               message_id,
-               conversation_id,
-               sender_id,
-               file_name,
-               mime_type,
-               byte_size,
-               attachment_data,
-               cloudinary_public_id,
-               cloudinary_url,
-               cloudinary_resource_type
-             )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             RETURNING id, file_name, mime_type, byte_size`,
-            [
-              created.id,
-              targetConvId,
-              senderId,
-              att.file_name,
-              att.mime_type,
-              att.byte_size,
-              att.attachment_data,
-              att.cloudinary_public_id,
-              att.cloudinary_url,
-              att.cloudinary_resource_type,
-            ]
-          );
-          const ar = aIns.rows[0];
-          created.attachment_id = ar.id;
-          created.attachment_file_name = ar.file_name;
-          created.attachment_mime_type = ar.mime_type;
-          created.attachment_byte_size = ar.byte_size;
-        }
-
-        const { recipientIds: sendRecipientIds, unhiddenRecipientIds: sendUnhiddenRecipientIds } =
-          await unhideRecipientsAndTouchConversation(client, targetConvId, senderId);
-
-        const overallStatus = await insertRecipientStatuses(
-          client,
-          created.id,
-          sendRecipientIds
-        );
-
-        created.aggregated_status = overallStatus;
-        return {
-          message: mapMessageRow(created),
-          unhiddenRecipientIds: sendUnhiddenRecipientIds,
-        };
-      }
-    );
-
-    const io = getSocketIO();
-    if (io) {
-      for (const uid of unhiddenRecipientIds) {
-        io.in(`user:${uid}`).socketsJoin(`conversation:${targetConvId}`);
-      }
-      io.to(`conversation:${targetConvId}`).emit("message:new", message);
-    }
-
-    createdMessages.push(message);
-  }
-
-  return createdMessages;
+  throw new AppError(
+    "Server-side forwarding is disabled for end-to-end encrypted messages. Forward via client-side re-encryption.",
+    410,
+    "E2EE_FORWARD_CLIENT_REQUIRED"
+  );
 }
 
 /**
@@ -3944,8 +3696,16 @@ export async function destroyExpiredMessageAssets(
       item.cloudinaryResourceType === "raw"
         ? item.cloudinaryResourceType
         : "raw";
-    await deleteCloudinaryAsset(item.cloudinaryPublicId, resourceType).catch(
-      () => undefined
-    );
+    await deleteCloudinaryAsset(
+      item.cloudinaryPublicId,
+      resourceType,
+      "authenticated"
+    ).catch((err) => {
+      console.error("[Messages] Failed to delete expired Cloudinary attachment:", {
+        publicId: item.cloudinaryPublicId,
+        resourceType,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
   }
 }

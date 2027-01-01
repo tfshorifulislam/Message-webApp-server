@@ -3,11 +3,10 @@ import { AppError } from "../../utils/app-error";
 import { getBlockedStatusMapForUser } from "../relationships/relationships.queries";
 import { syncStatusHashtags } from "../statuses/hashtags.helper";
 import {
-  attachMentionsToStatuses,
   syncPostMentions,
 } from "../statuses/mentions.helper";
 import { getStatusById } from "../statuses/statuses.service";
-import { assertSpaceExists, attachSpaceToStatuses } from "../spaces/spaces.helper";
+import { assertSpaceExists } from "../spaces/spaces.helper";
 import type { StatusItem } from "../statuses/statuses.types";
 import { buildPollData, type PollJoinedRow } from "./polls.helper";
 import type {
@@ -129,11 +128,12 @@ export async function createPoll(
     );
     const pollId = pollRes.rows[0].id;
 
-    for (let i = 0; i < options.length; i += 1) {
+    if (options.length > 0) {
       await client.query(
         `INSERT INTO poll_options (poll_id, option_text, position)
-         VALUES ($1, $2, $3)`,
-        [pollId, options[i], i]
+         SELECT $1, opt, pos
+         FROM UNNEST($2::text[], $3::int[]) AS t(opt, pos)`,
+        [pollId, options, options.map((_, i) => i)]
       );
     }
 
@@ -143,10 +143,7 @@ export async function createPoll(
     return { statusId, pollId };
   });
 
-  const statusItem = await getStatusById(created.statusId, userId);
-  const [withMentions] = await attachMentionsToStatuses([statusItem]);
-  const [withSpace] = await attachSpaceToStatuses([withMentions]);
-  return withSpace;
+  return getStatusById(created.statusId, userId);
 }
 
 export async function getPollById(

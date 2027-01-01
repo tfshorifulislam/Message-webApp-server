@@ -354,4 +354,134 @@ describe("ad wallet lifecycle (approve / reject / cancel / budget edits)", () =>
       .expect(200);
     expect(await getBalance(users.delta)).toBe(150);
   });
+
+  it("refunds an active campaign with 0 impressions on deletion and prevents double-refund", async () => {
+    await setBalance(users.cancel, 50000); // ৳500
+    const postId = await createPost(users.cancel);
+    const created = await createCampaign(users.cancel, postId, 120).expect(201);
+    const campaignId = created.body.data.id as string;
+    expect(await getBalance(users.cancel)).toBe(380);
+
+    await request(app)
+      .patch(`/api/ads/campaigns/${campaignId}`)
+      .set(auth(users.admin))
+      .send({ status: "active" })
+      .expect(200);
+
+    await request(app)
+      .delete(`/api/ads/campaigns/${campaignId}`)
+      .set(auth(users.cancel))
+      .expect(200);
+    expect(await getBalance(users.cancel)).toBe(500);
+
+    // Second delete must fail with 409 and NOT refund again
+    await request(app)
+      .delete(`/api/ads/campaigns/${campaignId}`)
+      .set(auth(users.cancel))
+      .expect(409);
+    expect(await getBalance(users.cancel)).toBe(500);
+  });
+
+  it("refunds only the unspent budget when deleting an active campaign with served impressions", async () => {
+    await setBalance(users.larger, 50000); // ৳500
+    const postId = await createPost(users.larger);
+    const created = await createCampaign(users.larger, postId, 100).expect(201);
+    const campaignId = created.body.data.id as string;
+    expect(await getBalance(users.larger)).toBe(400);
+
+    await request(app)
+      .patch(`/api/ads/campaigns/${campaignId}`)
+      .set(auth(users.admin))
+      .send({ status: "active" })
+      .expect(200);
+
+    // Record 25 impressions (৳25 spent)
+    for (let i = 0; i < 25; i++) {
+      const viewerRes = await pool.query<{ id: string }>(
+        `INSERT INTO users (google_id, name, email, username)
+         VALUES ($1, $2, $3, $4) RETURNING id`,
+        [
+          `g-imp-${Date.now()}-${i}`,
+          `Imp ${i}`,
+          `imp_${Date.now()}_${i}@test.local`,
+          `imp_${Date.now()}_${i}`,
+        ]
+      );
+      createdUserIds.push(viewerRes.rows[0].id);
+      await pool.query(
+        `INSERT INTO ad_impressions (campaign_id, post_id, user_id) VALUES ($1, $2, $3)`,
+        [campaignId, postId, viewerRes.rows[0].id]
+      );
+    }
+
+    await request(app)
+      .delete(`/api/ads/campaigns/${campaignId}`)
+      .set(auth(users.larger))
+      .expect(200);
+
+    // 400 + (100 - 25) = 475
+    expect(await getBalance(users.larger)).toBe(475);
+  });
+
+  it("refunds exactly once under concurrent campaign deletion requests", async () => {
+    await setBalance(users.reject, 50000); // ৳500
+    const postId = await createPost(users.reject);
+    const created = await createCampaign(users.reject, postId, 100).expect(201);
+    const campaignId = created.body.data.id as string;
+    expect(await getBalance(users.reject)).toBe(400);
+
+    const [r1, r2] = await Promise.all([
+      request(app)
+        .delete(`/api/ads/campaigns/${campaignId}`)
+        .set(auth(users.reject)),
+      request(app)
+        .delete(`/api/ads/campaigns/${campaignId}`)
+        .set(auth(users.reject)),
+    ]);
+
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+    expect(await getBalance(users.reject)).toBe(500);
+    const refunds = (await adTransactions(users.reject, campaignId)).filter(
+      (t) => t.kind === "credit" && t.category === "refund"
+    );
+    expect(refunds).toHaveLength(1);
+  });
+
+  it("refunds a live campaign once when the underlying post is deleted", async () => {
+    await setBalance(users.delta, 50000); // ৳500
+    const postId = await createPost(users.delta);
+    const created = await createCampaign(users.delta, postId, 100).expect(201);
+    const campaignId = created.body.data.id as string;
+    expect(await getBalance(users.delta)).toBe(400);
+
+    await request(app)
+      .patch(`/api/ads/campaigns/${campaignId}`)
+      .set(auth(users.admin))
+      .send({ status: "active" })
+      .expect(200);
+
+    await request(app)
+      .delete(`/api/statuses/${postId}`)
+      .set(auth(users.delta))
+      .expect(200);
+
+    expect(await getBalance(users.delta)).toBe(500);
+  });
+
+  it("serializes concurrent post deletion and ad campaign creation without losing wallet funds", async () => {
+    await setBalance(users.cancel, 50000); // ৳500
+    const postId = await createPost(users.cancel);
+
+    const [delRes, createRes] = await Promise.all([
+      request(app).delete(`/api/statuses/${postId}`).set(auth(users.cancel)),
+      createCampaign(users.cancel, postId, 100),
+    ]);
+
+    expect(delRes.status).toBe(200);
+    expect([201, 404, 422]).toContain(createRes.status);
+    // Whether campaign was created before delete (and refunded) or rejected after delete,
+    // wallet balance must always be ৳500.
+    expect(await getBalance(users.cancel)).toBe(500);
+  });
 });

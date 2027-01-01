@@ -1,6 +1,9 @@
 import { pool, query, withTransaction } from "../../config/database";
 import { AppError } from "../../utils/app-error";
-import { listDepositPaymentMethods } from "../wallet/wallet.deposit.service";
+import {
+  listDepositPaymentMethods,
+  normalizeTransactionId,
+} from "../wallet/wallet.deposit.service";
 import type { DepositPaymentMethodInfo } from "../wallet/wallet.deposit.types";
 import { toPoisha } from "../wallet/wallet.service";
 import type {
@@ -68,22 +71,6 @@ function mapVerificationPaymentRow(
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
-}
-
-/**
- * Same normalization as wallet deposits: whitespace removed, uppercased,
- * then 6–64 chars of letters/digits/dashes.
- */
-function normalizeTransactionId(raw: string): string {
-  const normalized = raw.replace(/\s+/g, "").toUpperCase();
-  if (!/^[A-Z0-9-]{6,64}$/.test(normalized)) {
-    throw new AppError(
-      "Enter a valid transaction ID",
-      400,
-      "INVALID_TRANSACTION_ID"
-    );
-  }
-  return normalized;
 }
 
 function duplicateTransactionError(): AppError {

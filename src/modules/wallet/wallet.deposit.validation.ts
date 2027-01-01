@@ -29,3 +29,8 @@ export const createDepositRequestSchema = z.object({
       "Transaction ID contains invalid characters"
     ),
 });
+
+export const reviewDepositRequestSchema = z.object({
+  status: z.enum(["approved", "rejected"]),
+  reason: z.string().trim().max(500).optional(),
+});

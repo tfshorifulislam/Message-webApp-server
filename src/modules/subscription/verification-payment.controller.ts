@@ -2,10 +2,12 @@ import { Request, Response } from "express";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import {
+  approveVerificationPayment,
   createVerificationPaymentRequest,
   getVerificationPaymentRequestById,
   listVerificationPaymentMethods,
   listVerificationPaymentRequests,
+  rejectVerificationPayment,
 } from "./verification-payment.service";
 
 export const getVerificationPaymentMethodsHandler = asyncHandler(
@@ -42,6 +44,31 @@ export const getVerificationPaymentRequestHandler = asyncHandler(
       authUser.id,
       String(req.params.verificationPaymentRequestId)
     );
+    res.status(200).json({ success: true, data: result });
+  }
+);
+
+export const reviewVerificationPaymentHandler = asyncHandler(
+  async (req: Request, res: Response) => {
+    const authUser = getAuthenticatedUser(req);
+    const verificationPaymentRequestId = String(
+      req.params.verificationPaymentRequestId
+    );
+    const { status, reason } = req.body as {
+      status: "approved" | "rejected";
+      reason?: string;
+    };
+    const result =
+      status === "approved"
+        ? await approveVerificationPayment(
+            authUser.id,
+            verificationPaymentRequestId
+          )
+        : await rejectVerificationPayment(
+            authUser.id,
+            verificationPaymentRequestId,
+            reason ?? ""
+          );
     res.status(200).json({ success: true, data: result });
   }
 );

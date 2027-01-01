@@ -2,6 +2,7 @@ import type { PoolClient } from "pg";
 
 import { query } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
+import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { resolveMentionUsers } from "../comments/comments.service";
 import { createCommentNotification } from "../notifications/notifications.service";
 import { sendPushToUsers } from "../notifications/push.service";
@@ -83,7 +84,7 @@ export function emitPostMentionNotifications(
   const io = getSocketIO();
 
   for (const notification of created) {
-    io?.to(`user:${notification.recipientId}`).emit("notification:new", {
+    io?.to(`user:${notification.recipientId}`).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
       id: notification.id,
       type: "post_mention",
       actorId: input.actorId,

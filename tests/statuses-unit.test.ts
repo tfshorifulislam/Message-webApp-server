@@ -46,49 +46,11 @@ type MockStatus = {
 };
 
 const users = new Map<string, MockUser>();
-const statuses = new Map<string, MockStatus & { music_track_id?: string | null; music_start_seconds?: number | null; music_end_seconds?: number | null }>();
+const statuses = new Map<string, MockStatus>();
 const statusReactions = new Map<string, Set<string>>();
 const rateLimitCounters = new Map<string, { total_hits: number; reset_time: Date }>();
 const allowedParticipantConvs = new Set<string>();
-const MOCK_TRACK_ID = "33333333-3333-4333-8333-333333333333";
-const mockTracks = [
-  {
-    id: MOCK_TRACK_ID,
-    title: "Akash Prodeep Jole",
-    artist: "Hemanta Mukherjee",
-    language: "Bangla",
-    genre: "Classic",
-    mood: "Nostalgic",
-    duration_seconds: 180,
-    audio_url: "https://upload.wikimedia.org/wikipedia/commons/9/90/%E0%A6%86%E0%A6%95%E0%A6%BE%E0%A6%B6_%E0%A6%AA%E0%A7%8D%E0%A6%B0%E0%A6%A6%E0%A7%80%E0%A6%AA_%E0%A6%9C%E0%A7%8D%E0%A6%AC%E0%A6%B2%E0%A7%87.mp3",
-    cover_image_url: null,
-    license_type: "Public Domain",
-    source: "Wikimedia Commons",
-    is_trending: true,
-    play_count: 5,
-    is_active: true,
-  },
-];
 let seq = 0;
-
-function getTrackJoinMeta(s: { music_track_id?: string | null }) {
-  const t = s.music_track_id ? mockTracks.find((m) => m.id === s.music_track_id) : null;
-  if (!t) return {};
-  return {
-    mt_title: t.title,
-    mt_artist: t.artist,
-    mt_language: t.language,
-    mt_genre: t.genre,
-    mt_mood: t.mood,
-    mt_duration_seconds: t.duration_seconds,
-    mt_audio_url: t.audio_url,
-    mt_cover_image_url: t.cover_image_url,
-    mt_license_type: t.license_type,
-    mt_source: t.source,
-    mt_is_trending: t.is_trending,
-    mt_play_count: t.play_count,
-  };
-}
 
 function getReactionMeta(statusId: string, viewerUserId?: string) {
   const reactors = statusReactions.get(statusId) ?? new Set<string>();
@@ -180,27 +142,6 @@ vi.mock("../src/config/database", () => ({
       return { rows: [{ id }] };
     }
 
-    if (normalized.includes("FROM music_tracks WHERE id = $1 AND is_active = TRUE")) {
-      const t = mockTracks.find((m) => m.id === String(params[0]) && m.is_active);
-      return { rows: t ? [t] : [] };
-    }
-
-    if (normalized.startsWith("SELECT COUNT(*)::text AS total FROM music_tracks")) {
-      return { rows: [{ total: String(mockTracks.length) }] };
-    }
-
-    if (normalized.includes("FROM music_tracks WHERE")) {
-      return { rows: mockTracks };
-    }
-
-    if (normalized.includes("SELECT ARRAY(SELECT DISTINCT genre FROM music_tracks")) {
-      return { rows: [{ genres: ["Classic"], moods: ["Nostalgic"] }] };
-    }
-
-    if (normalized.startsWith("UPDATE music_tracks SET play_count = play_count + 1")) {
-      return { rows: [] };
-    }
-
     if (normalized.includes("FROM user_statuses s JOIN users u ON u.id = s.user_id") && normalized.includes("WHERE s.id = $1")) {
       const s = statuses.get(String(params[0]));
       if (!s || s.deleted_at) {
@@ -213,7 +154,6 @@ vi.mock("../src/config/database", () => ({
         rows: [
           {
             ...s,
-            ...getTrackJoinMeta(s),
             author_name: u.name,
             author_username: u.username,
             author_avatar_url: u.avatar_url,
@@ -315,12 +255,17 @@ vi.mock("../src/config/database", () => ({
       return { rows: s ? [s] : [] };
     }
 
-    if (normalized.startsWith("UPDATE user_statuses SET deleted_at = NOW() WHERE id = $1 AND user_id = $2")) {
-      const s = statuses.get(String(params[0]));
+    if (
+      normalized.startsWith("UPDATE user_statuses SET deleted_at = NOW() WHERE id = $1 AND user_id = $2") ||
+      normalized.startsWith("DELETE FROM user_statuses WHERE id = $1 AND user_id = $2")
+    ) {
+      const id = String(params[0]);
+      const s = statuses.get(id);
       if (s && s.user_id === String(params[1])) {
-        s.deleted_at = new Date();
+        statuses.delete(id);
+        return { rows: [], rowCount: 1 };
       }
-      return { rows: [] };
+      return { rows: [], rowCount: 0 };
     }
 
     if (normalized.startsWith("INSERT INTO status_reactions")) {
@@ -381,7 +326,7 @@ vi.mock("../src/config/database", () => ({
       return { rows: [{ id: String(params[0]) }] };
     }
 
-    if (normalized.includes("SELECT COUNT(*)::int AS count") && normalized.includes("FROM user_statuses") && normalized.includes("AT TIME ZONE 'Asia/Dhaka'")) {
+    if (normalized.includes("SELECT COUNT(*)::int AS count") && normalized.includes("FROM user_statuses") && normalized.includes("INTERVAL '24 hours'")) {
       const uid = String(params[0]);
       const today = new Date().toISOString().split("T")[0];
       const count = Array.from(statuses.values()).filter(
@@ -416,9 +361,6 @@ vi.mock("../src/config/database", () => ({
         expires_at: null,
         created_at: now,
         deleted_at: null,
-        music_track_id: params[9] ? String(params[9]) : null,
-        music_start_seconds: params[10] !== null && params[10] !== undefined ? Number(params[10]) : null,
-        music_end_seconds: params[11] !== null && params[11] !== undefined ? Number(params[11]) : null,
       });
       return { rows: [{ id }] };
     }
@@ -996,9 +938,9 @@ describe("Callink Status API (unit)", () => {
     expect(directTooBig.status).toBe(400);
     expect(directTooBig.body.error.message).toContain("15 MB");
 
-    // Daily limit of 3 posts - only 3 videos can be created (up to 60s)
-    rateLimitCounters.clear();
-    for (let i = 1; i <= 3; i += 1) {
+    // Daily limit of 10 posts - up to 10 videos can be created (up to 60s)
+    for (let i = 1; i <= 10; i += 1) {
+      rateLimitCounters.clear();
       const authRes = await request(app)
         .post("/api/statuses/video/authorize")
         .set("Authorization", `Bearer ${aliceToken}`)
@@ -1031,19 +973,19 @@ describe("Callink Status API (unit)", () => {
       expect(createRes.body.data.videoHeight).toBe(1920);
     }
 
-    // 4th video should hit daily limit
-    const fourthAuth = await request(app)
+    // 11th video should hit daily limit
+    const eleventhAuth = await request(app)
       .post("/api/statuses/video/authorize")
       .set("Authorization", `Bearer ${aliceToken}`)
       .send({
-        fileName: "clip-4.mp4",
+        fileName: "clip-11.mp4",
         mimeType: "video/mp4",
         byteSize: 4_000_000,
         durationSeconds: 25,
       });
-    expect(fourthAuth.status).toBe(200);
-    const { uploadToken, publicId, publicUrl } = fourthAuth.body.data;
-    const fourthCreate = await request(app)
+    expect(eleventhAuth.status).toBe(200);
+    const { uploadToken, publicId, publicUrl } = eleventhAuth.body.data;
+    const eleventhCreate = await request(app)
       .post("/api/statuses/video")
       .set("Authorization", `Bearer ${aliceToken}`)
       .send({
@@ -1055,10 +997,10 @@ describe("Callink Status API (unit)", () => {
         width: 1080,
         height: 1920,
         mimeType: "video/mp4",
-        caption: "Clip 4",
+        caption: "Clip 11",
       });
-    expect(fourthCreate.status).toBe(429);
-    expect(JSON.stringify(fourthCreate.body)).toContain(
+    expect(eleventhCreate.status).toBe(429);
+    expect(JSON.stringify(eleventhCreate.body)).toContain(
       "DAILY_POST_LIMIT_REACHED"
     );
   });

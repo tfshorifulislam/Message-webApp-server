@@ -70,12 +70,8 @@ export interface MessageReactionSummary {
   reactedByMe: boolean;
 }
 
-export interface EncryptedEnvelope {
-  recipientUserId: string;
-  recipientDeviceId: number;
-  type: number;
-  body: string;
-}
+import type { EncryptedEnvelope } from "../e2ee/e2ee.types";
+export type { EncryptedEnvelope };
 
 export interface MessageResponse {
   id: string;

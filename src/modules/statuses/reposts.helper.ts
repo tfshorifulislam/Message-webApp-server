@@ -1,5 +1,6 @@
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
+import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { AppError } from "../../utils/app-error";
 import { createCommentNotification } from "../notifications/notifications.service";
 import { sendPushToUsers } from "../notifications/push.service";
@@ -284,7 +285,7 @@ export async function createRepost(
   if (outcome.notification) {
     const notifType = isQuote ? "post_quote_repost" : "post_repost";
     const io = getSocketIO();
-    io?.to(`user:${target.user_id}`).emit("notification:new", {
+    io?.to(`user:${target.user_id}`).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
       id: outcome.notification.id,
       type: notifType,
       actorId: userId,
@@ -330,21 +331,31 @@ export async function undoRepost(
   repostedByMe: false;
   repostCount: number;
 }> {
-  await query(
-    `DELETE FROM reposts
-     WHERE user_id = $1 AND status_id = $2`,
-    [userId, statusId]
-  );
+  const repostCount = await withTransaction(async (client) => {
+    await client.query(
+      `DELETE FROM reposts
+       WHERE user_id = $1 AND status_id = $2`,
+      [userId, statusId]
+    );
+    await client.query(
+      `DELETE FROM notifications
+       WHERE actor_id = $1
+         AND status_id = $2
+         AND type IN ('post_repost', 'post_quote_repost')`,
+      [userId, statusId]
+    );
 
-  const cntRes = await query<{ cnt: number }>(
-    `SELECT COUNT(*)::int AS cnt FROM reposts WHERE status_id = $1`,
-    [statusId]
-  );
+    const cntRes = await client.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM reposts WHERE status_id = $1`,
+      [statusId]
+    );
+    return Number(cntRes.rows[0]?.cnt ?? 0);
+  });
 
   return {
     statusId,
     repostedByMe: false as const,
-    repostCount: Number(cntRes.rows[0]?.cnt ?? 0),
+    repostCount,
   };
 }
 

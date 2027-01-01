@@ -339,7 +339,7 @@ describe("PATCH and DELETE comments", () => {
     expect(res.status).toBe(403);
   });
 
-  it("soft-deletes once: count decrements only on the active->deleted transition", async () => {
+  it("permanently deletes comment and decrements count once", async () => {
     const created = await createPostComment(users.alice.id, otherPostId, {
       content: "delete me",
     });
@@ -354,12 +354,11 @@ describe("PATCH and DELETE comments", () => {
     const second = await request(app)
       .delete(`/api/posts/${otherPostId}/comments/${created.comment.id}`)
       .set(auth(users.alice));
-    expect(second.status).toBe(200);
-    expect(second.body.data.commentCount).toBe(countWith - 1);
+    expect(second.status).toBe(404);
     expect(await dbCommentCount(otherPostId)).toBe(countWith - 1);
   });
 
-  it("keeps a deleted root as placeholder while active replies remain", async () => {
+  it("permanently deletes root comment and cascades to replies while updating commentCount", async () => {
     const root = await createPostComment(users.alice.id, otherPostId, {
       content: "root to delete",
     });
@@ -376,15 +375,12 @@ describe("PATCH and DELETE comments", () => {
     const list = await request(app)
       .get(`/api/posts/${otherPostId}/comments?limit=10`)
       .set(auth(users.bob));
-    const placeholder = list.body.data.items.find(
+    const foundRoot = list.body.data.items.find(
       (c: { id: string }) => c.id === root.comment.id
     );
-    expect(placeholder).toBeTruthy();
-    expect(placeholder.isDeleted).toBe(true);
-    expect(placeholder.content).toBe("");
-    expect(placeholder.replyCount).toBe(1);
-    // durable count dropped by exactly one (the root), reply still active
-    expect(await dbCommentCount(otherPostId)).toBe(countBefore - 1);
+    expect(foundRoot).toBeUndefined();
+    // root + child both permanently deleted
+    expect(await dbCommentCount(otherPostId)).toBe(countBefore - 2);
     expect(child.comment.parentCommentId).toBe(root.comment.id);
   });
 

@@ -165,15 +165,6 @@ export async function purchaseSubscription(
       baseExpiry.getTime() + SUBSCRIPTION_DAYS * 86_400_000
     );
 
-    if (!row) {
-      // Seed a non-active row so the upsert below always targets a real row.
-      await client.query(
-        `INSERT INTO creator_subscriptions (user_id, plan, expires_at)
-         VALUES ($1, $2, NOW() - INTERVAL '1 day')`,
-        [userId, SUBSCRIPTION_PLAN]
-      );
-    }
-
     await client.query(
       `INSERT INTO creator_subscriptions
         (user_id, plan, expires_at, updated_at)

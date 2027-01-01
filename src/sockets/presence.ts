@@ -40,10 +40,6 @@ export function isUserOnline(userId: string): boolean {
   return Boolean(sockets && sockets.size > 0);
 }
 
-export function getOnlineUserIds(): string[] {
-  return Array.from(onlineUsers.keys());
-}
-
 export function clearAllOnlineUsers(): void {
   onlineUsers.clear();
 }

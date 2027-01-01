@@ -109,7 +109,7 @@ function mapDepositRow(row: DepositRequestRow): DepositRequest {
  * removes whitespace and uppercases, so "abc 123" and "ABC123" are the
  * same transaction. Must then be 6–64 chars of letters/digits/dashes.
  */
-function normalizeTransactionId(raw: string): string {
+export function normalizeTransactionId(raw: string): string {
   const normalized = raw.replace(/\s+/g, "").toUpperCase();
   if (!/^[A-Z0-9-]{6,64}$/.test(normalized)) {
     throw new AppError(

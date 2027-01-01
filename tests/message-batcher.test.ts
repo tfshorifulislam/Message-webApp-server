@@ -709,12 +709,17 @@ async function dispatchSql(sql: string, params: unknown[] = []) {
     return { rows: p ? [p] : [] };
   }
 
-  if (n.startsWith("UPDATE user_statuses SET deleted_at = NOW() WHERE id = $1")) {
-    const p = mockState.storedPosts.get(String(params[0]));
+  if (
+    n.startsWith("UPDATE user_statuses SET deleted_at = NOW() WHERE id = $1") ||
+    n.startsWith("DELETE FROM user_statuses WHERE id = $1")
+  ) {
+    const id = String(params[0]);
+    const p = mockState.storedPosts.get(id);
     if (p && p.user_id === String(params[1])) {
-      p.deleted_at = new Date();
+      mockState.storedPosts.delete(id);
+      return { rows: [], rowCount: 1 };
     }
-    return { rows: [] };
+    return { rows: [], rowCount: 0 };
   }
 
   if (n.startsWith("INSERT INTO notifications")) {
@@ -1639,11 +1644,13 @@ describe("Global In-Memory Message Batcher", () => {
 
     const deleted = await deleteMessage(m1.id, "user-1");
     expect(Date.parse(deleted.deletedAt!)).toBeGreaterThanOrEqual(Date.now() + 10_000);
+    expect(messageBatcher.getById(m1.id)).toBeNull();
     expect(mockState.cancelledPushIds).toContain(m1.id);
 
     await sendMessage(convId, "user-1", enc16("2"));
+    await sendMessage(convId, "user-1", enc16("3"));
     await expect(
-      sendMessage(convId, "user-1", enc16("3rd exceeds 50-char request quota"))
+      sendMessage(convId, "user-1", enc16("4th exceeds 50-char request quota"))
     ).rejects.toMatchObject({
       statusCode: 403,
       code: "MESSAGE_REQUEST_CHAR_LIMIT_REACHED",
@@ -1760,15 +1767,23 @@ describe("Global In-Memory Message Batcher", () => {
     );
 
     await deleteMessage(msg.id, "user-1");
-    expect(messageBatcher.getQueueBytes()).toBe(
-      estimateQueuedMessageBytes(messageBatcher.getById(msg.id)!)
-    );
+    expect(messageBatcher.getById(msg.id)).toBeNull();
+    expect(messageBatcher.getQueueBytes()).toBe(0);
 
     // Failed flush retains queue bytes; retry flush drops queue bytes to 0
+    const msg2 = await sendMessage(convId, "user-1", {
+      content: "[Encrypted message]",
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 11,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-2", recipientDeviceId: 202, type: 3, body: "b".repeat(40) },
+      ],
+    });
     mockState.failNextInserts = 1;
     expect(await flushMessageBatch()).toBe(false);
     expect(messageBatcher.getQueueBytes()).toBe(
-      estimateQueuedMessageBytes(messageBatcher.getById(msg.id)!)
+      estimateQueuedMessageBytes(messageBatcher.getById(msg2.id)!)
     );
 
     expect(await flushMessageBatch()).toBe(true);

@@ -431,7 +431,7 @@ export async function deleteCloudinaryAsset(
       cloudName
     )}/${resourceType}/destroy`;
 
-    await fetchWithTimeout(
+    const response = await fetchWithTimeout(
       endpoint,
       {
         method: "POST",
@@ -439,8 +439,38 @@ export async function deleteCloudinaryAsset(
       },
       CLOUDINARY_DESTROY_TIMEOUT_MS
     );
-  } catch {
-    // Best-effort cleanup; status deletion in DB already succeeded
+
+    if (!response.ok) {
+      const bodyText = await response.text().catch(() => "");
+      console.error("[Cloudinary] Asset deletion failed:", {
+        publicId,
+        resourceType,
+        deliveryType,
+        status: response.status,
+        body: bodyText.slice(0, 200),
+      });
+      return;
+    }
+
+    const payload = (await response.json().catch(() => null)) as {
+      result?: string;
+      error?: { message?: string };
+    } | null;
+    if (payload?.error?.message) {
+      console.error("[Cloudinary] Asset deletion error:", {
+        publicId,
+        resourceType,
+        deliveryType,
+        error: payload.error.message,
+      });
+    }
+  } catch (err) {
+    console.error("[Cloudinary] Asset deletion threw:", {
+      publicId,
+      resourceType,
+      deliveryType,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 }
 

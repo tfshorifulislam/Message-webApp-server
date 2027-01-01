@@ -356,6 +356,10 @@ export class GlobalMessageBatcher {
   private inFlightClientMessages = new Map<string, Promise<MessageResponse>>();
   private loveLocks = new Map<string, Promise<unknown>>();
   private deletedStatusIds = new Map<string, number>();
+  private deletedConversationIds = new Map<string, number>();
+  private attachmentDiscardHandlers = new Set<
+    (attachment: QueuedAttachmentRecord) => void
+  >();
   private nextLoveSeq = 0;
   private consecutiveFailures = 0;
   private shuttingDown = false;
@@ -678,6 +682,18 @@ export class GlobalMessageBatcher {
         "Server is shutting down; message cannot be queued",
         503,
         "SERVER_SHUTTING_DOWN"
+      );
+    }
+
+    if (this.isConversationDeleted(input.conversationId)) {
+      reservation?.release();
+      if (input.attachment) {
+        this.notifyDiscardedAttachments([input.attachment]);
+      }
+      throw new AppError(
+        "You do not have access to this conversation",
+        403,
+        "FORBIDDEN_CONVERSATION"
       );
     }
 
@@ -1057,6 +1073,12 @@ export class GlobalMessageBatcher {
             }
           }
           if (isolated.discardedIds.size > 0) {
+            const discardedAttachments = msgBatch
+              .filter(
+                (m) => isolated.discardedIds.has(m.id) && m.attachment !== null
+              )
+              .map((m) => m.attachment!);
+            this.notifyDiscardedAttachments(discardedAttachments);
             try {
               this.onMessagesDiscarded?.(Array.from(isolated.discardedIds));
             } catch {
@@ -1709,11 +1731,80 @@ export class GlobalMessageBatcher {
     return { updatedIds, fullyReadIds, deliveredIds, expirations };
   }
 
-  removeConversationMessages(conversationId: string): string[] {
+  removeQueuedMessage(messageId: string): QueuedMessageRecord | null {
+    if (this.activeBatchIds.has(messageId)) {
+      return null;
+    }
+    const index = this.queue.findIndex((m) => m.id === messageId);
+    if (index === -1) {
+      return null;
+    }
+    const [removed] = this.queue.splice(index, 1);
+    this.clearReplyToReferences([messageId]);
+    this.recalculateQueueBytes();
+    if (this.queue.length === 0) {
+      this.clearFlushTimer();
+      this.clearRetryTimer();
+    }
+    return removed;
+  }
+
+  registerAttachmentDiscardHandler(
+    handler: (attachment: QueuedAttachmentRecord) => void
+  ): void {
+    this.attachmentDiscardHandlers.add(handler);
+  }
+
+  private notifyDiscardedAttachments(
+    attachments: QueuedAttachmentRecord[]
+  ): void {
+    if (attachments.length === 0) return;
+    for (const att of attachments) {
+      for (const handler of this.attachmentDiscardHandlers) {
+        try {
+          handler(att);
+        } catch {
+          // Non-fatal cleanup error
+        }
+      }
+    }
+  }
+
+  isConversationDeleted(conversationId: string): boolean {
+    const expiry = this.deletedConversationIds.get(conversationId);
+    if (expiry === undefined) return false;
+    if (expiry <= Date.now()) {
+      this.deletedConversationIds.delete(conversationId);
+      return false;
+    }
+    return true;
+  }
+
+  markConversationDeleted(
+    conversationId: string
+  ): QueuedAttachmentRecord[] {
+    const now = Date.now();
+    for (const [id, exp] of this.deletedConversationIds.entries()) {
+      if (exp <= now) {
+        this.deletedConversationIds.delete(id);
+      }
+    }
+    this.deletedConversationIds.set(conversationId, now + 10 * 60 * 1000);
+    return this.removeConversationMessagesWithAssets(conversationId).attachments;
+  }
+
+  removeConversationMessagesWithAssets(conversationId: string): {
+    removedIds: string[];
+    attachments: QueuedAttachmentRecord[];
+  } {
     const removedIds: string[] = [];
+    const attachments: QueuedAttachmentRecord[] = [];
     this.queue = this.queue.filter((m) => {
       if (m.conversationId === conversationId && !this.activeBatchIds.has(m.id)) {
         removedIds.push(m.id);
+        if (m.attachment) {
+          attachments.push(m.attachment);
+        }
         return false;
       }
       return true;
@@ -1723,6 +1814,7 @@ export class GlobalMessageBatcher {
       this.clearRetryTimer();
     }
     if (removedIds.length > 0) {
+      this.clearReplyToReferences(removedIds);
       this.recalculateQueueBytes();
       try {
         this.onMessagesDiscarded?.(removedIds);
@@ -1730,7 +1822,11 @@ export class GlobalMessageBatcher {
         // Non-fatal cleanup error
       }
     }
-    return removedIds;
+    return { removedIds, attachments };
+  }
+
+  removeConversationMessages(conversationId: string): string[] {
+    return this.removeConversationMessagesWithAssets(conversationId).removedIds;
   }
 
   deleteExpiredMessages(limit = 200): Array<{
@@ -1817,6 +1913,7 @@ export class GlobalMessageBatcher {
     this.inFlightClientMessages.clear();
     this.loveLocks.clear();
     this.deletedStatusIds.clear();
+    this.deletedConversationIds.clear();
     this.nextLoveSeq = 0;
     this.consecutiveFailures = 0;
     this.shuttingDown = false;

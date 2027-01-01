@@ -78,6 +78,8 @@ interface UserRow {
   db_now?: Date;
   is_verified: boolean;
   verified_until: Date | null;
+  followers_count?: number;
+  following_count?: number;
   last_seen: Date;
   created_at: Date;
 }
@@ -193,24 +195,6 @@ function mapOwnProfile(row: UserRow): OwnUserProfile {
   };
 }
 
-async function getFollowCountsForUser(
-  userId: string
-): Promise<{ followersCount: number; followingCount: number }> {
-  const result = await query<{
-    followers_count: number;
-    following_count: number;
-  }>(
-    `SELECT followers_count, following_count
-     FROM users
-     WHERE id = $1`,
-    [userId]
-  );
-  return {
-    followersCount: Number(result.rows[0]?.followers_count ?? 0),
-    followingCount: Number(result.rows[0]?.following_count ?? 0),
-  };
-}
-
 export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
   const result = await query<UserRow>(
     `SELECT
@@ -229,6 +213,8 @@ export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
        NOW() AS db_now,
        is_verified,
        verified_until,
+       followers_count,
+       following_count,
        last_seen,
        created_at
      FROM users
@@ -241,10 +227,10 @@ export async function getOwnProfile(userId: string): Promise<OwnUserProfile> {
     throw new AppError("User not found", 404, "USER_NOT_FOUND");
   }
 
-  const counts = await getFollowCountsForUser(user.id);
   return {
     ...mapOwnProfile(user),
-    ...counts,
+    followersCount: Number(user.followers_count ?? 0),
+    followingCount: Number(user.following_count ?? 0),
   };
 }
 
@@ -270,6 +256,8 @@ export async function updateOwnProfile(
          NOW() AS db_now,
          is_verified,
          verified_until,
+         followers_count,
+         following_count,
          last_seen,
          created_at
        FROM users
@@ -369,6 +357,8 @@ export async function updateOwnProfile(
            NOW() AS db_now,
            is_verified,
            verified_until,
+           followers_count,
+           following_count,
            last_seen,
            created_at`,
         values
@@ -390,10 +380,10 @@ export async function updateOwnProfile(
     }
   });
 
-  const counts = await getFollowCountsForUser(updated.id);
   return {
     ...mapOwnProfile(updated),
-    ...counts,
+    followersCount: Number(updated.followers_count ?? 0),
+    followingCount: Number(updated.following_count ?? 0),
   };
 }
 
@@ -445,7 +435,7 @@ export async function getUserByUsername(
   currentUserId?: string
 ): Promise<PublicUser> {
   const result = await query<UserRow>(
-    `SELECT id, name, email, username, avatar_url, bio, is_verified, verified_until, last_seen, created_at
+    `SELECT id, name, email, username, avatar_url, bio, is_verified, verified_until, followers_count, following_count, last_seen, created_at
      FROM users
      WHERE LOWER(username) = LOWER($1) AND is_active = TRUE`,
     [username]
@@ -456,12 +446,10 @@ export async function getUserByUsername(
     throw new AppError("User not found", 404, "USER_NOT_FOUND");
   }
 
-  const [relationship, counts] = await Promise.all([
+  const relationship =
     currentUserId && currentUserId !== user.id
-      ? getRelationshipBetweenUsers(currentUserId, user.id)
-      : Promise.resolve(null),
-    getFollowCountsForUser(user.id),
-  ]);
+      ? await getRelationshipBetweenUsers(currentUserId, user.id)
+      : null;
 
   if (relationship?.status === "blocked") {
     throw new AppError("User not found", 404, "USER_NOT_FOUND");
@@ -469,7 +457,8 @@ export async function getUserByUsername(
 
   return {
     ...mapPublicUser(user, undefined, currentUserId),
-    ...counts,
+    followersCount: Number(user.followers_count ?? 0),
+    followingCount: Number(user.following_count ?? 0),
   };
 }
 

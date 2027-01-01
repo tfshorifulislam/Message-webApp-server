@@ -764,11 +764,11 @@ the server. Eligibility counts qualifying days in the trailing
 
 #### 62. Get Monetization Eligibility
 - **Method & Route:** `GET /api/monetization/eligibility`
-- **Description:** Returns server-computed monetization eligibility. The Active Days criterion is keyed `active_days` with label `Active Days: X/10` — render that label (or `Active Days: ${activeDays}/${requiredActiveDays}`); there is no `isActiveUser` field.
+- **Description:** Returns server-computed monetization eligibility (100 followers, 90-day account age, and active verified subscription).
 - **Authentication:** Required
 - **Response (`200 OK`):**
   ```json
-  { "success": true, "data": { "mutuals": 0, "requiredMutuals": 1000, "accountAgeDays": 0, "requiredAccountAgeDays": 180, "videoCount": 0, "requiredVideoCount": 5, "activeDays": 3, "requiredActiveDays": 10, "activeDaysWindowDays": 30, "activeDayRequiredSeconds": 3600, "activeDaysProgress": 0.3, "todayActiveSeconds": 1800, "todayQualified": false, "eligible": false, "criteria": [ { "key": "active_days", "label": "Active Days: 3/10", "current": 3, "required": 10, "met": false } ] } }
+  { "success": true, "data": { "followers": 0, "requiredFollowers": 100, "accountAgeDays": 0, "requiredAccountAgeDays": 90, "isVerified": false, "eligible": false, "criteria": [ { "key": "followers", "label": "100 Followers", "current": 0, "required": 100, "met": false }, { "key": "account_age", "label": "90-Day-Old Account", "current": 0, "required": 90, "met": false }, { "key": "verified", "label": "Verified Account", "current": 0, "required": 1, "met": false } ] } }
   ```
 
 #### 63. Start Activity Session

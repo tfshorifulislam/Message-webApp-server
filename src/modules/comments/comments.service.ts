@@ -13,6 +13,7 @@ import {
   isValidB2MediaUrl,
 } from "../../services/b2";
 import { getSocketIO } from "../../sockets/io";
+import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { AppError } from "../../utils/app-error";
 import { signMediaToken } from "../../utils/jwt";
 import {
@@ -398,7 +399,7 @@ function emitCommentNotifications(
       };
 
   for (const notification of created) {
-    io?.to(`user:${notification.recipientId}`).emit("notification:new", {
+    io?.to(`user:${notification.recipientId}`).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
       id: notification.id,
       type: notification.type,
       actorId: input.actorId,
@@ -584,7 +585,7 @@ export async function createPostComment(
     postId,
     commentId: outcome.commentId,
   });
-  getSocketIO()?.emit("post:comment:updated", {
+  getSocketIO()?.emit(SOCKET_EVENTS.POST_COMMENT_UPDATED, {
     postId,
     commentId: outcome.commentId,
     commentCount: outcome.commentCount,
@@ -766,7 +767,7 @@ export async function updatePostComment(
   const comment = await fetchCommentItem(commentId, postId, userId);
   const commentCount = await fetchPostCommentCount(postId);
 
-  getSocketIO()?.emit("post:comment:updated", {
+  getSocketIO()?.emit(SOCKET_EVENTS.POST_COMMENT_UPDATED, {
     postId,
     commentId,
     commentCount,
@@ -808,41 +809,81 @@ export async function deletePostComment(
       );
     }
 
-    let decremented = false;
-    if (row.deleted_at === null) {
-      const updated = await client.query(
-        `UPDATE post_comments
-         SET deleted_at = NOW(), updated_at = NOW()
-         WHERE id = $1 AND deleted_at IS NULL`,
-        [commentId]
+    const subtreeRes = await client.query<{
+      id: string;
+      type: PostCommentType;
+      audio_public_id: string | null;
+      deleted_at: Date | null;
+    }>(
+      `WITH RECURSIVE subtree AS (
+         SELECT id, type, audio_public_id, deleted_at
+         FROM post_comments
+         WHERE id = $1 AND post_id = $2
+         UNION ALL
+         SELECT c.id, c.type, c.audio_public_id, c.deleted_at
+         FROM post_comments c
+         JOIN subtree s ON c.parent_comment_id = s.id
+       )
+       SELECT id, type, audio_public_id, deleted_at FROM subtree`,
+      [commentId, postId]
+    );
+
+    const subtreeIds = subtreeRes.rows.map((r) => r.id);
+    const activeDeletedCount = subtreeRes.rows.filter(
+      (r) => r.deleted_at === null
+    ).length;
+    const audioKeys = subtreeRes.rows
+      .filter((r) => r.type === "audio" && Boolean(r.audio_public_id))
+      .map((r) => r.audio_public_id as string);
+
+    if (subtreeIds.length > 0) {
+      await client.query(
+        `DELETE FROM notifications
+         WHERE comment_id = ANY($1::uuid[])`,
+        [subtreeIds]
       );
-      decremented = updated.rowCount === 1;
     }
 
-    let commentCount = await fetchPostCommentCountInTx(client, postId);
-    if (decremented) {
+    const deleted = await client.query(
+      `DELETE FROM post_comments
+       WHERE id = $1 AND post_id = $2`,
+      [commentId, postId]
+    );
+    const transitioned = deleted.rowCount === 1;
+
+    let commentCount: number;
+    if (transitioned && activeDeletedCount > 0) {
       const countRes = await client.query<{ comment_count: number }>(
         `UPDATE user_statuses
-         SET comment_count = GREATEST(comment_count - 1, 0)
+         SET comment_count = GREATEST(comment_count - $2, 0)
          WHERE id = $1
          RETURNING comment_count`,
-        [postId]
+        [postId, activeDeletedCount]
       );
-      commentCount = Number(countRes.rows[0]?.comment_count ?? commentCount);
+      commentCount = Number(countRes.rows[0]?.comment_count ?? 0);
+    } else {
+      commentCount = await fetchPostCommentCountInTx(client, postId);
     }
 
     return {
       commentCount,
-      transitioned: decremented,
-      audioPublicId: decremented && row.type === "audio" ? row.audio_public_id : null,
+      transitioned,
+      audioKeys,
     };
   });
 
-  if (outcome.audioPublicId && isB2Configured()) {
-    void deleteB2File(outcome.audioPublicId).catch(() => {});
+  if (outcome.audioKeys.length > 0 && isB2Configured()) {
+    for (const audioKey of outcome.audioKeys) {
+      void deleteB2File(audioKey).catch((err) => {
+        console.error("[Comments] Failed to delete B2 voice comment audio:", {
+          key: audioKey,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
   }
 
-  getSocketIO()?.emit("post:comment:updated", {
+  getSocketIO()?.emit(SOCKET_EVENTS.POST_COMMENT_UPDATED, {
     postId,
     commentId,
     commentCount: outcome.commentCount,
@@ -1295,7 +1336,7 @@ export async function createVoiceComment(
     commentId: outcome.commentId,
     isVoice: true,
   });
-  getSocketIO()?.emit("post:comment:updated", {
+  getSocketIO()?.emit(SOCKET_EVENTS.POST_COMMENT_UPDATED, {
     postId,
     commentId: outcome.commentId,
     commentCount: outcome.commentCount,

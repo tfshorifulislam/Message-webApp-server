@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import { getSocketIO } from "../../sockets/io";
+import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { getAuthenticatedUser } from "../../types/auth";
 import { asyncHandler } from "../../utils/async-handler";
 import { sendCallEndedPushToUsers } from "../notifications/push.service";
@@ -96,8 +97,8 @@ export const rejectCallHandler = asyncHandler(async (req: Request, res: Response
     rejectedBy: authUser.id,
   };
   const io = getSocketIO();
-  io?.to(`user:${finalized.session.callerId}`).emit("call:rejected", eventPayload);
-  io?.to(`user:${finalized.session.receiverId}`).emit("call:rejected", eventPayload);
+  io?.to(`user:${finalized.session.callerId}`).emit(SOCKET_EVENTS.CALL_REJECTED, eventPayload);
+  io?.to(`user:${finalized.session.receiverId}`).emit(SOCKET_EVENTS.CALL_REJECTED, eventPayload);
 
   void sendCallEndedPushToUsers([finalized.session.receiverId], {
     callId,

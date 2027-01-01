@@ -67,10 +67,19 @@ vi.mock("../src/sockets/presence", () => ({
   isUserOnline: () => false,
 }));
 
+const { mockDeleteCloudinaryAsset } = vi.hoisted(() => ({
+  mockDeleteCloudinaryAsset: vi.fn(async () => {}),
+}));
+
+vi.mock("../src/modules/messages/cloudinary.service", () => ({
+  deleteCloudinaryAsset: mockDeleteCloudinaryAsset,
+}));
+
 import {
   deleteConversationForUser,
   registerConversationCleanupHook,
 } from "../src/modules/conversations/conversations.service";
+import { messageBatcher } from "../src/modules/messages/message-batcher";
 
 describe("deleteConversationForUser (per-user history & relationship preservation)", () => {
   beforeEach(() => {
@@ -79,6 +88,8 @@ describe("deleteConversationForUser (per-user history & relationship preservatio
     roomsLeft.length = 0;
     mockParticipantCheckRows.clear();
     activeCountRemaining = 1;
+    mockDeleteCloudinaryAsset.mockClear();
+    messageBatcher.resetForTests();
   });
 
   it("rejects non-participants before executing any mutation queries", async () => {
@@ -88,13 +99,59 @@ describe("deleteConversationForUser (per-user history & relationship preservatio
     expect(executedQueries).toHaveLength(0);
   });
 
-  it("deletes only the user's history/unread state without deleting relationship or other user's messages", async () => {
+  it("permanently deletes 1-to-1 (private) conversation messages and records for both participants while preserving user_relationships", async () => {
     mockParticipantCheckRows.set("conv-target:user-a", [
       { role: "member", type: "private" },
     ]);
-    activeCountRemaining = 1; // user-b still has conversation active
+
+    const cleaned: string[] = [];
+    registerConversationCleanupHook((id) => cleaned.push(id));
 
     await deleteConversationForUser("conv-target", "user-a");
+
+    expect(
+      executedQueries.some((q) => q.sql.includes("DELETE FROM user_relationships"))
+    ).toBe(false);
+    expect(
+      executedQueries.some((q) => q.sql === "DELETE FROM messages WHERE conversation_id = $1")
+    ).toBe(true);
+    expect(
+      executedQueries.some((q) => q.sql === "DELETE FROM calls WHERE conversation_id = $1")
+    ).toBe(true);
+    expect(
+      executedQueries.some((q) => q.sql === "DELETE FROM conversation_participants WHERE conversation_id = $1")
+    ).toBe(true);
+    expect(
+      executedQueries.some((q) => q.sql === "DELETE FROM conversations WHERE id = $1")
+    ).toBe(true);
+    expect(cleaned).toEqual(["conv-target"]);
+
+    // Both participants are notified and leave the conversation room
+    expect(emittedEvents).toEqual([
+      {
+        room: "user:user-a",
+        event: "conversation:deleted",
+        payload: { conversationId: "conv-target", deletedBy: "user-a" },
+      },
+      {
+        room: "user:user-b",
+        event: "conversation:deleted",
+        payload: { conversationId: "conv-target", deletedBy: "user-a" },
+      },
+    ]);
+    expect(roomsLeft).toEqual([
+      "user:user-a->conversation:conv-target",
+      "user:user-b->conversation:conv-target",
+    ]);
+  });
+
+  it("for group conversations, /for-me deletes only the user's history/unread state without deleting other members' messages", async () => {
+    mockParticipantCheckRows.set("conv-group:user-a", [
+      { role: "member", type: "group" },
+    ]);
+    activeCountRemaining = 1; // other members still have conversation active
+
+    await deleteConversationForUser("conv-group", "user-a");
 
     expect(
       executedQueries.some((q) => q.sql.includes("DELETE FROM user_relationships"))
@@ -111,7 +168,7 @@ describe("deleteConversationForUser (per-user history & relationship preservatio
         (q) =>
           q.sql.startsWith("DELETE FROM message_statuses") &&
           q.params[0] === "user-a" &&
-          q.params[1] === "conv-target"
+          q.params[1] === "conv-group"
       )
     ).toBe(true);
     expect(
@@ -119,19 +176,19 @@ describe("deleteConversationForUser (per-user history & relationship preservatio
         (q) =>
           q.sql.includes("SET is_hidden = TRUE") &&
           q.sql.includes("history_cleared_at = NOW()") &&
-          q.params[0] === "conv-target" &&
+          q.params[0] === "conv-group" &&
           q.params[1] === "user-a"
       )
     ).toBe(true);
 
-    // Only user-a leaves the room; user-b is untouched
+    // Only user-a leaves the room; other members are untouched
     expect(emittedEvents).toEqual([]);
-    expect(roomsLeft).toEqual(["user:user-a->conversation:conv-target"]);
+    expect(roomsLeft).toEqual(["user:user-a->conversation:conv-group"]);
   });
 
-  it("cleans up conversation records when all participants have deleted it, while still preserving user_relationships", async () => {
+  it("cleans up group conversation records when all participants have deleted it", async () => {
     mockParticipantCheckRows.set("conv-target:user-b", [
-      { role: "member", type: "private" },
+      { role: "member", type: "group" },
     ]);
     activeCountRemaining = 0;
 
@@ -153,5 +210,48 @@ describe("deleteConversationForUser (per-user history & relationship preservatio
       executedQueries.some((q) => q.sql === "DELETE FROM conversations WHERE id = $1")
     ).toBe(true);
     expect(cleaned).toEqual(["conv-target"]);
+  });
+
+  it("destroys queued message attachment assets in messageBatcher when a 1-to-1 conversation is deleted", async () => {
+    mockParticipantCheckRows.set("conv-queued:user-a", [
+      { role: "member", type: "private" },
+    ]);
+
+    messageBatcher.enqueue({
+      conversationId: "conv-queued",
+      senderId: "user-a",
+      replyToId: null,
+      content: "[Encrypted attachment]",
+      messageType: "image",
+      expiresAt: null,
+      isEncrypted: true,
+      encryptionVersion: 1,
+      senderDeviceId: 101,
+      encryptedEnvelopes: [
+        { recipientUserId: "user-b", recipientDeviceId: 201, type: 3, body: "enc" },
+      ],
+      clientMessageId: null,
+      disappearingTtlSeconds: null,
+      attachment: {
+        id: "att-1",
+        fileName: "photo.jpg",
+        mimeType: "image/jpeg",
+        byteSize: 1234,
+        cloudinaryPublicId: "chat_attachments/conv-queued/att-1",
+        cloudinaryUrl: "https://res.cloudinary.com/demo/image/authenticated/att-1",
+        cloudinaryResourceType: "image",
+      },
+      recipientStatuses: [{ userId: "user-b", status: "sent" }],
+    });
+
+    await deleteConversationForUser("conv-queued", "user-a");
+
+    expect(messageBatcher.getForConversation("conv-queued")).toHaveLength(0);
+    expect(messageBatcher.isConversationDeleted("conv-queued")).toBe(true);
+    expect(mockDeleteCloudinaryAsset).toHaveBeenCalledWith(
+      "chat_attachments/conv-queued/att-1",
+      "image",
+      "authenticated"
+    );
   });
 });

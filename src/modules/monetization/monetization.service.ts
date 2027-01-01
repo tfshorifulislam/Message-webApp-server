@@ -1,5 +1,6 @@
 import { query } from "../../config/database";
 import { AppError } from "../../utils/app-error";
+import { isVerifiedUntilActive } from "../subscription/verified-status";
 import type {
   MonetizationCriterion,
   MonetizationEligibility,
@@ -9,7 +10,7 @@ import type {
 
 /**
  * Fixed product eligibility criteria (all three must be met):
- *  1. At least 100 mutual connections (`mutual_friendships`).
+ *  1. At least 100 followers (`user_follows`).
  *  2. Account at least 90 days old (`users.created_at`).
  *  3. Verified account (paid monthly Verified Profile subscription,
  *     `users.verified_until` in the future).
@@ -84,12 +85,9 @@ export async function getMonetizationEligibility(
   // request. `users.verified_until` is the source of truth (kept in sync
   // with the subscription row by every activation path); the subscription
   // row is only a fallback for rows predating the column.
-  const now = new Date();
-  const verifiedUntil = userRes.rows[0]?.verified_until ?? null;
-  const isVerified =
-    verifiedUntil !== null
-      ? verifiedUntil > now
-      : Boolean(subscriptionRow) && subscriptionRow.expires_at > now;
+  const effectiveVerifiedUntil =
+    userRes.rows[0]?.verified_until ?? subscriptionRow?.expires_at ?? null;
+  const isVerified = isVerifiedUntilActive(effectiveVerifiedUntil);
 
   const criteria: MonetizationCriterion[] = [
     {

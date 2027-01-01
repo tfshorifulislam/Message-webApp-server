@@ -161,6 +161,7 @@ describe("Native Mobile Google Sign-In (POST /api/auth/google/mobile)", () => {
           username: "alice",
           avatarUrl: "https://lh3.googleusercontent.com/a/real.png",
           bio: "",
+          spaceOnboardingCompleted: false,
           lastSeen: "2026-12-24T03:30:00.000Z",
           createdAt: "2026-12-01T00:00:00.000Z",
         },

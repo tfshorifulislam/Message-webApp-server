@@ -254,12 +254,18 @@ export async function updateFeedPreferences(
   userId: string,
   input: UpdateFeedPreferencesInput
 ): Promise<FeedPreferences> {
-  const current = await getFeedPreferences(userId);
-  const interests =
-    normalizeTopics(input.interests, MAX_INTERESTS) ?? current.interests;
+  const normalizedInterests = normalizeTopics(input.interests, MAX_INTERESTS);
+  const normalizedExcluded = normalizeTopics(
+    input.excludedTopics,
+    MAX_EXCLUDED_TOPICS
+  );
+  const current =
+    normalizedInterests === undefined || normalizedExcluded === undefined
+      ? await getFeedPreferences(userId)
+      : null;
+  const interests = normalizedInterests ?? current?.interests ?? [];
   const excludedTopics =
-    normalizeTopics(input.excludedTopics, MAX_EXCLUDED_TOPICS) ??
-    current.excludedTopics;
+    normalizedExcluded ?? current?.excludedTopics ?? [];
 
   const res = await query<{
     interests: string[];
@@ -668,16 +674,6 @@ async function appendServedSponsoredIds(
   } catch {
     // Non-fatal
   }
-}
-
-interface ViewerHistoryRow {
-  author_id: string;
-  space_id: string | null;
-  kind: "like" | "comment";
-  interacted_at: Date;
-  type: string;
-  text_content: string | null;
-  space_name: string | null;
 }
 
 interface ViewerHistory {

@@ -10,7 +10,6 @@ import {
   type StatusRow,
 } from "../statuses/statuses.service";
 import type { PaginatedStatuses } from "../statuses/statuses.types";
-import { attachSpaceToStatuses } from "./spaces.helper";
 import {
   MAX_JOINED_OTHER_SPACES,
   MAX_OWNED_SPACES,

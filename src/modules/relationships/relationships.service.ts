@@ -1,5 +1,6 @@
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
+import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { AppError } from "../../utils/app-error";
 import { terminateActiveCallBetweenUsers } from "../calls/calls.service";
 import type {
@@ -108,8 +109,8 @@ export async function blockUser(
       conversationIds,
     };
 
-    io.to(`user:${currentUserId}`).emit("relationship:updated", payload);
-    io.to(`user:${targetUserId}`).emit("relationship:updated", payload);
+    io.to(`user:${currentUserId}`).emit(SOCKET_EVENTS.RELATIONSHIP_UPDATED, payload);
+    io.to(`user:${targetUserId}`).emit(SOCKET_EVENTS.RELATIONSHIP_UPDATED, payload);
 
     if (endedCall) {
       const endPayload = {
@@ -119,8 +120,8 @@ export async function blockUser(
         durationSeconds: endedCall.durationSeconds,
         endedBy: currentUserId,
       };
-      io.to(`user:${currentUserId}`).emit("call:ended", endPayload);
-      io.to(`user:${targetUserId}`).emit("call:ended", endPayload);
+      io.to(`user:${currentUserId}`).emit(SOCKET_EVENTS.CALL_ENDED, endPayload);
+      io.to(`user:${targetUserId}`).emit(SOCKET_EVENTS.CALL_ENDED, endPayload);
     }
   }
 
@@ -222,8 +223,8 @@ export async function unblockUser(
       conversationIds,
     };
 
-    io.to(`user:${currentUserId}`).emit("relationship:updated", payload);
-    io.to(`user:${targetUserId}`).emit("relationship:updated", payload);
+    io.to(`user:${currentUserId}`).emit(SOCKET_EVENTS.RELATIONSHIP_UPDATED, payload);
+    io.to(`user:${targetUserId}`).emit(SOCKET_EVENTS.RELATIONSHIP_UPDATED, payload);
   }
 
   return {

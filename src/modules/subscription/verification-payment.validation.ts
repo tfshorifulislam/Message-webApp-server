@@ -32,3 +32,8 @@ export const createVerificationPaymentRequestSchema = z.object({
       "Transaction ID contains invalid characters"
     ),
 });
+
+export const reviewVerificationPaymentSchema = z.object({
+  status: z.enum(["approved", "rejected"]),
+  reason: z.string().trim().max(500).optional(),
+});

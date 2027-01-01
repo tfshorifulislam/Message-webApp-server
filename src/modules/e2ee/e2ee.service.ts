@@ -1,5 +1,6 @@
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
+import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { AppError } from "../../utils/app-error";
 import { getPresenceAudienceUserIds } from "../conversations/conversations.service";
 import type {
@@ -67,12 +68,18 @@ export async function registerDevice(
       ]
     );
 
-    for (const pk of input.oneTimePreKeys) {
+    if (input.oneTimePreKeys.length > 0) {
       await client.query(
         `INSERT INTO device_one_time_prekeys (user_id, device_id, key_id, public_key)
-         VALUES ($1, $2, $3, $4)
+         SELECT $1, $2, key_id, public_key
+         FROM UNNEST($3::int[], $4::text[]) AS t(key_id, public_key)
          ON CONFLICT (user_id, device_id, key_id) DO NOTHING`,
-        [userId, input.deviceId, pk.keyId, pk.publicKey]
+        [
+          userId,
+          input.deviceId,
+          input.oneTimePreKeys.map((pk) => pk.keyId),
+          input.oneTimePreKeys.map((pk) => pk.publicKey),
+        ]
       );
     }
 
@@ -102,13 +109,13 @@ export async function registerDevice(
 
   const io = getSocketIO();
   if (io) {
-    io.to(`user:${userId}`).emit("e2ee:device_registered", {
+    io.to(`user:${userId}`).emit(SOCKET_EVENTS.E2EE_DEVICE_REGISTERED, {
       userId,
       deviceId: device.deviceId,
     });
     const audienceIds = await getPresenceAudienceUserIds(userId).catch(() => []);
     for (const peerId of audienceIds) {
-      io.to(`user:${peerId}`).emit("e2ee:device_registered", {
+      io.to(`user:${peerId}`).emit(SOCKET_EVENTS.E2EE_DEVICE_REGISTERED, {
         userId,
         deviceId: device.deviceId,
       });
@@ -208,12 +215,18 @@ export async function replenishDevicePreKeys(
       );
     }
 
-    for (const pk of input.oneTimePreKeys) {
+    if (input.oneTimePreKeys.length > 0) {
       await client.query(
         `INSERT INTO device_one_time_prekeys (user_id, device_id, key_id, public_key)
-         VALUES ($1, $2, $3, $4)
+         SELECT $1, $2, key_id, public_key
+         FROM UNNEST($3::int[], $4::text[]) AS t(key_id, public_key)
          ON CONFLICT (user_id, device_id, key_id) DO NOTHING`,
-        [userId, deviceId, pk.keyId, pk.publicKey]
+        [
+          userId,
+          deviceId,
+          input.oneTimePreKeys.map((pk) => pk.keyId),
+          input.oneTimePreKeys.map((pk) => pk.publicKey),
+        ]
       );
     }
 
@@ -259,14 +272,14 @@ export async function revokeDevice(
 
   const io = getSocketIO();
   if (io) {
-    io.to(`user:${userId}`).emit("e2ee:device_revoked", {
+    io.to(`user:${userId}`).emit(SOCKET_EVENTS.E2EE_DEVICE_REVOKED, {
       userId,
       deviceId,
       revokedAt: revoked.revokedAt,
     });
     const audienceIds = await getPresenceAudienceUserIds(userId).catch(() => []);
     for (const peerId of audienceIds) {
-      io.to(`user:${peerId}`).emit("e2ee:device_revoked", {
+      io.to(`user:${peerId}`).emit(SOCKET_EVENTS.E2EE_DEVICE_REVOKED, {
         userId,
         deviceId,
         revokedAt: revoked.revokedAt,

@@ -326,7 +326,7 @@ describe("Voice Comments & Voice Replies", () => {
       .set(auth(users.bob));
     expect(forbiddenDel.status).toBe(403);
 
-    // 5. Alice deletes her voice comment -> B2 object is cleaned up & audioUrl becomes null
+    // 5. Alice deletes her voice comment -> B2 object and comment subtree are permanently deleted
     const deleteSpy = vi.spyOn(b2Service, "deleteFile");
     const delRes = await request(app)
       .delete(`/api/posts/${postId}/comments/${voiceCommentId}`)
@@ -334,18 +334,14 @@ describe("Voice Comments & Voice Replies", () => {
     expect(delRes.status).toBe(200);
     expect(deleteSpy).toHaveBeenCalledWith(aliceKey);
 
-    // Listing comments still shows deleted root placeholder because Bob's reply is active,
-    // and audioUrl is null so deleted audio cannot be played.
     const listRes = await request(app)
       .get(`/api/posts/${postId}/comments`)
       .set(auth(users.owner));
     expect(listRes.status).toBe(200);
-    const deletedPlaceholder = listRes.body.data.items.find(
+    const deletedComment = listRes.body.data.items.find(
       (c: { id: string }) => c.id === voiceCommentId
     );
-    expect(deletedPlaceholder).toBeDefined();
-    expect(deletedPlaceholder.isDeleted).toBe(true);
-    expect(deletedPlaceholder.audioUrl).toBeNull();
+    expect(deletedComment).toBeUndefined();
   });
 
   it("cleans up orphaned B2 object when voice comment creation fails", async () => {

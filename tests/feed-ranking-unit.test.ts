@@ -273,9 +273,6 @@ describe("learned topic grading, discovery and reported authors", () => {
       extractStatusTopics({
         type: "text",
         textContent: "New technology gadgets are here for the win",
-        musicGenre: null,
-        musicMood: null,
-        musicLanguage: null,
       })
     );
     expect(weighted.get("technology")).toBe(0.5);
@@ -287,9 +284,6 @@ describe("learned topic grading, discovery and reported authors", () => {
     expect(learnedTermSet(extractStatusTopics({
       type: "text",
       textContent: "New technology gadgets",
-      musicGenre: null,
-      musicMood: null,
-      musicLanguage: null,
     })).has("technology")).toBe(false);
   });
 
@@ -297,9 +291,6 @@ describe("learned topic grading, discovery and reported authors", () => {
     const topics = extractStatusTopics({
       type: "text",
       textContent: "technology and gadgets #tech",
-      musicGenre: null,
-      musicMood: null,
-      musicLanguage: null,
     });
     const weak = new Map([["technology", 0.5]]);
     expect(countLearnedTopicMatches(topics, weak, [])).toBeCloseTo(0.5);

@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { requireAdmin } from "../../middleware/admin.middleware";
 import { authenticate } from "../../middleware/auth.middleware";
 import {
   subscriptionPurchaseRateLimiter,
@@ -16,9 +17,11 @@ import {
   getVerificationPaymentMethodsHandler,
   getVerificationPaymentRequestHandler,
   listVerificationPaymentRequestsHandler,
+  reviewVerificationPaymentHandler,
 } from "./verification-payment.controller";
 import {
   createVerificationPaymentRequestSchema,
+  reviewVerificationPaymentSchema,
   verificationPaymentMethodsQuerySchema,
   verificationPaymentRequestIdParamSchema,
   verificationPaymentRequestsQuerySchema,
@@ -60,6 +63,16 @@ router.get(
   "/verification-payments/requests/:verificationPaymentRequestId",
   validate({ params: verificationPaymentRequestIdParamSchema }),
   getVerificationPaymentRequestHandler
+);
+
+router.patch(
+  "/verification-payments/requests/:verificationPaymentRequestId",
+  requireAdmin,
+  validate({
+    params: verificationPaymentRequestIdParamSchema,
+    body: reviewVerificationPaymentSchema,
+  }),
+  reviewVerificationPaymentHandler
 );
 
 export default router;

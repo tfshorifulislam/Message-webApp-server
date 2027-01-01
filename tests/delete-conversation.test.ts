@@ -110,7 +110,17 @@ describe("Delete Conversation (per-user history cleanup & persistent relationshi
     expect(res.status).toBe(403);
   });
 
-  it("deleting a conversation clears only the deleting user's history, keeps relationship & other user's messages, and creates a new accepted conversation when chatting again", async () => {
+  it("deleting a 1-to-1 conversation permanently removes all messages and records for both participants, preserves relationship and E2EE device keys, and allows starting a fresh accepted conversation", async () => {
+    // Register E2EE devices for both users to verify E2EE keys are preserved
+    await pool.query(
+      `INSERT INTO user_devices (user_id, device_id, registration_id, identity_key, signed_prekey_id, signed_prekey_public, signed_prekey_signature)
+       VALUES
+         ($1, 101, 1001, 'id-key-a', 1, 'spk-a', 'sig-a'),
+         ($2, 301, 3001, 'id-key-c', 1, 'spk-c', 'sig-c')
+       ON CONFLICT (user_id, device_id) DO NOTHING`,
+      [userA.id, userC.id]
+    );
+
     const conv = await request(app)
       .post("/api/conversations")
       .set("Cookie", userA.cookieHeader)
@@ -118,7 +128,7 @@ describe("Delete Conversation (per-user history cleanup & persistent relationshi
       .send({ participantId: userC.id });
     const oldConvId = conv.body.data.id as string;
 
-    await request(app)
+    const sendRes = await request(app)
       .post(`/api/conversations/${oldConvId}/messages`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf)
@@ -132,6 +142,7 @@ describe("Delete Conversation (per-user history cleanup & persistent relationshi
           { recipientUserId: userC.id, recipientDeviceId: 301, type: 3, body: "enc-hello-c" },
         ],
       });
+    expect(sendRes.status).toBe(201);
 
     // User C accepts the relationship
     const acceptRes = await request(app)
@@ -141,22 +152,42 @@ describe("Delete Conversation (per-user history cleanup & persistent relationshi
     expect(acceptRes.status).toBe(200);
     expect(acceptRes.body.data.relationshipStatus).toBe("accepted");
 
-    // User A deletes their conversation
+    // User A deletes the 1-to-1 conversation
     const del = await request(app)
       .delete(`/api/conversations/${oldConvId}/for-me`)
       .set("Cookie", userA.cookieHeader)
       .set("x-csrf-token", userA.csrf);
     expect(del.status).toBe(200);
 
-    // Removed from A's list, A's history cleared, C's conversation & messages untouched
+    // Removed from BOTH A's and C's conversation lists
     expect(await listConversationIds(userA)).not.toContain(oldConvId);
-    expect(await listConversationIds(userC)).toContain(oldConvId);
+    expect(await listConversationIds(userC)).not.toContain(oldConvId);
 
-    const msgsC = await request(app)
-      .get(`/api/conversations/${oldConvId}/messages`)
-      .set("Cookie", userC.cookieHeader);
-    expect(msgsC.status).toBe(200);
-    expect(msgsC.body.data.length).toBe(1);
+    // All conversation & message records permanently removed from DB
+    const convCheck = await pool.query(
+      "SELECT id FROM conversations WHERE id = $1",
+      [oldConvId]
+    );
+    expect(convCheck.rowCount).toBe(0);
+
+    const msgCheck = await pool.query(
+      "SELECT id FROM messages WHERE conversation_id = $1",
+      [oldConvId]
+    );
+    expect(msgCheck.rowCount).toBe(0);
+
+    const partCheck = await pool.query(
+      "SELECT id FROM conversation_participants WHERE conversation_id = $1",
+      [oldConvId]
+    );
+    expect(partCheck.rowCount).toBe(0);
+
+    // E2EE device keys remain intact for both users
+    const devicesCheck = await pool.query(
+      "SELECT user_id, device_id FROM user_devices WHERE user_id = ANY($1::uuid[])",
+      [[userA.id, userC.id]]
+    );
+    expect(devicesCheck.rowCount).toBeGreaterThanOrEqual(2);
 
     // Relationship remains accepted in DB
     const pairKey = [userA.id, userC.id].sort().join(":");
@@ -178,7 +209,7 @@ describe("Delete Conversation (per-user history cleanup & persistent relationshi
     expect(restart.body.data.relationshipStatus).toBe("accepted");
     expect(restart.body.data.requestStatus).toBe("accepted");
 
-    // New conversation starts fresh with 0 messages for A and unrestricted sending
+    // New conversation starts fresh with 0 messages for both participants and E2EE sending works
     const msgsNewA = await request(app)
       .get(`/api/conversations/${restart.body.data.id}/messages`)
       .set("Cookie", userA.cookieHeader);
@@ -237,5 +268,50 @@ describe("Delete Conversation (per-user history cleanup & persistent relationshi
       .set("x-csrf-token", userA.csrf)
       .send({ pinned: true });
     expect(pin.status).toBe(200);
+  });
+
+  it("concurrent 1-to-1 deletion and message send leaves no orphaned messages or conversation records", async () => {
+    const conv = await request(app)
+      .post("/api/conversations")
+      .set("Cookie", userA.cookieHeader)
+      .set("x-csrf-token", userA.csrf)
+      .send({ participantId: userB.id });
+    const conversationId = conv.body.data.id as string;
+
+    const [delRes, sendRes] = await Promise.all([
+      request(app)
+        .delete(`/api/conversations/${conversationId}/for-me`)
+        .set("Cookie", userA.cookieHeader)
+        .set("x-csrf-token", userA.csrf),
+      request(app)
+        .post(`/api/conversations/${conversationId}/messages`)
+        .set("Cookie", userB.cookieHeader)
+        .set("x-csrf-token", userB.csrf)
+        .send({
+          content: "[Encrypted message]",
+          isEncrypted: true,
+          encryptionVersion: 1,
+          senderDeviceId: 201,
+          encryptedEnvelopes: [
+            { recipientUserId: userA.id, recipientDeviceId: 101, type: 3, body: "enc-race-a" },
+            { recipientUserId: userB.id, recipientDeviceId: 201, type: 9, body: "enc-race-b" },
+          ],
+        }),
+    ]);
+
+    expect(delRes.status).toBe(200);
+    expect([201, 403, 404]).toContain(sendRes.status);
+
+    const convCheck = await pool.query(
+      "SELECT id FROM conversations WHERE id = $1",
+      [conversationId]
+    );
+    expect(convCheck.rowCount).toBe(0);
+
+    const msgCheck = await pool.query(
+      "SELECT id FROM messages WHERE conversation_id = $1",
+      [conversationId]
+    );
+    expect(msgCheck.rowCount).toBe(0);
   });
 });

@@ -246,6 +246,7 @@ describe("Cross-device video status preview thumbnails", () => {
       .mockResolvedValueOnce({ rows: [{ id: "user-a" }] }) // SELECT id FROM users FOR UPDATE
       .mockResolvedValueOnce({ rows: [{ count: 0 }] }) // daily limit count
       .mockResolvedValueOnce({ rows: [{ id: "status-new" }] }) // INSERT INTO user_statuses
+      .mockResolvedValueOnce({ rows: [] }) // UPDATE users SET recent_post_timestamps
       .mockResolvedValueOnce({
         rows: [
           {

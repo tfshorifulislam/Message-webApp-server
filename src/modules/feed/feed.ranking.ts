@@ -463,8 +463,8 @@ export function applyRefreshSessionRanking<T extends DiversifiableEntry>(
 /* Topic extraction & matching                                         */
 /*                                                                     */
 /* Statuses have no tag/topic columns. Topics are derived from the     */
-/* fields that already exist: post type, attached music genre/mood/    */
-/* language, hashtags and keywords in the text body.                   */
+/* fields that already exist: post type, hashtags, and keywords in     */
+/* the text body.                                                      */
 /* ------------------------------------------------------------------ */
 
 export function normalizeTopic(raw: string): string {
@@ -560,7 +560,7 @@ export function topicMatchesInterest(topics: ExtractedTopics, interest: string):
   if (topics.phrases.has(interest) || topics.tokens.has(interest)) {
     return true;
   }
-  // Multi-word interests (e.g. a music genre) match as phrases in the text.
+  // Multi-word interests match as phrases in the text.
   if (interest.includes(" ") && topics.text.includes(interest)) {
     return true;
   }
@@ -582,7 +582,7 @@ export function topicTermSet(topics: ExtractedTopics): Set<string> {
 const TYPE_TOPIC_TOKENS = new Set(["text", "image", "video", "audio"]);
 
 /**
- * Terms learned from a liked post: music phrases and hashtags.
+ * Terms learned from a liked post: multi-word phrases and hashtags.
  * Bare post-type tokens and plain words are excluded — they are too
  * generic to signal a topical interest.
  */
@@ -635,8 +635,8 @@ const LEARNED_TERM_STOPWORDS = new Set([
 ]);
 
 /**
- * Weighted terms learned from one engaged-with status: music phrases and
- * hashtags are the strongest topical signals (factor 1); plain content
+ * Weighted terms learned from one engaged-with status: multi-word phrases
+ * and hashtags are the strongest topical signals (factor 1); plain content
  * words (length >= 3, not stopwords, not bare post types) also carry
  * interest signal at half weight, so e.g. frequently engaging with
  * technology posts can surface more technology posts even without

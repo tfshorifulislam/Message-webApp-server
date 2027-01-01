@@ -29,6 +29,8 @@ export const REQUIRED_TABLES = [
   "spaces",
   "space_memberships",
   "user_statuses",
+  "hashtags",
+  "status_hashtags",
   "status_reactions",
   "user_follows",
   "user_follow_weekly_quotas",
@@ -100,6 +102,7 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
           CHECK (role IN ('admin', 'member')),
         is_verified BOOLEAN NOT NULL DEFAULT FALSE,
         verified_until TIMESTAMPTZ,
+        recent_post_timestamps TIMESTAMPTZ[] NOT NULL DEFAULT '{}'::timestamptz[],
         last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -113,6 +116,8 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ADD COLUMN IF NOT EXISTS is_verified BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE users
         ADD COLUMN IF NOT EXISTS verified_until TIMESTAMPTZ;
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS recent_post_timestamps TIMESTAMPTZ[] NOT NULL DEFAULT '{}'::timestamptz[];
       ALTER TABLE users
         ADD COLUMN IF NOT EXISTS post_edit_date DATE;
       ALTER TABLE users
@@ -133,6 +138,12 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         ON users (verified_until);
       CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
       CREATE INDEX IF NOT EXISTS idx_users_name_lower ON users (LOWER(name));
+      CREATE INDEX IF NOT EXISTS idx_users_username_lower_pattern
+        ON users (LOWER(username) text_pattern_ops)
+        WHERE is_active = TRUE;
+      CREATE INDEX IF NOT EXISTS idx_users_name_lower_pattern
+        ON users (LOWER(name) text_pattern_ops)
+        WHERE is_active = TRUE;
     `,
   },
   {
@@ -284,6 +295,9 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       END $$;
       CREATE INDEX IF NOT EXISTS idx_conversation_participants_user_id ON conversation_participants (user_id);
       CREATE INDEX IF NOT EXISTS idx_conversation_participants_role ON conversation_participants (conversation_id, role);
+      CREATE INDEX IF NOT EXISTS idx_conversation_participants_hidden
+        ON conversation_participants (conversation_id, user_id)
+        WHERE is_hidden = TRUE;
     `,
   },
   {
@@ -337,6 +351,12 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         CHECK (message_type IN ('text', 'image', 'file', 'voice', 'system'));
       CREATE INDEX IF NOT EXISTS idx_messages_conversation_created_id ON messages (conversation_id, created_at DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages (sender_id);
+      CREATE INDEX IF NOT EXISTS idx_messages_conversation_pinned
+        ON messages (conversation_id, pinned_at DESC)
+        WHERE is_pinned = TRUE AND deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_messages_expires_at
+        ON messages (expires_at)
+        WHERE expires_at IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_message_unique
         ON messages (conversation_id, sender_id, client_message_id)
         WHERE client_message_id IS NOT NULL;
@@ -353,6 +373,8 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (message_id, user_id, emoji)
       );
+      CREATE INDEX IF NOT EXISTS idx_message_reactions_message_emoji
+        ON message_reactions (message_id, emoji);
     `,
   },
   {
@@ -423,7 +445,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (user_id, token)
       );
-      CREATE INDEX IF NOT EXISTS idx_device_push_tokens_user_id ON device_push_tokens (user_id);
     `,
   },
   {
@@ -486,7 +507,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         UNIQUE (message_id, user_id)
       );
       CREATE INDEX IF NOT EXISTS idx_message_statuses_user_status ON message_statuses (user_id, status);
-      CREATE INDEX IF NOT EXISTS idx_message_statuses_message_id ON message_statuses (message_id);
     `,
   },
   {
@@ -581,7 +601,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         image_url TEXT,
         image_mime_type VARCHAR(120),
         image_byte_size INTEGER,
-        image_data BYTEA,
         visibility VARCHAR(20) NOT NULL DEFAULT 'public' CHECK (visibility = 'public'),
         expires_at TIMESTAMPTZ DEFAULT NULL,
         comment_count INTEGER NOT NULL DEFAULT 0 CHECK (comment_count >= 0),
@@ -639,6 +658,35 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       CREATE INDEX IF NOT EXISTS idx_user_statuses_space_created
         ON user_statuses (space_id, created_at DESC)
         WHERE space_id IS NOT NULL AND deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_user_statuses_text_fts
+        ON user_statuses USING GIN (to_tsvector('simple', COALESCE(text_content, '')))
+        WHERE deleted_at IS NULL AND visibility = 'public';
+    `,
+  },
+  {
+    table: "hashtags",
+    sql: `
+      CREATE TABLE IF NOT EXISTS hashtags (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        name TEXT NOT NULL UNIQUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT hashtags_name_lowercase_chk CHECK (name = LOWER(name) AND LENGTH(name) BETWEEN 1 AND 64)
+      );
+      CREATE INDEX IF NOT EXISTS idx_hashtags_name_pattern
+        ON hashtags (name text_pattern_ops);
+    `,
+  },
+  {
+    table: "status_hashtags",
+    sql: `
+      CREATE TABLE IF NOT EXISTS status_hashtags (
+        status_id UUID NOT NULL REFERENCES user_statuses(id) ON DELETE CASCADE,
+        hashtag_id UUID NOT NULL REFERENCES hashtags(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (status_id, hashtag_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_status_hashtags_hashtag_id
+        ON status_hashtags (hashtag_id, status_id);
     `,
   },
   {
@@ -652,7 +700,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (status_id, user_id)
       );
-      CREATE INDEX IF NOT EXISTS idx_status_reactions_status_id ON status_reactions (status_id);
       CREATE INDEX IF NOT EXISTS idx_status_reactions_user_created ON status_reactions (user_id, created_at DESC);
     `,
   },
@@ -760,6 +807,9 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         WHERE parent_comment_id IS NULL;
       CREATE INDEX IF NOT EXISTS idx_post_comments_user_created
         ON post_comments (user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_post_comments_audio_type
+        ON post_comments (post_id, created_at, id)
+        WHERE type = 'audio' AND deleted_at IS NULL;
     `,
   },
   {
@@ -870,8 +920,6 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (poll_id, user_id)
       );
-      CREATE INDEX IF NOT EXISTS idx_poll_votes_poll_id
-        ON poll_votes (poll_id);
       CREATE INDEX IF NOT EXISTS idx_poll_votes_option_id
         ON poll_votes (option_id);
       CREATE INDEX IF NOT EXISTS idx_poll_votes_user_id

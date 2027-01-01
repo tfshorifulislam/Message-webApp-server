@@ -11,9 +11,11 @@ import {
     uploadImage as uploadImageToB2
 } from "../../services/b2";
 import { getSocketIO } from "../../sockets/io";
+import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { AppError } from "../../utils/app-error";
 import { convertToLosslessWebp } from "../../utils/webp-lossless";
 import { MEDIA_TOKEN_TTL_SECONDS, signMediaToken } from "../../utils/jwt";
+import { refundLiveCampaignsForPost } from "../ads/ads-refund.helper";
 import { assertConversationParticipant } from "../conversations/conversations.service";
 import {
     createSignedAudioStatusUploadAuth,
@@ -511,7 +513,7 @@ export async function applyPendingLoveOverlay<
  * deleted by their owner. No automatic 24-hour expiry or expiry filtering
  * is applied.
  */
-const MAX_DAILY_POSTS = 3;
+const MAX_DAILY_POSTS = 10;
 
 const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -528,24 +530,84 @@ async function assertDailyPostLimitNotReached(
   userId: string
 ): Promise<void> {
   // Serialize concurrent post creations for the same user.
-  await client.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+  const userRes = await client.query<{
+    id: string;
+    db_now?: Date | string;
+    recent_post_timestamps?: Array<Date | string> | null;
+  }>(
+    `SELECT id, NOW() AS db_now, recent_post_timestamps FROM users WHERE id = $1 FOR UPDATE`,
+    [userId]
+  );
 
-  const countRes = await client.query<{ count: number }>(
-    `SELECT COUNT(*)::int AS count
+  const rawTimestamps = userRes?.rows?.[0]?.recent_post_timestamps;
+  if (Array.isArray(rawTimestamps)) {
+    const dbNowRaw = userRes?.rows?.[0]?.db_now;
+    const dbNowMs = dbNowRaw ? new Date(dbNowRaw).getTime() : NaN;
+    const nowMs = Number.isFinite(dbNowMs) ? dbNowMs : Date.now();
+    const cutoffMs = nowMs - DAY_MS;
+    const activeMs = rawTimestamps
+      .map((ts) => new Date(ts).getTime())
+      .filter((ms) => Number.isFinite(ms) && ms > cutoffMs);
+
+    if (activeMs.length >= MAX_DAILY_POSTS) {
+      const oldestMs = Math.min(...activeMs);
+      const nextAvailableAt = new Date(oldestMs + DAY_MS).toISOString();
+      throw new AppError(
+        "Daily posting limit of 10 posts reached. You can post again tomorrow.",
+        429,
+        "DAILY_POST_LIMIT_REACHED",
+        { nextAvailableAt }
+      );
+    }
+    return;
+  }
+
+  // Fallback for unit-test mocks that do not return `recent_post_timestamps`
+  const countRes = await client.query<{
+    count: number;
+    oldest_created_at: Date | string | null;
+  }>(
+    `SELECT COUNT(*)::int AS count,
+            MIN(created_at) AS oldest_created_at
      FROM user_statuses
      WHERE user_id = $1
-       AND (created_at AT TIME ZONE 'Asia/Dhaka')::date = (NOW() AT TIME ZONE 'Asia/Dhaka')::date`,
+       AND created_at > NOW() - INTERVAL '24 hours'`,
     [userId]
   );
 
   if ((countRes.rows[0]?.count ?? 0) >= MAX_DAILY_POSTS) {
+    const oldest = countRes.rows[0]?.oldest_created_at;
+    const oldestMs = oldest ? new Date(oldest).getTime() : NaN;
+    const nextAvailableAt = Number.isFinite(oldestMs)
+      ? new Date(oldestMs + DAY_MS).toISOString()
+      : new Date(Date.now() + DAY_MS).toISOString();
     throw new AppError(
-      "Daily posting limit of 3 posts reached. You can post again tomorrow.",
+      "Daily posting limit of 10 posts reached. You can post again tomorrow.",
       429,
       "DAILY_POST_LIMIT_REACHED",
-      { nextAvailableAt: getNextDhakaMidnightIso() }
+      { nextAvailableAt }
     );
   }
+}
+
+async function recordRecentPostTimestamp(
+  client: PoolClient,
+  userId: string
+): Promise<void> {
+  await client.query(
+    `UPDATE users
+     SET recent_post_timestamps = array_append(
+       COALESCE(
+         (SELECT array_agg(t)
+          FROM unnest(recent_post_timestamps) AS t
+          WHERE t > NOW() - INTERVAL '24 hours'),
+         '{}'::timestamptz[]
+       ),
+       NOW()
+     )
+     WHERE id = $1`,
+    [userId]
+  );
 }
 
 export async function createTextStatus(
@@ -587,6 +649,7 @@ export async function createTextStatus(
         spaceId,
       ]
     );
+    await recordRecentPostTimestamp(client, userId);
     await syncStatusHashtags(client, res.rows[0].id, trimmed);
     const createdMentions = await syncPostMentions(
       client,
@@ -703,6 +766,7 @@ export async function createImageStatus(
           spaceId,
         ]
       );
+      await recordRecentPostTimestamp(client, userId);
       await syncStatusHashtags(client, res.rows[0].id, caption ?? "");
       const createdMentions = caption
         ? await syncPostMentions(client, res.rows[0].id, caption, userId, {
@@ -1126,31 +1190,86 @@ export async function deleteOwnStatus(
     );
   }
 
-  await withTransaction(async (client) => {
+  const voiceCommentAudioKeys = await withTransaction(async (client) => {
+    // Lock the status row first so concurrent ad campaign creation serializes
+    // with deletion in consistent lock order (user_statuses -> ad_campaigns).
+    await client.query<{ id: string }>(
+      `SELECT id
+       FROM user_statuses
+       WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL
+       FOR UPDATE`,
+      [statusId, userId]
+    );
+
+    const voiceCommentsRes = await client.query<{ audio_public_id: string }>(
+      `SELECT audio_public_id
+       FROM post_comments
+       WHERE post_id = $1 AND type = 'audio' AND audio_public_id IS NOT NULL`,
+      [statusId]
+    );
+
     await client.query(
-      `UPDATE user_statuses
-       SET deleted_at = NOW()
+      `DELETE FROM notifications
+       WHERE status_id = $1
+          OR comment_id IN (SELECT id FROM post_comments WHERE post_id = $1)`,
+      [statusId]
+    );
+
+    await refundLiveCampaignsForPost(client, statusId);
+
+    const deletedRes = await client.query(
+      `DELETE FROM user_statuses
        WHERE id = $1 AND user_id = $2`,
       [statusId, userId]
     );
-    await client.query(`DELETE FROM status_hashtags WHERE status_id = $1`, [
-      statusId,
-    ]);
+
+    if (
+      deletedRes &&
+      typeof deletedRes.rowCount === "number" &&
+      deletedRes.rowCount === 0
+    ) {
+      throw new AppError("Status not found", 404, "STATUS_NOT_FOUND");
+    }
+
+    return voiceCommentsRes.rows
+      .map((r) => r.audio_public_id)
+      .filter((k): k is string => Boolean(k));
   });
 
   messageBatcher.markStatusDeleted(statusId);
   messageBatcher.removeLoveForStatus(statusId);
 
+  for (const audioKey of voiceCommentAudioKeys) {
+    if (isB2Configured()) {
+      void deleteB2File(audioKey).catch((err) => {
+        console.error("[Statuses] Failed to delete B2 voice comment audio:", {
+          key: audioKey,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
+  }
+
   if (row.image_public_id) {
     if (row.image_public_id.startsWith("qmeet/statuses/")) {
-      void deleteB2File(row.image_public_id).catch(() => {});
+      void deleteB2File(row.image_public_id).catch((err) => {
+        console.error("[Statuses] Failed to delete B2 image:", {
+          key: row.image_public_id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     } else {
       void deleteCloudinaryAsset(row.image_public_id, "image", "upload");
     }
   }
   if (row.video_public_id) {
     if (row.video_public_id.startsWith("qmeet/statuses/")) {
-      void deleteB2File(row.video_public_id).catch(() => {});
+      void deleteB2File(row.video_public_id).catch((err) => {
+        console.error("[Statuses] Failed to delete B2 video:", {
+          key: row.video_public_id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     } else {
       void deleteCloudinaryAsset(row.video_public_id, "video", "upload");
     }
@@ -1159,11 +1278,21 @@ export async function deleteOwnStatus(
     row.video_preview_public_id &&
     row.video_preview_public_id.startsWith("qmeet/statuses/")
   ) {
-    void deleteB2File(row.video_preview_public_id).catch(() => {});
+    void deleteB2File(row.video_preview_public_id).catch((err) => {
+      console.error("[Statuses] Failed to delete B2 video preview:", {
+        key: row.video_preview_public_id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
   }
   if (row.audio_public_id) {
     if (row.audio_public_id.startsWith("qmeet/statuses/")) {
-      void deleteB2File(row.audio_public_id).catch(() => {});
+      void deleteB2File(row.audio_public_id).catch((err) => {
+        console.error("[Statuses] Failed to delete B2 audio:", {
+          key: row.audio_public_id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     } else {
       void deleteCloudinaryAsset(row.audio_public_id, "video", "upload");
     }
@@ -1568,6 +1697,7 @@ export async function createVideoStatus(
         ]
       );
 
+      await recordRecentPostTimestamp(client, userId);
       await syncStatusHashtags(client, inserted.rows[0].id, caption ?? "");
       const createdMentions = caption
         ? await syncPostMentions(
@@ -1789,6 +1919,7 @@ export async function createAudioStatus(
         ]
       );
 
+      await recordRecentPostTimestamp(client, userId);
       await syncStatusHashtags(client, inserted.rows[0].id, caption ?? "");
       const createdMentions = caption
         ? await syncPostMentions(
@@ -1828,9 +1959,11 @@ export async function sharePublicStatus(
   const status = await getStatusById(statusId, requesterId);
 
   const uniqueTargets = Array.from(new Set(conversationIds));
-  for (const targetConvId of uniqueTargets) {
-    await assertConversationParticipant(targetConvId, requesterId);
-  }
+  await Promise.all(
+    uniqueTargets.map((targetConvId) =>
+      assertConversationParticipant(targetConvId, requesterId)
+    )
+  );
 
   return {
     status,
@@ -1936,7 +2069,7 @@ export async function toggleStatusLoveReaction(
           const targetRooms = Array.from(
             new Set([`user:${status.userId}`, `user:${userId}`, `status:${statusId}`])
           );
-          io.to(targetRooms).emit("status:reaction:updated", {
+          io.to(targetRooms).emit(SOCKET_EVENTS.STATUS_REACTION_UPDATED, {
             statusId,
             reactionCount,
             userId,
@@ -1945,7 +2078,7 @@ export async function toggleStatusLoveReaction(
         }
 
         if (createdNotification) {
-          getSocketIO()?.to(`user:${status.userId}`).emit("notification:new", {
+          getSocketIO()?.to(`user:${status.userId}`).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
             id: createdNotification.id,
             type: "status_like",
             actorId: userId,

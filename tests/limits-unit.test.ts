@@ -9,23 +9,12 @@ interface PostRow {
   created_at: Date;
 }
 
-interface FriendshipRequestRow {
-  id: string;
-  sender_id: string;
-  recipient_id: string;
-  status: "pending" | "accepted" | "rejected" | "cancelled";
-  created_at: Date;
-  updated_at: Date;
-  responded_at: Date | null;
-  recipient_read_at: Date | null;
-}
-
 const state = {
   now: new Date("2026-12-16T10:00:00.000Z"), // 16:00 Asia/Dhaka
   posts: [] as PostRow[],
   editQuotaByUser: new Map<string, { date: string | null; count: number }>(),
-  requests: [] as FriendshipRequestRow[],
   users: new Set<string>(["user-1", "user-2", "user-3"]),
+  recentPostTimestamps: new Map<string, Date[]>(),
   locks: new Map<string, Promise<void>>(),
 };
 
@@ -144,8 +133,32 @@ async function executeSql(sql: string, params: unknown[] = []) {
     return { rows: [], rowCount: post ? 1 : 0 };
   }
 
-  if (normalized.startsWith("SELECT id FROM users WHERE id = $1 FOR UPDATE")) {
-    return { rows: [{ id: params[0] }], rowCount: 1 };
+  if (
+    normalized.startsWith("SELECT id, NOW() AS db_now, recent_post_timestamps FROM users WHERE id = $1 FOR UPDATE") ||
+    normalized.startsWith("SELECT id, recent_post_timestamps FROM users WHERE id = $1 FOR UPDATE") ||
+    normalized.startsWith("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+  ) {
+    const userId = params[0] as string;
+    return {
+      rows: [
+        {
+          id: userId,
+          db_now: state.now,
+          recent_post_timestamps: state.recentPostTimestamps.get(userId) ?? [],
+        },
+      ],
+      rowCount: 1,
+    };
+  }
+
+  if (normalized.startsWith("UPDATE users SET recent_post_timestamps")) {
+    const userId = params[0] as string;
+    const cutoffMs = state.now.getTime() - 24 * 60 * 60 * 1000;
+    const prev = state.recentPostTimestamps.get(userId) ?? [];
+    const pruned = prev.filter((d) => d.getTime() > cutoffMs);
+    pruned.push(new Date(state.now.getTime()));
+    state.recentPostTimestamps.set(userId, pruned);
+    return { rows: [], rowCount: 1 };
   }
 
   if (
@@ -159,13 +172,20 @@ async function executeSql(sql: string, params: unknown[] = []) {
     };
   }
 
-  if (normalized.startsWith("SELECT COUNT(*)::int AS count FROM user_statuses")) {
+  if (normalized.startsWith("SELECT COUNT(*)::int AS count")) {
     const userId = params[0] as string;
-    const todayDhaka = toDhakaDateString(state.now);
-    const count = state.posts.filter(
-      (p) => p.user_id === userId && toDhakaDateString(p.created_at) === todayDhaka
-    ).length;
-    return { rows: [{ count }], rowCount: 1 };
+    const cutoffMs = state.now.getTime() - 24 * 60 * 60 * 1000;
+    const recent = state.posts.filter(
+      (p) => p.user_id === userId && p.created_at.getTime() > cutoffMs
+    );
+    const oldest = recent.reduce<Date | null>(
+      (min, p) => (!min || p.created_at < min ? p.created_at : min),
+      null
+    );
+    return {
+      rows: [{ count: recent.length, oldest_created_at: oldest }],
+      rowCount: 1,
+    };
   }
 
   if (normalized.startsWith("INSERT INTO user_statuses")) {
@@ -185,6 +205,17 @@ async function executeSql(sql: string, params: unknown[] = []) {
       created_at: new Date(state.now.getTime()),
     });
     return { rows: [{ id }], rowCount: 1 };
+  }
+
+  if (normalized.startsWith("DELETE FROM user_statuses WHERE id = $1 AND user_id = $2")) {
+    const id = params[0] as string;
+    const userId = params[1] as string;
+    const idx = state.posts.findIndex((p) => p.id === id && p.user_id === userId);
+    if (idx !== -1) {
+      state.posts.splice(idx, 1);
+      return { rows: [], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
   }
 
   if (normalized.includes("FROM user_statuses s")) {
@@ -218,116 +249,11 @@ async function executeSql(sql: string, params: unknown[] = []) {
               love_count: 0,
               liked_by_me: false,
               comment_count: 0,
-              music_track_id: null,
-              music_start_seconds: null,
-              music_end_seconds: null,
-              music_title: null,
-              music_artist: null,
-              music_audio_url: null,
-              music_cover_image_url: null,
-              music_duration_seconds: null,
             },
           ]
         : [],
       rowCount: post ? 1 : 0,
     };
-  }
-
-  if (normalized.includes("AS already_friends") && normalized.includes("AS has_pending")) {
-    const senderId = params[0] as string;
-    const recipientId = params[1] as string;
-    const hasPending = state.requests.some(
-      (r) =>
-        r.status === "pending" &&
-        ((r.sender_id === senderId && r.recipient_id === recipientId) ||
-          (r.sender_id === recipientId && r.recipient_id === senderId))
-    );
-    return {
-      rows: [{ already_friends: false, has_pending: hasPending }],
-      rowCount: 1,
-    };
-  }
-
-  if (normalized.includes("FROM friendship_requests") && normalized.includes("COUNT(*)")) {
-    const senderId = params[0] as string;
-    const sevenDaysAgo = state.now.getTime() - 7 * 24 * 60 * 60 * 1000;
-    const count = state.requests.filter(
-      (r) => r.sender_id === senderId && r.created_at.getTime() >= sevenDaysAgo
-    ).length;
-    return { rows: [{ count }], rowCount: 1 };
-  }
-
-  if (normalized.startsWith("INSERT INTO friendship_requests")) {
-    const senderId = params[0] as string;
-    const recipientId = params[1] as string;
-    const row: FriendshipRequestRow = {
-      id: `req-${state.requests.length + 1}`,
-      sender_id: senderId,
-      recipient_id: recipientId,
-      status: "pending",
-      created_at: new Date(state.now.getTime()),
-      updated_at: new Date(state.now.getTime()),
-      responded_at: null,
-      recipient_read_at: null,
-    };
-    state.requests.push(row);
-    return { rows: [row], rowCount: 1 };
-  }
-
-  if (normalized.includes("FROM friendship_requests WHERE id = $1 FOR UPDATE")) {
-    const requestId = params[0] as string;
-    const req = state.requests.find((r) => r.id === requestId);
-    return { rows: req ? [req] : [], rowCount: req ? 1 : 0 };
-  }
-
-  if (
-    normalized.includes("FROM friendship_requests") &&
-    normalized.includes("status = 'cancelled'")
-  ) {
-    const senderId = params[0] as string;
-    const sevenDaysAgo = state.now.getTime() - 7 * 24 * 60 * 60 * 1000;
-    const recent = state.requests
-      .filter(
-        (r) =>
-          r.sender_id === senderId &&
-          r.status === "cancelled" &&
-          r.responded_at !== null &&
-          r.responded_at.getTime() > sevenDaysAgo
-      )
-      .sort((a, b) => b.responded_at!.getTime() - a.responded_at!.getTime())[0];
-    if (!recent || !recent.responded_at) {
-      return { rows: [], rowCount: 0 };
-    }
-    const nextAvailableAt = new Date(
-      recent.responded_at.getTime() + 7 * 24 * 60 * 60 * 1000
-    );
-    const retryAfterSeconds = Math.max(
-      1,
-      Math.ceil((nextAvailableAt.getTime() - state.now.getTime()) / 1000)
-    );
-    return {
-      rows: [
-        {
-          responded_at: recent.responded_at,
-          next_available_at: nextAvailableAt,
-          retry_after_seconds: retryAfterSeconds,
-        },
-      ],
-      rowCount: 1,
-    };
-  }
-
-  if (normalized.startsWith("UPDATE friendship_requests SET status = 'cancelled'")) {
-    const requestId = params[0] as string;
-    const actorId = params[1] as string;
-    const req = state.requests.find(
-      (r) => r.id === requestId && r.sender_id === actorId && r.status === "pending"
-    );
-    if (!req) return { rows: [], rowCount: 0 };
-    req.status = "cancelled";
-    req.responded_at = new Date(state.now.getTime());
-    req.updated_at = new Date(state.now.getTime());
-    return { rows: [req], rowCount: 1 };
   }
 
   return { rows: [], rowCount: 0 };
@@ -356,6 +282,16 @@ vi.mock("../src/config", () => ({
   },
 }));
 
+vi.mock("../src/utils/webp-lossless", () => ({
+  convertToLosslessWebp: vi.fn(async (buf: Buffer) => ({
+    buffer: buf,
+    mimeType: "image/webp",
+    byteSize: buf.length,
+    width: 1,
+    height: 1,
+  })),
+}));
+
 vi.mock("../src/services/b2", () => ({
   isB2Configured: () => true,
   deleteFile: vi.fn(async () => ({ deleted: true })),
@@ -375,48 +311,83 @@ import {
   editOwnStatusCaption,
 } from "../src/modules/statuses/statuses.service";
 
-describe("Daily Post Limit (max 3 per Bangladesh calendar day)", () => {
+describe("Rolling 24-Hour Post Limit (max 10 per rolling 24 hours)", () => {
   beforeEach(() => {
     state.now = new Date("2026-12-16T10:00:00.000Z"); // 16:00 Asia/Dhaka
     state.posts = [];
+    state.recentPostTimestamps.clear();
   });
 
-  it("allows 3 posts across mixed types and rejects the 4th with exact message", async () => {
+  it("allows 10 posts across mixed types and rejects the 11th with exact message", async () => {
     await createImageStatus("user-1", {
       fileBuffer: Buffer.from("img"),
       fileName: "img-0.png",
       mimeType: "image/png",
       caption: "Image caption 0",
     });
-    await createTextStatus("user-1", { textContent: "Text 1" });
-    await createTextStatus("user-1", { textContent: "Text 2" });
+    for (let i = 1; i <= 9; i++) {
+      await createTextStatus("user-1", { textContent: `Text ${i}` });
+    }
 
     await expect(
-      createTextStatus("user-1", { textContent: "4th post" })
+      createTextStatus("user-1", { textContent: "11th post" })
     ).rejects.toMatchObject({
-      message: "Daily posting limit of 3 posts reached. You can post again tomorrow.",
+      message: "Daily posting limit of 10 posts reached. You can post again tomorrow.",
       statusCode: 429,
       code: "DAILY_POST_LIMIT_REACHED",
     });
   });
 
-  it("resets the limit at 12:00 AM Bangladesh time (Asia/Dhaka)", async () => {
-    for (let i = 0; i < 3; i++) {
+  it("enforces a rolling 24-hour window (stays blocked across midnight until 24h elapse, then frees slots)", async () => {
+    for (let i = 0; i < 10; i++) {
       await createTextStatus("user-1", { textContent: `Post ${i}` });
     }
     await expect(
-      createTextStatus("user-1", { textContent: "4th" })
+      createTextStatus("user-1", { textContent: "11th" })
     ).rejects.toMatchObject({
-      message: "Daily posting limit of 3 posts reached. You can post again tomorrow.",
+      message: "Daily posting limit of 10 posts reached. You can post again tomorrow.",
       statusCode: 429,
     });
 
-    // Advance to 18:01 UTC = 00:01 Asia/Dhaka next day
+    // Advance to 18:01 UTC = 00:01 Asia/Dhaka next day (only 8h1m elapsed): still blocked!
     state.now = new Date("2026-12-16T18:01:00.000Z");
-    const nextDayPost = await createTextStatus("user-1", {
-      textContent: "Next day post",
+    await expect(
+      createTextStatus("user-1", { textContent: "Still within 24h" })
+    ).rejects.toMatchObject({
+      statusCode: 429,
+      code: "DAILY_POST_LIMIT_REACHED",
     });
-    expect(nextDayPost.id).toBeDefined();
+
+    // Advance past 24 hours from the initial posts (2026-12-17T10:00:01Z): slot opens!
+    state.now = new Date("2026-12-17T10:00:01.000Z");
+    const nextPost = await createTextStatus("user-1", {
+      textContent: "After 24h rolling window",
+    });
+    expect(nextPost.id).toBeDefined();
+  });
+
+  it("prevents bypassing the 10-post rolling 24h limit by deleting posts", async () => {
+    const createdIds: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const created = await createTextStatus("user-1", {
+        textContent: `Post ${i}`,
+      });
+      createdIds.push(created.id);
+    }
+
+    // Delete 5 posts (physically removed from user_statuses)
+    for (let i = 0; i < 5; i++) {
+      await deleteOwnStatus(createdIds[i], "user-1");
+    }
+    expect(state.posts).toHaveLength(5);
+
+    // 11th post within 24h must still be rejected
+    await expect(
+      createTextStatus("user-1", { textContent: "Bypass attempt" })
+    ).rejects.toMatchObject({
+      statusCode: 429,
+      code: "DAILY_POST_LIMIT_REACHED",
+    });
   });
 
   it("does not consume quota on failed post creation", async () => {
@@ -424,22 +395,22 @@ describe("Daily Post Limit (max 3 per Bangladesh calendar day)", () => {
       createTextStatus("user-1", { textContent: "   " })
     ).rejects.toMatchObject({ code: "EMPTY_STATUS_TEXT" });
 
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 10; i++) {
       await createTextStatus("user-1", { textContent: `Post ${i}` });
     }
-    expect(state.posts).toHaveLength(3);
+    expect(state.posts).toHaveLength(10);
   });
 
-  it("prevents concurrent requests from exceeding 3 successful posts", async () => {
+  it("prevents concurrent requests from exceeding 10 successful posts", async () => {
     const results = await Promise.allSettled(
-      Array.from({ length: 6 }, (_, i) =>
+      Array.from({ length: 14 }, (_, i) =>
         createTextStatus("user-1", { textContent: `Concurrent ${i}` })
       )
     );
     const fulfilled = results.filter((r) => r.status === "fulfilled");
     const rejected = results.filter((r) => r.status === "rejected");
-    expect(fulfilled).toHaveLength(3);
-    expect(rejected).toHaveLength(3);
+    expect(fulfilled).toHaveLength(10);
+    expect(rejected).toHaveLength(4);
   });
 });
 
@@ -447,6 +418,7 @@ describe("Daily Post Edit Limit (max 5 per Bangladesh calendar day)", () => {
   beforeEach(() => {
     state.now = new Date("2026-12-16T10:00:00.000Z"); // 16:00 Asia/Dhaka
     state.posts = [];
+    state.recentPostTimestamps.clear();
     state.editQuotaByUser.clear();
   });
 

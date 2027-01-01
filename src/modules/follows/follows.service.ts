@@ -1,5 +1,6 @@
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
+import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { AppError } from "../../utils/app-error";
 import { sendPushToUsers } from "../notifications/push.service";
 import { buildPairKey } from "../relationships/relationships.queries";
@@ -256,7 +257,7 @@ export async function followUser(
 
   if (outcome.notification) {
     const io = getSocketIO();
-    io?.to(`user:${targetUserId}`).emit("notification:new", {
+    io?.to(`user:${targetUserId}`).emit(SOCKET_EVENTS.NOTIFICATION_NEW, {
       id: outcome.notification.id,
       type: outcome.notification.type,
       actorId: followerId,

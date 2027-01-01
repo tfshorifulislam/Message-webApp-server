@@ -60,37 +60,37 @@ export async function getDashboardInsights(
   userId: string,
   period: DashboardPeriod
 ): Promise<DashboardInsights> {
-  const [viewsRes, followersRes, userRes] = await Promise.all([
-    query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count
-       FROM feed_impressions fi
-       JOIN user_statuses s ON s.id = fi.status_id
-       WHERE s.user_id = $1
-         AND fi.user_id <> $1
-         AND fi.impressed_at >= $2
-         AND fi.impressed_at < $3`,
-      [userId, period.from, period.to]
-    ),
-    query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count
-       FROM user_follows uf
-       WHERE uf.following_id = $1
-         AND uf.created_at >= $2
-         AND uf.created_at < $3`,
-      [userId, period.from, period.to]
-    ),
-    query<{ verified_until: Date | null; expires_at: Date | null }>(
-      `SELECT u.verified_until, cs.expires_at
-       FROM users u
-       LEFT JOIN creator_subscriptions cs ON cs.user_id = u.id
-       WHERE u.id = $1`,
-      [userId]
-    ),
-  ]);
+  const res = await query<{
+    views_count: string;
+    followers_count: string;
+    verified_until: Date | null;
+    expires_at: Date | null;
+  }>(
+    `SELECT
+       (SELECT COUNT(*)::text
+        FROM feed_impressions fi
+        JOIN user_statuses s ON s.id = fi.status_id
+        WHERE s.user_id = $1
+          AND fi.user_id <> $1
+          AND fi.impressed_at >= $2
+          AND fi.impressed_at < $3) AS views_count,
+       (SELECT COUNT(*)::text
+        FROM user_follows uf
+        WHERE uf.following_id = $1
+          AND uf.created_at >= $2
+          AND uf.created_at < $3) AS followers_count,
+       u.verified_until,
+       cs.expires_at
+     FROM users u
+     LEFT JOIN creator_subscriptions cs ON cs.user_id = u.id
+     WHERE u.id = $1`,
+    [userId, period.from, period.to]
+  );
 
+  const row = res.rows[0];
   return {
-    views: Number(viewsRes.rows[0]?.count ?? 0),
-    newFollowers: Number(followersRes.rows[0]?.count ?? 0),
+    views: Number(row?.views_count ?? 0),
+    newFollowers: Number(row?.followers_count ?? 0),
     periodStart: period.from.toISOString(),
     periodEnd: period.to.toISOString(),
     // Effective verification only: the paid monthly subscription
@@ -98,7 +98,7 @@ export async function getDashboardInsights(
     // fallback), never the admin `is_verified` flag. Expired
     // subscriptions read as unverified on every request.
     verified: isVerifiedUntilActive(
-      userRes.rows[0]?.verified_until ?? userRes.rows[0]?.expires_at ?? null
+      row?.verified_until ?? row?.expires_at ?? null
     ),
   };
 }

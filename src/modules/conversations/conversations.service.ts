@@ -1,10 +1,16 @@
 import type { PoolClient } from "pg";
 import { query, withTransaction } from "../../config/database";
 import { getSocketIO } from "../../sockets/io";
+import { SOCKET_EVENTS } from "../../sockets/socket.constants";
 import { isUserOnline } from "../../sockets/presence";
 import { AppError } from "../../utils/app-error";
+import { deleteCloudinaryAsset } from "../messages/cloudinary.service";
 import { messageBatcher, QueuedMessageRecord } from "../messages/message-batcher";
-import { getBlockedUserIdsForUser } from "../relationships/relationships.queries";
+import { buildPairKey, getBlockedUserIdsForUser } from "../relationships/relationships.queries";
+import {
+  MAX_DISAPPEARING_TTL_SECONDS,
+  MIN_DISAPPEARING_TTL_SECONDS,
+} from "./conversations.validation";
 import {
   ConversationParticipantInfo,
   ConversationRole,
@@ -23,8 +29,13 @@ export function registerConversationCleanupHook(
   conversationCleanupHooks.add(hook);
 }
 
-function runConversationCleanupHooks(conversationId: string): void {
-  messageBatcher.removeConversationMessages(conversationId);
+function runConversationCleanupHooks(
+  conversationId: string
+): Array<{
+  cloudinaryPublicId: string;
+  cloudinaryResourceType: string | null;
+}> {
+  const queuedAttachments = messageBatcher.markConversationDeleted(conversationId);
   for (const hook of conversationCleanupHooks) {
     try {
       hook(conversationId);
@@ -32,17 +43,75 @@ function runConversationCleanupHooks(conversationId: string): void {
       // Ignore in-memory cleanup errors after DB commit
     }
   }
+  return queuedAttachments;
+}
+
+interface DeletedConversationResult {
+  participantIds: string[];
+  attachmentAssets: Array<{
+    cloudinaryPublicId: string;
+    cloudinaryResourceType: string | null;
+  }>;
+}
+
+function destroyConversationAttachmentAssets(
+  assets: Array<{
+    cloudinaryPublicId: string;
+    cloudinaryResourceType: string | null;
+  }>
+): void {
+  for (const asset of assets) {
+    const resourceType =
+      asset.cloudinaryResourceType === "video" ||
+      asset.cloudinaryResourceType === "image" ||
+      asset.cloudinaryResourceType === "raw"
+        ? asset.cloudinaryResourceType
+        : "raw";
+    void deleteCloudinaryAsset(
+      asset.cloudinaryPublicId,
+      resourceType,
+      "authenticated"
+    ).catch((err) => {
+      console.error("[Conversations] Failed to delete Cloudinary attachment:", {
+        publicId: asset.cloudinaryPublicId,
+        resourceType,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
 }
 
 async function permanentlyDeleteConversationRecords(
   client: PoolClient,
   conversationId: string
-): Promise<string[]> {
+): Promise<DeletedConversationResult> {
+  // Lock the conversation row exclusively so concurrent sends (which acquire
+  // FOR SHARE OF c) serialize cleanly and cannot enqueue after deletion.
+  await client.query(
+    "SELECT id FROM conversations WHERE id = $1 FOR UPDATE",
+    [conversationId]
+  );
+
   const participantRes = await client.query<{ user_id: string }>(
     "SELECT user_id FROM conversation_participants WHERE conversation_id = $1",
     [conversationId]
   );
   const participantIds = participantRes.rows.map((row) => row.user_id);
+
+  const attachmentAssetsRes = await client.query<{
+    cloudinary_public_id: string;
+    cloudinary_resource_type: string | null;
+  }>(
+    `SELECT cloudinary_public_id, cloudinary_resource_type
+     FROM message_attachments
+     WHERE conversation_id = $1
+       AND cloudinary_public_id IS NOT NULL`,
+    [conversationId]
+  );
+  const attachmentAssets = attachmentAssetsRes.rows.map((row) => ({
+    cloudinaryPublicId: row.cloudinary_public_id,
+    cloudinaryResourceType: row.cloudinary_resource_type,
+  }));
 
   await client.query(
     `DELETE FROM call_participants
@@ -70,6 +139,22 @@ async function permanentlyDeleteConversationRecords(
   );
 
   await client.query(
+    `DELETE FROM message_reactions
+     WHERE message_id IN (
+       SELECT id FROM messages WHERE conversation_id = $1
+     )`,
+    [conversationId]
+  );
+
+  await client.query(
+    `DELETE FROM starred_messages
+     WHERE message_id IN (
+       SELECT id FROM messages WHERE conversation_id = $1
+     )`,
+    [conversationId]
+  );
+
+  await client.query(
     `DELETE FROM message_statuses
      WHERE message_id IN (
        SELECT id FROM messages WHERE conversation_id = $1
@@ -79,8 +164,10 @@ async function permanentlyDeleteConversationRecords(
 
   await client.query(
     `UPDATE messages
-     SET reply_to_id = NULL
-     WHERE conversation_id = $1 AND reply_to_id IS NOT NULL`,
+     SET reply_to_id = NULL,
+         forwarded_from_id = NULL
+     WHERE conversation_id = $1
+       AND (reply_to_id IS NOT NULL OR forwarded_from_id IS NOT NULL)`,
     [conversationId]
   );
 
@@ -99,7 +186,7 @@ async function permanentlyDeleteConversationRecords(
     [conversationId]
   );
 
-  return participantIds;
+  return { participantIds, attachmentAssets };
 }
 
 interface ConversationRow {
@@ -826,8 +913,10 @@ export async function createOrGetPrivateConversation(
     throw new AppError("Target user not found", 404, "USER_NOT_FOUND");
   }
 
-  const [userOneId, userTwoId] = [currentUserId, targetUserId].sort();
-  const directKey = `${userOneId}:${userTwoId}`;
+  const { pairKey: directKey, userOneId, userTwoId } = buildPairKey(
+    currentUserId,
+    targetUserId
+  );
 
   const { conversationId, created } = await withTransaction(async (client) => {
     await client.query(
@@ -1040,7 +1129,7 @@ export async function createGroupConversation(
     for (const uid of allMemberIds) {
       io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
     }
-    io.to(`conversation:${conversationId}`).emit("group:updated", {
+    io.to(`conversation:${conversationId}`).emit(SOCKET_EVENTS.GROUP_UPDATED, {
       conversationId,
       conversation,
     });
@@ -1088,7 +1177,7 @@ export async function updateGroupConversation(
 
   const io = getSocketIO();
   if (io) {
-    io.to(`conversation:${conversationId}`).emit("group:updated", {
+    io.to(`conversation:${conversationId}`).emit(SOCKET_EVENTS.GROUP_UPDATED, {
       conversationId,
       conversation,
     });
@@ -1102,16 +1191,26 @@ export async function deleteGroupConversation(
   currentUserId: string
 ): Promise<void> {
   await assertGroupAdmin(conversationId, currentUserId);
+  if (messageBatcher.isFlushingConversation(conversationId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
 
-  const participantIds = await withTransaction((client) =>
+  const { participantIds, attachmentAssets } = await withTransaction((client) =>
     permanentlyDeleteConversationRecords(client, conversationId)
   );
-  runConversationCleanupHooks(conversationId);
+  const queuedAttachments = runConversationCleanupHooks(conversationId);
+  if (messageBatcher.isFlushingConversation(conversationId)) {
+    await messageBatcher.waitForActiveFlush();
+  }
+  destroyConversationAttachmentAssets([
+    ...attachmentAssets,
+    ...queuedAttachments,
+  ]);
 
   const io = getSocketIO();
   if (io) {
     for (const uid of participantIds) {
-      io.to(`user:${uid}`).emit("group:member_removed", {
+      io.to(`user:${uid}`).emit(SOCKET_EVENTS.GROUP_MEMBER_REMOVED, {
         conversationId,
         userId: uid,
         groupDeleted: true,
@@ -1226,7 +1325,7 @@ export async function addGroupParticipants(
     for (const uid of uniqueIds) {
       io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
     }
-    io.to(`conversation:${conversationId}`).emit("group:member_added", {
+    io.to(`conversation:${conversationId}`).emit(SOCKET_EVENTS.GROUP_MEMBER_ADDED, {
       conversationId,
       addedUserIds: uniqueIds,
       participants,
@@ -1289,11 +1388,11 @@ export async function removeGroupParticipant(
 
   const io = getSocketIO();
   if (io) {
-    io.to(`conversation:${conversationId}`).emit("group:member_removed", {
+    io.to(`conversation:${conversationId}`).emit(SOCKET_EVENTS.GROUP_MEMBER_REMOVED, {
       conversationId,
       userId: targetUserId,
     });
-    io.to(`user:${targetUserId}`).emit("group:member_removed", {
+    io.to(`user:${targetUserId}`).emit(SOCKET_EVENTS.GROUP_MEMBER_REMOVED, {
       conversationId,
       userId: targetUserId,
     });
@@ -1325,8 +1424,14 @@ export async function leaveGroupConversation(
       [conversationId]
     );
 
+    let attachmentAssets: DeletedConversationResult["attachmentAssets"] = [];
+
     if (remainingRes.rows.length === 0) {
-      await permanentlyDeleteConversationRecords(client, conversationId);
+      const deleted = await permanentlyDeleteConversationRecords(
+        client,
+        conversationId
+      );
+      attachmentAssets = deleted.attachmentAssets;
       groupDeleted = true;
     } else if (role === "admin") {
       const hasAdmin = remainingRes.rows.some((r) => r.role === "admin");
@@ -1341,29 +1446,33 @@ export async function leaveGroupConversation(
       }
     }
 
-    return { groupDeleted, promotedUserId };
+    return { groupDeleted, promotedUserId, attachmentAssets };
   });
 
   if (result.groupDeleted) {
-    runConversationCleanupHooks(conversationId);
+    const queuedAttachments = runConversationCleanupHooks(conversationId);
+    destroyConversationAttachmentAssets([
+      ...result.attachmentAssets,
+      ...queuedAttachments,
+    ]);
   }
 
   const io = getSocketIO();
   if (io) {
     io.in(`user:${currentUserId}`).socketsLeave(`conversation:${conversationId}`);
-    io.to(`conversation:${conversationId}`).emit("group:member_removed", {
+    io.to(`conversation:${conversationId}`).emit(SOCKET_EVENTS.GROUP_MEMBER_REMOVED, {
       conversationId,
       userId: currentUserId,
       groupDeleted: result.groupDeleted,
     });
-    io.to(`user:${currentUserId}`).emit("group:member_removed", {
+    io.to(`user:${currentUserId}`).emit(SOCKET_EVENTS.GROUP_MEMBER_REMOVED, {
       conversationId,
       userId: currentUserId,
       groupDeleted: result.groupDeleted,
     });
 
     if (result.promotedUserId) {
-      io.to(`conversation:${conversationId}`).emit("group:member_role_updated", {
+      io.to(`conversation:${conversationId}`).emit(SOCKET_EVENTS.GROUP_MEMBER_ROLE_UPDATED, {
         conversationId,
         userId: result.promotedUserId,
         role: "admin",
@@ -1378,11 +1487,47 @@ export async function deleteConversationForUser(
   conversationId: string,
   userId: string
 ): Promise<void> {
-  await assertConversationParticipant(conversationId, userId);
+  const membership = await assertConversationParticipant(conversationId, userId);
+  if (
+    membership.type === "private" &&
+    messageBatcher.isFlushingConversation(conversationId)
+  ) {
+    await messageBatcher.waitForActiveFlush();
+  }
 
-  const fullyCleaned = await withTransaction(async (client) => {
+  const cleanupOutcome = await withTransaction(async (client) => {
+    if (membership.type === "private") {
+      const deleted = await permanentlyDeleteConversationRecords(
+        client,
+        conversationId
+      );
+      return {
+        fullyCleaned: true,
+        participantIds: deleted.participantIds,
+        attachmentAssets: deleted.attachmentAssets,
+      };
+    }
+
     await client.query(
       `DELETE FROM message_statuses
+       WHERE user_id = $1
+         AND message_id IN (
+           SELECT id FROM messages WHERE conversation_id = $2
+         )`,
+      [userId, conversationId]
+    );
+
+    await client.query(
+      `DELETE FROM starred_messages
+       WHERE user_id = $1
+         AND message_id IN (
+           SELECT id FROM messages WHERE conversation_id = $2
+         )`,
+      [userId, conversationId]
+    );
+
+    await client.query(
+      `DELETE FROM message_reactions
        WHERE user_id = $1
          AND message_id IN (
            SELECT id FROM messages WHERE conversation_id = $2
@@ -1408,22 +1553,50 @@ export async function deleteConversationForUser(
     );
 
     if (Number(remainingVisible.rows[0]?.active_count || 0) === 0) {
-      await permanentlyDeleteConversationRecords(client, conversationId);
-      return true;
+      const deleted = await permanentlyDeleteConversationRecords(
+        client,
+        conversationId
+      );
+      return {
+        fullyCleaned: true,
+        participantIds: deleted.participantIds,
+        attachmentAssets: deleted.attachmentAssets,
+      };
     }
 
-    return false;
+    return {
+      fullyCleaned: false,
+      participantIds: [userId],
+      attachmentAssets: [] as DeletedConversationResult["attachmentAssets"],
+    };
   });
 
-  if (fullyCleaned) {
-    runConversationCleanupHooks(conversationId);
+  if (cleanupOutcome.fullyCleaned) {
+    const queuedAttachments = runConversationCleanupHooks(conversationId);
+    if (messageBatcher.isFlushingConversation(conversationId)) {
+      await messageBatcher.waitForActiveFlush();
+    }
+    destroyConversationAttachmentAssets([
+      ...cleanupOutcome.attachmentAssets,
+      ...queuedAttachments,
+    ]);
   } else {
     messageBatcher.clearUserHistoryInConversation(conversationId, userId);
   }
 
   const io = getSocketIO();
   if (io) {
-    io.in(`user:${userId}`).socketsLeave(`conversation:${conversationId}`);
+    if (cleanupOutcome.fullyCleaned) {
+      for (const pid of cleanupOutcome.participantIds) {
+        io.to(`user:${pid}`).emit(SOCKET_EVENTS.CONVERSATION_DELETED, {
+          conversationId,
+          deletedBy: userId,
+        });
+        io.in(`user:${pid}`).socketsLeave(`conversation:${conversationId}`);
+      }
+    } else {
+      io.in(`user:${userId}`).socketsLeave(`conversation:${conversationId}`);
+    }
   }
 }
 
@@ -1458,7 +1631,7 @@ export async function setConversationMuted(
 
   const io = getSocketIO();
   if (io) {
-    io.to(`user:${userId}`).emit("conversation:mute_updated", {
+    io.to(`user:${userId}`).emit(SOCKET_EVENTS.CONVERSATION_MUTE_UPDATED, {
       conversationId,
       muted,
     });
@@ -1617,7 +1790,7 @@ export async function acceptMessageRequest(
   if (io) {
     for (const uid of participantIds) {
       io.in(`user:${uid}`).socketsJoin(`conversation:${conversationId}`);
-      io.to(`user:${uid}`).emit("conversation:request_updated", {
+      io.to(`user:${uid}`).emit(SOCKET_EVENTS.CONVERSATION_REQUEST_UPDATED, {
         conversationId,
         requestStatus: "accepted",
         blockedBy: null,
@@ -1642,7 +1815,7 @@ export async function rejectMessageRequest(
   const io = getSocketIO();
   if (io) {
     for (const uid of participantIds) {
-      io.to(`user:${uid}`).emit("conversation:request_updated", {
+      io.to(`user:${uid}`).emit(SOCKET_EVENTS.CONVERSATION_REQUEST_UPDATED, {
         conversationId,
         requestStatus: "rejected",
         blockedBy: userId,
@@ -1670,7 +1843,7 @@ export async function setConversationArchived(
 
   const io = getSocketIO();
   if (io) {
-    io.to(`user:${userId}`).emit("conversation:archive_updated", {
+    io.to(`user:${userId}`).emit(SOCKET_EVENTS.CONVERSATION_ARCHIVE_UPDATED, {
       conversationId,
       archived,
     });
@@ -1687,8 +1860,8 @@ export async function setConversationDisappearing(
   if (
     ttlSeconds !== null &&
     (!Number.isSafeInteger(ttlSeconds) ||
-      ttlSeconds < 30 ||
-      ttlSeconds > 31_536_000)
+      ttlSeconds < MIN_DISAPPEARING_TTL_SECONDS ||
+      ttlSeconds > MAX_DISAPPEARING_TTL_SECONDS)
   ) {
     throw new AppError(
       "Disappearing message duration must be at least 30 seconds",

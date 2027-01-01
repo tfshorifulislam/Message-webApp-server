@@ -606,36 +606,20 @@ export async function creditWalletRefund(
     referenceId?: string | null;
   }
 ): Promise<{ transactionId: string | null; balanceAfterPoisha: number }> {
-  const wallet = await lockWallet(client, input.userId);
-  const currentBalance = Number(wallet.balance_poisha);
   if (input.amountPoisha <= 0) {
-    return { transactionId: null, balanceAfterPoisha: currentBalance };
+    const wallet = await lockWallet(client, input.userId);
+    return {
+      transactionId: null,
+      balanceAfterPoisha: Number(wallet.balance_poisha),
+    };
   }
-  const balanceAfter = currentBalance + input.amountPoisha;
-  await client.query(
-    "UPDATE wallets SET balance_poisha = $2::bigint, updated_at = NOW() WHERE id = $1",
-    [wallet.id, balanceAfter]
-  );
-  const txnRes = await client.query<{ id: string }>(
-    `INSERT INTO wallet_transactions
-       (wallet_id, user_id, kind, category, title, amount_poisha,
-        balance_after_poisha, status, reference_id)
-     VALUES ($1, $2, 'credit', 'refund', $3, $4::bigint, $5::bigint,
-             'completed', $6::uuid)
-     RETURNING id`,
-    [
-      wallet.id,
-      input.userId,
-      input.title,
-      input.amountPoisha,
-      balanceAfter,
-      input.referenceId ?? null,
-    ]
-  );
-  return {
-    transactionId: txnRes.rows[0].id,
-    balanceAfterPoisha: balanceAfter,
-  };
+  return creditWalletBalance(client, {
+    userId: input.userId,
+    amountPoisha: input.amountPoisha,
+    category: "refund",
+    title: input.title,
+    referenceId: input.referenceId ?? null,
+  });
 }
 
 /**
