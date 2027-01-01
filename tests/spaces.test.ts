@@ -580,6 +580,14 @@ describe("QMeet Spaces System", () => {
     expect(clearedEdit.status).toBe(200);
     expect(clearedEdit.body.data.description).toBe("");
 
+    // Owner can edit Space name
+    const renamedEdit = await request(app)
+      .patch(`/api/spaces/${ownerSpaceId}`)
+      .set(auth(users.b))
+      .send({ name: `RenamedSpace ${runId}` });
+    expect(renamedEdit.status).toBe(200);
+    expect(renamedEdit.body.data.name).toBe(`RenamedSpace ${runId}`);
+
     // Non-owner cannot delete Space
     const forbiddenDel = await request(app)
       .delete(`/api/spaces/${ownerSpaceId}`)

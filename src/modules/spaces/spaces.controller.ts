@@ -9,7 +9,7 @@ import {
   leaveSpace,
   listSpacePosts,
   listSpaces,
-  updateSpaceDescription,
+  updateSpace,
 } from "./spaces.service";
 
 export async function listSpacesHandler(
@@ -69,8 +69,11 @@ export async function updateSpaceHandler(
   try {
     const authUser = getAuthenticatedUser(req);
     const { spaceId } = req.params as { spaceId: string };
-    const { description } = req.body as { description: string };
-    const space = await updateSpaceDescription(spaceId, authUser.id, description);
+    const { name, description } = req.body as {
+      name?: string;
+      description?: string;
+    };
+    const space = await updateSpace(spaceId, authUser.id, { name, description });
     res.status(200).json({
       success: true,
       data: space,

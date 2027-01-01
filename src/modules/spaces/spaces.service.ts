@@ -135,18 +135,19 @@ export async function createSpace(
   });
 }
 
-export async function updateSpaceDescription(
+export async function updateSpace(
   spaceId: string,
   requesterUserId: string,
-  description: string
+  input: { name?: string; description?: string }
 ): Promise<SpaceItem> {
-  const cleanDescription = description.trim();
   const checkRes = await query<{
     id: string;
+    name: string;
+    description: string;
     creator_id: string | null;
     requester_role: string | null;
   }>(
-    `SELECT sp.id, sp.creator_id, u.role AS requester_role
+    `SELECT sp.id, sp.name, sp.description, sp.creator_id, u.role AS requester_role
      FROM spaces sp
      LEFT JOIN users u ON u.id = $2 AND u.is_active = TRUE
      WHERE sp.id = $1`,
@@ -168,25 +169,56 @@ export async function updateSpaceDescription(
     );
   }
 
-  const updatedRes = await query<SpaceRow>(
-    `UPDATE spaces
-     SET description = $2, updated_at = NOW()
-     WHERE id = $1
-     RETURNING
-       id,
-       name,
-       description,
-       creator_id,
-       member_count,
-       EXISTS (
-         SELECT 1 FROM space_memberships sm
-         WHERE sm.space_id = spaces.id AND sm.user_id = $3
-       ) AS is_member,
-       created_at`,
-    [spaceId, cleanDescription, requesterUserId]
-  );
+  const nextName = input.name !== undefined ? input.name.trim() : row.name;
+  const nextNormalizedName = nextName.toLowerCase();
+  const nextDescription =
+    input.description !== undefined ? input.description.trim() : row.description;
 
-  return mapSpaceRow(updatedRes.rows[0]);
+  if (input.name !== undefined && nextNormalizedName !== row.name.toLowerCase()) {
+    const duplicateRes = await query<{ id: string }>(
+      `SELECT id FROM spaces WHERE normalized_name = $1 AND id != $2`,
+      [nextNormalizedName, spaceId]
+    );
+    if (duplicateRes.rows.length > 0) {
+      throw new AppError(
+        "A Space with this name already exists",
+        409,
+        "SPACE_NAME_TAKEN"
+      );
+    }
+  }
+
+  try {
+    const updatedRes = await query<SpaceRow>(
+      `UPDATE spaces
+       SET name = $2, normalized_name = $3, description = $4, updated_at = NOW()
+       WHERE id = $1
+       RETURNING
+         id,
+         name,
+         description,
+         creator_id,
+         member_count,
+         EXISTS (
+           SELECT 1 FROM space_memberships sm
+           WHERE sm.space_id = spaces.id AND sm.user_id = $5
+         ) AS is_member,
+         created_at`,
+      [spaceId, nextName, nextNormalizedName, nextDescription, requesterUserId]
+    );
+
+    return mapSpaceRow(updatedRes.rows[0]);
+  } catch (err) {
+    const pgErr = err as { code?: string };
+    if (pgErr?.code === "23505") {
+      throw new AppError(
+        "A Space with this name already exists",
+        409,
+        "SPACE_NAME_TAKEN"
+      );
+    }
+    throw err;
+  }
 }
 
 export async function deleteSpace(
