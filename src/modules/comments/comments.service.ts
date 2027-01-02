@@ -262,7 +262,7 @@ async function mapAndSignCommentRow(
 export function parseMentionUsernames(content: string): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
-  for (const match of content.matchAll(/(?:^|\s)@([A-Za-z0-9_]{2,50})/g)) {
+  for (const match of content.matchAll(/(?:^|\s)@((?:beesky\.)?[A-Za-z0-9_]{2,50})/gi)) {
     const username = match[1].toLowerCase();
     if (seen.has(username)) continue;
     seen.add(username);

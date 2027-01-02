@@ -144,6 +144,31 @@ const SCHEMA_STATEMENTS: ReadonlyArray<{
       CREATE INDEX IF NOT EXISTS idx_users_name_lower_pattern
         ON users (LOWER(name) text_pattern_ops)
         WHERE is_active = TRUE;
+      DO $$
+      DECLARE
+        rec RECORD;
+        base_suffix TEXT;
+        candidate TEXT;
+      BEGIN
+        FOR rec IN
+          SELECT id, username
+          FROM users
+          WHERE LOWER(username) NOT LIKE 'beesky.%'
+        LOOP
+          base_suffix := trim(both '_' from regexp_replace(lower(rec.username), '[^a-z0-9_]', '_', 'g'));
+          IF length(base_suffix) < 3 THEN
+            base_suffix := base_suffix || '_user';
+          END IF;
+          base_suffix := left(base_suffix, 30);
+          candidate := 'beesky.' || base_suffix;
+          IF EXISTS (
+            SELECT 1 FROM users WHERE LOWER(username) = LOWER(candidate) AND id <> rec.id
+          ) THEN
+            candidate := 'beesky.' || left(base_suffix, 23) || '_' || substr(replace(rec.id::text, '-', ''), 1, 6);
+          END IF;
+          UPDATE users SET username = candidate WHERE id = rec.id;
+        END LOOP;
+      END $$;
     `,
   },
   {

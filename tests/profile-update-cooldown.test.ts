@@ -18,7 +18,7 @@ interface TestUser {
 
 async function createUser(suffix: string): Promise<TestUser> {
   const email = `profcd_${runId}_${suffix}@example.com`;
-  const username = `pcd${runId}${suffix}`.slice(0, 30);
+  const username = `beesky.pcd${runId}${suffix}`.slice(0, 35);
   const res = await pool.query<{ id: string }>(
     `INSERT INTO users (google_id, name, email, username)
      VALUES ($1, $2, $3, $4)
@@ -95,7 +95,14 @@ describe("Profile name (7d) and username (30d) update cooldowns", () => {
       6 * 24 * 60 * 60
     );
 
-    // 3. Failed username update (taken) does not consume username cooldown
+    // 3a. Attempting to set a non-beesky prefix is rejected with 400
+    const badPrefix = await request(app)
+      .patch("/api/users/me")
+      .set(auth(user))
+      .send({ username: "other.prefix" });
+    expect(badPrefix.status).toBe(400);
+
+    // 3b. Failed username update (taken) does not consume username cooldown
     const taken = await request(app)
       .patch("/api/users/me")
       .set(auth(user))
@@ -110,7 +117,7 @@ describe("Profile name (7d) and username (30d) update cooldowns", () => {
       .set(auth(user))
       .send({ username: newUsername });
     expect(uname1.status).toBe(200);
-    expect(uname1.body.data.username).toBe(newUsername);
+    expect(uname1.body.data.username).toBe(`beesky.${newUsername}`);
     expect(uname1.body.data.usernameUpdatedAt).toBeTruthy();
     expect(uname1.body.data.nextUsernameUpdateAt).toBeTruthy();
 

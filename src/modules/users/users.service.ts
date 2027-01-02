@@ -434,11 +434,17 @@ export async function getUserByUsername(
   username: string,
   currentUserId?: string
 ): Promise<PublicUser> {
+  const normalized = username.replace(/^@+/, "").trim().toLowerCase();
+  const prefixed = normalized.startsWith("beesky.")
+    ? normalized
+    : `beesky.${normalized}`;
   const result = await query<UserRow>(
     `SELECT id, name, email, username, avatar_url, bio, is_verified, verified_until, followers_count, following_count, last_seen, created_at
      FROM users
-     WHERE LOWER(username) = LOWER($1) AND is_active = TRUE`,
-    [username]
+     WHERE LOWER(username) IN (LOWER($1), LOWER($2)) AND is_active = TRUE
+     ORDER BY CASE WHEN LOWER(username) = LOWER($1) THEN 0 ELSE 1 END
+     LIMIT 1`,
+    [normalized, prefixed]
   );
 
   const user = result.rows[0];

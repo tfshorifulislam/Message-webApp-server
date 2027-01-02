@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  FULL_USERNAME_REGEX,
+  USERNAME_PREFIX,
+  USERNAME_SUFFIX_REGEX,
+} from "../../utils/username";
 
 export const updateProfileSchema = z
   .object({
@@ -7,9 +12,21 @@ export const updateProfileSchema = z
       .string()
       .trim()
       .transform((val) => val.replace(/^@+/, "").toLowerCase())
-      .refine((val) => /^[a-z0-9_]{3,30}$/.test(val), {
-        message: "Username must be 3-30 characters (letters, numbers, underscores)",
+      .refine((val) => !val.includes(".") || val.startsWith(USERNAME_PREFIX), {
+        message: "Username must start with beesky.",
       })
+      .transform((val) =>
+        val.startsWith(USERNAME_PREFIX) ? val : `${USERNAME_PREFIX}${val}`
+      )
+      .refine(
+        (val) =>
+          FULL_USERNAME_REGEX.test(val) &&
+          USERNAME_SUFFIX_REGEX.test(val.slice(USERNAME_PREFIX.length)),
+        {
+          message:
+            "Username suffix must be 3-30 characters (letters, numbers, underscores)",
+        }
+      )
       .optional(),
     bio: z
       .string()

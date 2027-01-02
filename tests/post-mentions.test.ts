@@ -28,7 +28,7 @@ async function createUser(
   opts?: { name?: string; isActive?: boolean }
 ): Promise<TestUser> {
   const email = `post_mention_${runId}_${suffix}@example.com`;
-  const username = `pm${runId}${suffix}`.slice(0, 50);
+  const username = `beesky.pm${runId}${suffix}`.slice(0, 45);
   const name = opts?.name ?? `Mention User ${suffix}`;
   const isActive = opts?.isActive ?? true;
   const res = await pool.query<{ id: string }>(
