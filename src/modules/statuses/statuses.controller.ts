@@ -132,9 +132,9 @@ export const getStatusByIdHandler = asyncHandler(
 
 export const getStatusImageHandler = asyncHandler(
   async (req: Request, res: Response) => {
-    getAuthenticatedUser(req);
+    const authUser = getAuthenticatedUser(req);
     const statusId = String(req.params.statusId);
-    const image = await getStatusImageData(statusId);
+    const image = await getStatusImageData(statusId, authUser.id);
 
     if (image.redirectUrl) {
       res.redirect(302, image.redirectUrl);

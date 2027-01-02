@@ -95,14 +95,7 @@ describe("Profile name (7d) and username (30d) update cooldowns", () => {
       6 * 24 * 60 * 60
     );
 
-    // 3a. Attempting to set a non-beesky prefix is rejected with 400
-    const badPrefix = await request(app)
-      .patch("/api/users/me")
-      .set(auth(user))
-      .send({ username: "other.prefix" });
-    expect(badPrefix.status).toBe(400);
-
-    // 3b. Failed username update (taken) does not consume username cooldown
+    // 3. Failed username update (taken) does not consume username cooldown
     const taken = await request(app)
       .patch("/api/users/me")
       .set(auth(user))
@@ -139,6 +132,13 @@ describe("Profile name (7d) and username (30d) update cooldowns", () => {
     await pool.query(
       "DELETE FROM rate_limit_counters WHERE key LIKE 'rl:user:profile-update:%'"
     );
+
+    // Attempting to set a non-beesky prefix is rejected with 400
+    const badPrefix = await request(app)
+      .patch("/api/users/me")
+      .set(auth(user))
+      .send({ username: "other.prefix" });
+    expect(badPrefix.status).toBe(400);
 
     // 6. Bio and avatarUrl updates remain allowed during cooldowns (even if unchanged name/username are included)
     const bioAndAvatar = await request(app)
@@ -195,7 +195,7 @@ describe("Profile name (7d) and username (30d) update cooldowns", () => {
       .set(auth(user))
       .send({ username: `new_${runId.slice(-8)}d` });
     expect(unameAfter30d.status).toBe(200);
-    expect(unameAfter30d.body.data.username).toBe(`new_${runId.slice(-8)}d`);
+    expect(unameAfter30d.body.data.username).toBe(`beesky.new_${runId.slice(-8)}d`);
   });
 
   it("prevents concurrent name/username updates from bypassing cooldowns", async () => {

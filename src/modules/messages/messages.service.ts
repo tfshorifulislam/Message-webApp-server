@@ -298,8 +298,7 @@ async function authorizeConversation(
      JOIN conversation_participants cp
        ON cp.conversation_id = c.id AND cp.user_id = $2
      LEFT JOIN user_relationships r ON r.id = c.relationship_id
-     WHERE c.id = $1
-     FOR SHARE OF c`,
+     WHERE c.id = $1`,
     [conversationId, userId]
   );
   const row = res.rows[0];

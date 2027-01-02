@@ -117,8 +117,9 @@ describe("Reels Audit Fixes", () => {
     ];
 
     mockQuery.mockImplementation(async (sql: string) => {
+      if (sql.includes("'like'::text AS row_kind")) return { rows: [{ row_kind: "has_campaigns" }] };
       if (sql.includes("FROM feed_preferences")) return { rows: [] };
-      if (sql.includes("FROM user_reports")) return { rows: [] };
+      if (sql.includes("FROM user_reports")) return { rows: [{ row_kind: "has_campaigns" }] };
       if (sql.includes("WITH mutual_authors AS")) return { rows: headRows };
       if (sql.includes("FROM status_reactions sr")) return { rows: [] };
       if (sql.includes("FROM engagers")) return { rows: [] };
@@ -177,8 +178,9 @@ describe("Reels Audit Fixes", () => {
     }>();
 
     mockQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("'like'::text AS row_kind")) return { rows: [{ row_kind: "has_campaigns" }] };
       if (sql.includes("FROM feed_preferences")) return { rows: [] };
-      if (sql.includes("FROM user_reports")) return { rows: [] };
+      if (sql.includes("FROM user_reports")) return { rows: [{ row_kind: "has_campaigns" }] };
       if (sql.includes("WITH mutual_authors AS")) return { rows: headRows };
       if (sql.includes("FROM engagers")) return { rows: [] };
       if (sql.includes("INSERT INTO feed_sessions")) {
@@ -281,8 +283,9 @@ describe("Reels Audit Fixes", () => {
     });
 
     mockQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("'like'::text AS row_kind")) return { rows: [{ row_kind: "has_campaigns" }] };
       if (sql.includes("FROM feed_preferences")) return { rows: [] };
-      if (sql.includes("FROM user_reports")) return { rows: [] };
+      if (sql.includes("FROM user_reports")) return { rows: [{ row_kind: "has_campaigns" }] };
       if (sql.includes("WITH mutual_authors AS")) return { rows: headRows };
       if (sql.includes("FROM engagers")) return { rows: [] };
       if (sql.includes("INSERT INTO feed_sessions")) {

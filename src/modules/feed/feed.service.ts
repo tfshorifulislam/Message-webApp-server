@@ -431,7 +431,7 @@ async function fetchFeedCandidates(
         FROM space_memberships sm
         WHERE sm.user_id = $1
       )
-      SELECT ${CANDIDATE_BASE_COLUMNS},
+      SELECT ${STATUS_SELECT_COLUMNS},
         TRUE AS is_mutual,
         (s.space_id IS NOT NULL AND EXISTS (
           SELECT 1 FROM joined_spaces js WHERE js.space_id = s.space_id
@@ -483,7 +483,7 @@ async function fetchFeedCandidates(
     )
     SELECT * FROM (
       (
-        SELECT ${CANDIDATE_BASE_COLUMNS},
+        SELECT ${STATUS_SELECT_COLUMNS},
           TRUE AS is_mutual,
           (s.space_id IS NOT NULL AND EXISTS (
             SELECT 1 FROM joined_spaces js WHERE js.space_id = s.space_id
@@ -505,7 +505,7 @@ async function fetchFeedCandidates(
       )
       UNION ALL
       (
-        SELECT ${CANDIDATE_BASE_COLUMNS},
+        SELECT ${STATUS_SELECT_COLUMNS},
           FALSE AS is_mutual,
           TRUE AS is_joined_space,
           sp.name AS space_name,
@@ -526,7 +526,7 @@ async function fetchFeedCandidates(
       )
       UNION ALL
       (
-        SELECT ${CANDIDATE_BASE_COLUMNS},
+        SELECT ${STATUS_SELECT_COLUMNS},
           FALSE AS is_mutual,
           FALSE AS is_joined_space,
           sp.name AS space_name,
@@ -801,11 +801,25 @@ interface ViewerHistory {
  * to minimize Neon round-trips and concurrent pool connection pressure.
  */
 async function fetchViewerSignals(userId: string): Promise<{
+  preferences: FeedPreferences;
+  reportedAuthorIds: Set<string>;
+  hasFollowing: boolean;
+  hasActiveCampaigns: boolean;
+  hasReposts: boolean;
   history: ViewerHistory;
   feedback: ViewerFeedbackSignals;
 }> {
   const res = await query<{
-    row_kind: "like" | "comment" | "feedback" | "impression";
+    row_kind:
+      | "like"
+      | "comment"
+      | "feedback"
+      | "impression"
+      | "prefs"
+      | "reported"
+      | "has_following"
+      | "has_campaigns"
+      | "has_reposts";
     status_id: string | null;
     author_id: string | null;
     space_id: string | null;
@@ -814,6 +828,7 @@ async function fetchViewerSignals(userId: string): Promise<{
     space_name: string | null;
     feedback_type: FeedFeedbackType | null;
     topics: string[] | null;
+    excluded_topics: string[] | null;
     interacted_at: Date;
   }>(
     `(SELECT 'like'::text AS row_kind,
@@ -825,6 +840,7 @@ async function fetchViewerSignals(userId: string): Promise<{
              sp.name AS space_name,
              NULL::varchar AS feedback_type,
              NULL::text[] AS topics,
+             NULL::text[] AS excluded_topics,
              sr.created_at AS interacted_at
       FROM status_reactions sr
       JOIN user_statuses s ON s.id = sr.status_id
@@ -842,6 +858,7 @@ async function fetchViewerSignals(userId: string): Promise<{
              sp.name AS space_name,
              NULL::varchar AS feedback_type,
              NULL::text[] AS topics,
+             NULL::text[] AS excluded_topics,
              pc.created_at AS interacted_at
       FROM post_comments pc
       JOIN user_statuses s ON s.id = pc.post_id
@@ -859,6 +876,7 @@ async function fetchViewerSignals(userId: string): Promise<{
              NULL::text AS space_name,
              ff.feedback_type,
              ff.topics,
+             NULL::text[] AS excluded_topics,
              ff.created_at AS interacted_at
       FROM feed_feedback ff
       WHERE ff.user_id = $1
@@ -874,6 +892,7 @@ async function fetchViewerSignals(userId: string): Promise<{
              NULL::text AS space_name,
              NULL::varchar AS feedback_type,
              NULL::text[] AS topics,
+             NULL::text[] AS excluded_topics,
              fi.impressed_at AS interacted_at
       FROM feed_impressions fi
       WHERE fi.user_id = $1
@@ -886,7 +905,83 @@ async function fetchViewerSignals(userId: string): Promise<{
           WHERE pc.post_id = fi.status_id AND pc.user_id = $1 AND pc.deleted_at IS NULL
         )
       ORDER BY fi.impressed_at DESC
-      LIMIT $5)`,
+      LIMIT $5)
+     UNION ALL
+     (SELECT 'prefs'::text AS row_kind,
+             NULL::uuid AS status_id,
+             NULL::uuid AS author_id,
+             NULL::uuid AS space_id,
+             NULL::varchar AS type,
+             NULL::text AS text_content,
+             NULL::text AS space_name,
+             NULL::varchar AS feedback_type,
+             fp.interests AS topics,
+             fp.excluded_topics,
+             NOW() AS interacted_at
+      FROM feed_preferences fp
+      WHERE fp.user_id = $1
+      LIMIT 1)
+     UNION ALL
+     (SELECT DISTINCT 'reported'::text AS row_kind,
+             NULL::uuid AS status_id,
+             ur.reported_user_id AS author_id,
+             NULL::uuid AS space_id,
+             NULL::varchar AS type,
+             NULL::text AS text_content,
+             NULL::text AS space_name,
+             NULL::varchar AS feedback_type,
+             NULL::text[] AS topics,
+             NULL::text[] AS excluded_topics,
+             NOW() AS interacted_at
+      FROM user_reports ur
+      WHERE ur.reporter_id = $1
+      LIMIT 500)
+     UNION ALL
+     (SELECT 'has_following'::text AS row_kind,
+             NULL::uuid AS status_id,
+             NULL::uuid AS author_id,
+             NULL::uuid AS space_id,
+             NULL::varchar AS type,
+             NULL::text AS text_content,
+             NULL::text AS space_name,
+             NULL::varchar AS feedback_type,
+             NULL::text[] AS topics,
+             NULL::text[] AS excluded_topics,
+             NOW() AS interacted_at
+      FROM user_follows uf
+      WHERE uf.follower_id = $1
+      LIMIT 1)
+     UNION ALL
+     (SELECT 'has_campaigns'::text AS row_kind,
+             NULL::uuid AS status_id,
+             NULL::uuid AS author_id,
+             NULL::uuid AS space_id,
+             NULL::varchar AS type,
+             NULL::text AS text_content,
+             NULL::text AS space_name,
+             NULL::varchar AS feedback_type,
+             NULL::text[] AS topics,
+             NULL::text[] AS excluded_topics,
+             NOW() AS interacted_at
+      FROM ad_campaigns ac
+      WHERE ac.status = 'active' AND ac.start_at <= NOW() AND ac.end_at > NOW()
+      LIMIT 1)
+     UNION ALL
+     (SELECT 'has_reposts'::text AS row_kind,
+             NULL::uuid AS status_id,
+             NULL::uuid AS author_id,
+             NULL::uuid AS space_id,
+             NULL::varchar AS type,
+             NULL::text AS text_content,
+             NULL::text AS space_name,
+             NULL::varchar AS feedback_type,
+             NULL::text[] AS topics,
+             NULL::text[] AS excluded_topics,
+             NOW() AS interacted_at
+      FROM reposts r
+      JOIN user_statuses s ON s.id = r.status_id
+      WHERE s.deleted_at IS NULL
+      LIMIT 1)`,
     [
       userId,
       VIEWER_HISTORY_LIMIT,
@@ -907,6 +1002,11 @@ async function fetchViewerSignals(userId: string): Promise<{
   const positiveTermWeights = new Map<string, number>();
   const negativeTermWeights = new Map<string, number>();
   const viewedPostIds = new Set<string>();
+  const reportedAuthorIds = new Set<string>();
+  let preferences: FeedPreferences = { interests: [], excludedTopics: [] };
+  let hasFollowing = false;
+  let hasActiveCampaigns = false;
+  let hasReposts = false;
   const nowMs = Date.now();
 
   const addAffinity = (map: Map<string, number>, key: string, value: number) => {
@@ -914,6 +1014,29 @@ async function fetchViewerSignals(userId: string): Promise<{
   };
 
   for (const row of res?.rows ?? []) {
+    if (row.row_kind === "has_following") {
+      hasFollowing = true;
+      continue;
+    }
+    if (row.row_kind === "has_campaigns") {
+      hasActiveCampaigns = true;
+      continue;
+    }
+    if (row.row_kind === "has_reposts") {
+      hasReposts = true;
+      continue;
+    }
+    if (row.row_kind === "prefs") {
+      preferences = {
+        interests: row.topics ?? [],
+        excludedTopics: row.excluded_topics ?? [],
+      };
+      continue;
+    }
+    if (row.row_kind === "reported") {
+      if (row.author_id) reportedAuthorIds.add(row.author_id);
+      continue;
+    }
     if (row.row_kind === "impression") {
       if (row.status_id) viewedPostIds.add(row.status_id);
       continue;
@@ -983,6 +1106,11 @@ async function fetchViewerSignals(userId: string): Promise<{
   );
 
   return {
+    preferences,
+    reportedAuthorIds,
+    hasFollowing,
+    hasActiveCampaigns,
+    hasReposts,
     history: {
       authorAffinity,
       authorLikeAffinity,
@@ -1090,36 +1218,6 @@ async function fetchMutualEngagement(
  * Fetches feed preferences and reported authors in a single SQL round-trip
  * to stay well within the per-request query cap on initial feed loads.
  */
-async function fetchFeedPreferencesAndReportedAuthors(userId: string): Promise<{
-  preferences: FeedPreferences;
-  reportedAuthorIds: Set<string>;
-}> {
-  const res = await query<{
-    interests: string[] | null;
-    excluded_topics: string[] | null;
-    reported_author_ids: string[] | null;
-  }>(
-    `SELECT
-       (SELECT interests FROM feed_preferences WHERE user_id = $1) AS interests,
-       (SELECT excluded_topics FROM feed_preferences WHERE user_id = $1) AS excluded_topics,
-       ARRAY(
-         SELECT DISTINCT reported_user_id
-         FROM user_reports
-         WHERE reporter_id = $1
-         LIMIT 500
-       ) AS reported_author_ids`,
-    [userId]
-  );
-  const row = res?.rows?.[0];
-  return {
-    preferences: {
-      interests: row?.interests ?? [],
-      excludedTopics: row?.excluded_topics ?? [],
-    },
-    reportedAuthorIds: new Set(row?.reported_author_ids ?? []),
-  };
-}
-
 /* ------------------------------------------------------------------ */
 /* Feed                                                                */
 /* ------------------------------------------------------------------ */
@@ -1598,28 +1696,36 @@ export async function getPersonalizedFeed(
     // Initial request (no cursor): rank head and persist frozen session
     // ----------------------------------------------------------------
     const [
-      { preferences, reportedAuthorIds },
       candidates,
-      { history: viewerHistory, feedback: feedbackSignals },
+      {
+        preferences,
+        reportedAuthorIds,
+        hasFollowing,
+        hasActiveCampaigns,
+        hasReposts,
+        history: viewerHistory,
+        feedback: feedbackSignals,
+      },
     ] = await Promise.all([
-      fetchFeedPreferencesAndReportedAuthors(userId),
       fetchFeedCandidates(userId, options.type, undefined, followingOnly),
       fetchViewerSignals(userId),
     ]);
     const [mutualEngagement, prefetchedSponsored, rawFeedReposts] =
       await Promise.all([
-        fetchMutualEngagement(
-          userId,
-          candidates.map((row) => row.id)
-        ),
-        candidates.length > 0 && maxSponsored > 0
+        candidates.length > 0 && hasFollowing
+          ? fetchMutualEngagement(
+              userId,
+              candidates.map((row) => row.id)
+            )
+          : Promise.resolve(new Map<string, number>()),
+        candidates.length > 0 && maxSponsored > 0 && hasActiveCampaigns
           ? fetchSponsoredCandidates(userId, {
               type: options.type,
               excludeCampaignIds: [],
               limit: 20,
             }).catch(() => [] as SponsoredCandidate[])
           : Promise.resolve([] as SponsoredCandidate[]),
-        feedSurface === "feed:all" && !options.type
+        feedSurface === "feed:all" && !options.type && hasReposts
           ? fetchHomeFeedReposts(userId, new Set(), 4, {
               skipAttachmentHydration: true,
             }).catch(() => [])
@@ -1836,10 +1942,52 @@ export async function getPersonalizedFeed(
           )
         : false);
 
-    // Run final engagement lookup, mention/poll hydration, session save, and
-    // impression recording in ONE parallel round-trip.
+    const hasInlineEngagement =
+      page.length === 0 ||
+      page.every(
+        (e) =>
+          typeof (e.row as { saved_by_me?: unknown }).saved_by_me === "boolean" &&
+          typeof (e.row as { reposted_by_me?: unknown }).reposted_by_me === "boolean"
+      );
+
+    const inlineEngagementMap = new Map<
+      string,
+      {
+        reactedByMe: boolean;
+        savedByMe: boolean;
+        repostCount: number;
+        repostedByMe: boolean;
+      }
+    >();
+    if (hasInlineEngagement) {
+      for (const e of page) {
+        const r = e.row as StatusRow & {
+          saved_by_me?: boolean;
+          repost_count?: number | string;
+          reposted_by_me?: boolean;
+        };
+        inlineEngagementMap.set(e.id, {
+          reactedByMe: Boolean(r.reacted_by_me),
+          savedByMe: Boolean(r.saved_by_me),
+          repostCount: Number(r.repost_count ?? 0),
+          repostedByMe: Boolean(r.reposted_by_me),
+        });
+      }
+    }
+
+    if (feedSurface.startsWith("feed") && page.length > 0) {
+      void recordFeedImpressions(
+        userId,
+        page.map((e) => e.id)
+      );
+    }
+
+    // Run mention/poll hydration, session save, and (only if inline engagement
+    // was absent, e.g. unit-test mocks) viewer engagement lookup in ONE round-trip.
     const [engagementMap, hydratedWithMentionsAndPolls] = await Promise.all([
-      fetchViewerStatusEngagement(userId, page.map((e) => e.id)),
+      hasInlineEngagement
+        ? Promise.resolve(inlineEngagementMap)
+        : fetchViewerStatusEngagement(userId, page.map((e) => e.id)),
       attachMentionsAndPolls(preMerged, userId),
       hasMoreOrganic
         ? saveFeedSession({
@@ -1852,12 +2000,6 @@ export async function getPersonalizedFeed(
             recommendationReasons: sessionRecommendationReasons,
             servedSponsoredIds: newlyServedSponsored,
           })
-        : Promise.resolve(),
-      feedSurface.startsWith("feed") && page.length > 0
-        ? recordFeedImpressions(
-            userId,
-            page.map((e) => e.id)
-          )
         : Promise.resolve(),
     ]);
 

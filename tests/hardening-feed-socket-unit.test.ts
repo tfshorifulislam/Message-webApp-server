@@ -128,11 +128,9 @@ describe("Hardening: Feed Media Signing Optimization", () => {
     }));
 
     mockQuery
-      // fetchFeedPreferencesAndReportedAuthors
-      .mockResolvedValueOnce({ rows: [] })
       // fetchFeedCandidates
       .mockResolvedValueOnce({ rows: candidates })
-      // fetchViewerSignals
+      // fetchViewerSignals (includes prefs + reported authors)
       .mockResolvedValueOnce({ rows: [] })
       // fetchMutualEngagement
       .mockResolvedValueOnce({ rows: [] })
@@ -147,6 +145,76 @@ describe("Hardening: Feed Media Signing Optimization", () => {
     expect(page.hasMore).toBe(true);
     // Only the 3 returned items should have their media URLs signed!
     expect(mockGetWorkerFileUrl).toHaveBeenCalledTimes(3);
+  });
+
+  it("skips extra engagement and mutual queries when inline fields are present and viewer has no follows", async () => {
+    const postId = "00000000-0000-4000-8000-00000000e001";
+    const rowWithEngagement = {
+      id: postId,
+      user_id: "author-1",
+      type: "text",
+      text_content: "Inline engagement post",
+      background_color: null,
+      image_public_id: null,
+      image_url: null,
+      image_mime_type: null,
+      image_byte_size: null,
+      video_public_id: null,
+      video_preview_public_id: null,
+      video_url: null,
+      video_mime_type: null,
+      video_byte_size: null,
+      video_duration_seconds: null,
+      video_width: null,
+      video_height: null,
+      audio_public_id: null,
+      audio_url: null,
+      audio_mime_type: null,
+      audio_byte_size: null,
+      audio_duration_seconds: null,
+      audio_waveform: null,
+      visibility: "public",
+      expires_at: null,
+      created_at: new Date(),
+      author_name: "Author 1",
+      author_username: "author1",
+      author_avatar_url: null,
+      author_is_verified: false,
+      author_verified_until: null,
+      reaction_count: 1,
+      comment_count: 0,
+      view_count: 0,
+      reacted_by_me: true,
+      saved_by_me: true,
+      repost_count: 3,
+      reposted_by_me: true,
+      is_mutual: false,
+      is_joined_space: false,
+      space_name: null,
+      space_description: null,
+    };
+
+    mockQuery.mockImplementation(async (sql: string) => {
+      if (String(sql).includes("mutual_authors") && String(sql).includes("joined_spaces")) {
+        return { rows: [rowWithEngagement] };
+      }
+      return { rows: [] };
+    });
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () => getPersonalizedFeed("viewer-concurrent", { limit: 2 }))
+    );
+
+    for (const res of results) {
+      expect(res.items).toHaveLength(1);
+      expect(res.items[0].savedByMe).toBe(true);
+      expect(res.items[0].repostCount).toBe(3);
+      expect(res.items[0].repostedByMe).toBe(true);
+    }
+
+    const calledSqls = mockQuery.mock.calls.map((c) => String(c[0]));
+    expect(calledSqls.some((s) => s.includes("AS engagers"))).toBe(false);
+    expect(calledSqls.some((s) => s.includes("FROM unnest($2::uuid[]) AS t(id)"))).toBe(false);
   });
 
   it("retries organic and sponsored feed reads when a Love batch flush completes mid-fetch", async () => {
@@ -230,7 +298,7 @@ describe("Hardening: Feed Media Signing Optimization", () => {
           flushPromise = messageBatcher.flush();
           await flushPromise;
         }
-        return { rows: [] };
+        return { rows: [{ row_kind: "has_campaigns" }] };
       }
       if (normalized.includes("reacted_by_me") && normalized.includes("saved_by_me")) {
         viewerEngagementCalls += 1;

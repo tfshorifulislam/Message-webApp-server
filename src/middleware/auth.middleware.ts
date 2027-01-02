@@ -34,6 +34,11 @@ export async function authenticate(
   next: NextFunction
 ): Promise<void> {
   try {
+    if (req.user) {
+      next();
+      return;
+    }
+
     const token = extractTokenFromRequest(req);
     if (!token) {
       console.warn("[Auth] Missing token", {
@@ -70,11 +75,13 @@ export async function authenticate(
 
     req.user = authenticatedUser;
 
-    console.info("[Auth] Authenticated", {
-      path: req.originalUrl,
-      via: req.cookies?.[config.cookie.authName] ? "cookie" : "bearer",
-      origin: req.headers.origin ?? null,
-    });
+    if (!config.isProduction || process.env.AUTH_DEBUG_LOGS === "true") {
+      console.info("[Auth] Authenticated", {
+        path: req.originalUrl,
+        via: req.cookies?.[config.cookie.authName] ? "cookie" : "bearer",
+        origin: req.headers.origin ?? null,
+      });
+    }
 
     next();
   } catch (error) {

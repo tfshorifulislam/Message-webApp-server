@@ -22,6 +22,7 @@ const HOLD_DURATION = __ENV.HOLD_DURATION || "5m";
 const TEST_JWTS = (__ENV.TEST_JWTS || "").split(",").map((s) => s.trim()).filter(Boolean);
 const TEST_CONVERSATION_ID = __ENV.TEST_CONVERSATION_ID || "";
 const TEST_STATUS_ID = __ENV.TEST_STATUS_ID || "";
+const TEST_TARGET_USER_ID = __ENV.TEST_TARGET_USER_ID || "";
 
 const http4xxCount = new Counter("qmeet_http_4xx");
 const http5xxCount = new Counter("qmeet_http_5xx");
@@ -30,10 +31,25 @@ const socketDisconnects = new Counter("qmeet_socket_disconnects");
 const apiLatency = new Trend("qmeet_api_latency_ms");
 
 function buildStages(target) {
+  if (target === 50) {
+    return [
+      { duration: "30s", target: 50 },
+      { duration: HOLD_DURATION, target: 50 },
+      { duration: "15s", target: 0 },
+    ];
+  }
   if (target === 100) {
     return [
       { duration: "1m", target: 100 },
       { duration: HOLD_DURATION, target: 100 },
+      { duration: "30s", target: 0 },
+    ];
+  }
+  if (target === 250) {
+    return [
+      { duration: "1m", target: 100 },
+      { duration: "1m", target: 250 },
+      { duration: HOLD_DURATION, target: 250 },
       { duration: "30s", target: 0 },
     ];
   }
@@ -75,6 +91,13 @@ function recordResponse(res) {
   }
 }
 
+function uuidv4() {
+  const hex = () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, "0");
+  const r8 = ((Math.floor(Math.random() * 0x10000) & 0x0fff) | 0x4000).toString(16);
+  const r12 = ((Math.floor(Math.random() * 0x10000) & 0x3fff) | 0x8000).toString(16);
+  return `${hex()}${hex()}-${hex()}-${r8}-${r12}-${hex()}${hex()}${hex()}`;
+}
+
 export default function () {
   if (TEST_JWTS.length === 0) {
     throw new Error("TEST_JWTS env var is required (comma-separated test user JWTs)");
@@ -83,6 +106,7 @@ export default function () {
   const headers = {
     Authorization: `Bearer ${jwt}`,
     "Content-Type": "application/json",
+    "X-Forwarded-For": `10.0.${Math.floor(__VU / 250)}.${(__VU % 250) + 1}`,
   };
 
   group("1. Profile & Notifications (reads)", () => {
@@ -90,7 +114,7 @@ export default function () {
     recordResponse(meRes);
     check(meRes, { "auth/me 200": (r) => r.status === 200 });
 
-    const notifRes = http.get(`${BASE_URL}/api/notifications?limit=20`, { headers, timeout: "10s" });
+    const notifRes = http.get(`${BASE_URL}/api/notifications?limit=10`, { headers, timeout: "10s" });
     recordResponse(notifRes);
     check(notifRes, { "notifications 200": (r) => r.status === 200 });
   });
@@ -122,13 +146,23 @@ export default function () {
       check(histRes, { "message history 200": (r) => r.status === 200 });
 
       // ~20% of iterations send a test message with a unique clientMessageId
-      if (__ITER % 5 === 0) {
+      if (__ITER % 5 === 0 && TEST_TARGET_USER_ID) {
         const msgRes = http.post(
           `${BASE_URL}/api/conversations/${TEST_CONVERSATION_ID}/messages`,
           JSON.stringify({
             content: `[k6-load] vu=${__VU} iter=${__ITER}`,
             messageType: "text",
-            clientMessageId: `k6-${__VU}-${__ITER}-${Date.now()}`,
+            isEncrypted: true,
+            senderDeviceId: 1,
+            encryptedEnvelopes: [
+              {
+                recipientUserId: TEST_TARGET_USER_ID,
+                recipientDeviceId: 1,
+                type: 1,
+                body: `k6-load-payload-${__VU}-${__ITER}`,
+              },
+            ],
+            clientMessageId: uuidv4(),
           }),
           { headers, timeout: "10s" }
         );
@@ -137,14 +171,40 @@ export default function () {
     }
   });
 
-  // ~5% of iterations create a test text status (respecting daily quota per test user)
+  // ~5% of iterations create a test text status, like, comment, or follow (respecting quotas)
   if (__ITER % 20 === 0 && __ENV.ENABLE_STATUS_WRITES === "true") {
     const stRes = http.post(
-      `${BASE_URL}/api/statuses/text`,
+      `${BASE_URL}/api/statuses`,
       JSON.stringify({ textContent: `[k6-load] vu=${__VU} iter=${__ITER}` }),
       { headers, timeout: "10s" }
     );
     recordResponse(stRes);
+
+    const createdStatusId = stRes.json("data.id") || TEST_STATUS_ID;
+    if (createdStatusId) {
+      const likeRes = http.post(
+        `${BASE_URL}/api/statuses/${createdStatusId}/reactions`,
+        JSON.stringify({ reaction: "love" }),
+        { headers, timeout: "10s" }
+      );
+      recordResponse(likeRes);
+
+      const commentRes = http.post(
+        `${BASE_URL}/api/posts/${createdStatusId}/comments`,
+        JSON.stringify({ content: `[k6-load] comment vu=${__VU}` }),
+        { headers, timeout: "10s" }
+      );
+      recordResponse(commentRes);
+    }
+  }
+
+  if (__ITER % 30 === 0 && __ENV.ENABLE_FOLLOW_WRITES === "true" && TEST_TARGET_USER_ID) {
+    const followRes = http.post(
+      `${BASE_URL}/api/follows/${TEST_TARGET_USER_ID}`,
+      null,
+      { headers, timeout: "10s" }
+    );
+    recordResponse(followRes);
   }
 
   // Socket.IO connection + auth + ping/disconnect check on first iteration per VU

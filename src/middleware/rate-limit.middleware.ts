@@ -40,12 +40,13 @@ export interface UserRateLimiterOptions {
   max: number;
   code?: string;
   message?: string;
+  useMemoryStore?: boolean;
 }
 
 /**
- * Reusable PostgreSQL-backed per-user rate limiter.
+ * Reusable per-user rate limiter.
  * Must be mounted after `authenticate` so `req.user.id` is populated.
- * Stores only `keyPrefix + "user:" + userId` (never request bodies or payment data).
+ * Uses PostgreSQL by default, or in-memory store when `useMemoryStore` is true.
  */
 export function createUserRateLimiter(options: UserRateLimiterOptions) {
   return rateLimit({
@@ -53,8 +54,12 @@ export function createUserRateLimiter(options: UserRateLimiterOptions) {
     max: options.max,
     standardHeaders: true,
     legacyHeaders: false,
-    passOnStoreError: true,
-    store: new PostgresRateLimitStore(options.keyPrefix),
+    ...(options.useMemoryStore
+      ? {}
+      : {
+          passOnStoreError: true,
+          store: new PostgresRateLimitStore(options.keyPrefix),
+        }),
     keyGenerator: (req: Request): string => {
       if (req.user?.id) {
         return `user:${req.user.id}`;
@@ -186,6 +191,7 @@ export const feedReadRateLimiter = createUserRateLimiter({
   keyPrefix: "rl:user:feed-read:",
   windowMs: ONE_MINUTE_MS,
   max: 60,
+  useMemoryStore: true,
   code: "FEED_RATE_LIMIT_EXCEEDED",
   message: "Too many feed requests, please slow down",
 });

@@ -126,10 +126,16 @@ vi.mock("../src/config/database", () => ({
       return { rows: rel ? [rel] : [] };
     }
 
-    if (normalized.includes("FROM users WHERE LOWER(username) = LOWER($1)")) {
-      const username = String(params[0]).toLowerCase();
+    if (
+      normalized.includes("FROM users WHERE LOWER(username) = LOWER($1)") ||
+      normalized.includes("FROM users WHERE LOWER(username) IN (LOWER($1), LOWER($2))")
+    ) {
+      const candidates = [String(params[0]).toLowerCase()];
+      if (params[1] !== undefined) {
+        candidates.push(String(params[1]).toLowerCase());
+      }
       const found = Array.from(users.values()).find(
-        (u) => u.username.toLowerCase() === username && u.is_active
+        (u) => candidates.includes(u.username.toLowerCase()) && u.is_active
       );
       return { rows: found ? [found] : [] };
     }

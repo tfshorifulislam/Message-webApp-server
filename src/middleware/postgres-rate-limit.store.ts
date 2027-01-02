@@ -29,9 +29,10 @@ const CREATE_TABLE_SQL = `
  * EXISTS here keeps the store working on deployments where DB init ran
  * before that migration was applied.
  */
+let sharedTableReady: Promise<void> | null = null;
+
 export class PostgresRateLimitStore implements Store {
   private windowMs = 60_000;
-  private tableReady: Promise<void> | null = null;
 
   constructor(private readonly keyPrefix: string) {}
 
@@ -41,14 +42,14 @@ export class PostgresRateLimitStore implements Store {
   }
 
   private ensureTable(): Promise<void> {
-    if (!this.tableReady) {
-      this.tableReady = query(CREATE_TABLE_SQL).then(() => undefined);
+    if (!sharedTableReady) {
+      sharedTableReady = query(CREATE_TABLE_SQL).then(() => undefined);
       // Allow a later retry if table creation failed (e.g. transient DB error).
-      this.tableReady.catch(() => {
-        this.tableReady = null;
+      sharedTableReady.catch(() => {
+        sharedTableReady = null;
       });
     }
-    return this.tableReady;
+    return sharedTableReady;
   }
 
   private fullKey(key: string): string {

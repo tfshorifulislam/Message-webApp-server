@@ -1112,11 +1112,32 @@ export async function getStatusById(
   });
 }
 
-export async function getStatusImageData(statusId: string): Promise<{
+export async function getStatusImageData(
+  statusId: string,
+  viewerId?: string
+): Promise<{
   mimeType: string;
   data: Buffer;
   redirectUrl?: string;
 }> {
+  const params: unknown[] = [statusId];
+  const blockFilter = viewerId
+    ? `AND (
+         s.user_id = $2
+         OR NOT EXISTS (
+           SELECT 1 FROM user_relationships ur
+           WHERE ur.status = 'blocked'
+             AND (
+               (ur.user_one_id = $2 AND ur.user_two_id = s.user_id)
+               OR (ur.user_two_id = $2 AND ur.user_one_id = s.user_id)
+             )
+         )
+       )`
+    : "";
+  if (viewerId) {
+    params.push(viewerId);
+  }
+
   const res = await query<{
     type: StatusType;
     user_id: string;
@@ -1129,8 +1150,9 @@ export async function getStatusImageData(statusId: string): Promise<{
      JOIN users u ON u.id = s.user_id AND u.is_active = TRUE
      WHERE s.id = $1
        AND s.deleted_at IS NULL
-       AND s.visibility = 'public'`,
-    [statusId]
+       AND s.visibility = 'public'
+       ${blockFilter}`,
+    params
   );
 
   const row = res.rows[0];
